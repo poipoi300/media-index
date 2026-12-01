@@ -5,11 +5,16 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import signal
 import sys
 from pathlib import Path
 
-from media_index.backend import StubImageBackend
+from media_index.backend import (
+    DEFAULT_LAYOUT_MODEL_ID,
+    BackendKind,
+    create_backend,
+)
 from media_index.client import MediaIndexClient
 from media_index.gpu_manager import GpuResourceManager
 from media_index.indexer import MediaIndexer
@@ -17,11 +22,58 @@ from media_index.server import MediaIndexServer, default_db_path, default_socket
 from media_index.store import MediaIndexStore
 
 
-def _build_runtime(db_path: Path) -> tuple[MediaIndexStore, MediaIndexer]:
+def _resolve_backend_kind(cli_value: str | None) -> BackendKind:
+    raw = cli_value if cli_value is not None else os.environ.get("MEDIA_INDEX_BACKEND", "")
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return "transformers"
+    if cleaned == "transformers":
+        return "transformers"
+    if cleaned == "stub":
+        return "stub"
+    raise ValueError(f"Invalid backend {raw!r}: expected 'transformers' or 'stub'.")
+
+
+def _resolve_model_id(cli_value: str | None) -> str | None:
+    raw = cli_value if cli_value is not None else os.environ.get("MEDIA_INDEX_MODEL", "")
+    cleaned = raw.strip()
+    return cleaned or None
+
+
+def _resolve_peak_vram_mib(cli_value: int | None) -> int | None:
+    if cli_value is not None:
+        if cli_value < 0:
+            raise ValueError(f"--peak-vram-mib must be >= 0, got {cli_value}")
+        return cli_value
+    raw = os.environ.get("MEDIA_INDEX_PEAK_VRAM_MIB", "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"MEDIA_INDEX_PEAK_VRAM_MIB must be a non-negative integer, got {raw!r}"
+        ) from exc
+    if parsed < 0:
+        raise ValueError(f"MEDIA_INDEX_PEAK_VRAM_MIB must be >= 0, got {parsed}")
+    return parsed
+
+
+def _build_runtime(
+    db_path: Path,
+    *,
+    backend_kind: BackendKind = "transformers",
+    model_id: str | None = None,
+    peak_vram_mib: int | None = None,
+    allow_gpu: bool = True,
+) -> tuple[MediaIndexStore, MediaIndexer]:
+    backend = create_backend(
+        backend_kind,
+        model_id=model_id,
+        peak_vram_mib=peak_vram_mib,
+        allow_gpu=allow_gpu,
+    )
     store = MediaIndexStore(db_path)
-    # Default stub is strictly CPU-only until the production GPU encoder lands
-    # (see poipoi300/media-index#6).
-    backend = StubImageBackend(simulate_gpu=False)
     gpu = GpuResourceManager(
         peak_vram_mib=backend.peak_vram_mib,
         unload_callback=backend.unload_gpu,
@@ -32,8 +84,11 @@ def _build_runtime(db_path: Path) -> tuple[MediaIndexStore, MediaIndexer]:
     return store, indexer
 
 
-async def _run_daemon(socket_path: Path, db_path: Path) -> None:
-    store, indexer = _build_runtime(db_path)
+async def _run_daemon(
+    socket_path: Path,
+    store: MediaIndexStore,
+    indexer: MediaIndexer,
+) -> None:
     server = MediaIndexServer(indexer, socket_path)
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -47,6 +102,41 @@ async def _run_daemon(socket_path: Path, db_path: Path) -> None:
         store.close()
 
 
+def _non_negative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"expected integer, got {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {parsed}")
+    return parsed
+
+
+def _add_backend_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--backend",
+        choices=("transformers", "stub"),
+        default=None,
+        help="Embedding backend (default: MEDIA_INDEX_BACKEND or 'transformers')",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help=f"Hugging Face model ID for transformers backend (default: {DEFAULT_LAYOUT_MODEL_ID})",
+    )
+    parser.add_argument(
+        "--peak-vram-mib",
+        type=_non_negative_int,
+        default=None,
+        help="Override calibrated peak GPU VRAM budget in MiB for NVML self-admission",
+    )
+    parser.add_argument(
+        "--cpu-only",
+        action="store_true",
+        help="Disable CUDA and run the layout backend strictly on CPU",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point for the ``media-index`` CLI."""
     parser = argparse.ArgumentParser(prog="media-index")
@@ -54,13 +144,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--db", type=Path, default=default_db_path())
 
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("daemon", help="Run the Unix socket daemon")
+    daemon_p = sub.add_parser("daemon", help="Run the Unix socket daemon")
+    _add_backend_arguments(daemon_p)
     sub.add_parser("status", help="Query daemon status")
 
     idx_p = sub.add_parser("index", help="Index image folders in foreground")
     idx_p.add_argument("roots", nargs="+", help="Folder paths to index")
     idx_p.add_argument("--steps", type=int, default=None)
     idx_p.add_argument("--batch-size", type=int, default=32)
+    idx_p.add_argument("--device", choices=("auto", "cpu", "gpu"), default="auto")
+    _add_backend_arguments(idx_p)
 
     emb_p = sub.add_parser("embed-images", help="Embed ad-hoc image paths via daemon")
     emb_p.add_argument("paths", nargs="+")
@@ -68,15 +161,38 @@ def main(argv: list[str] | None = None) -> int:
     emb_p.add_argument("--device", choices=("auto", "cpu", "gpu"), default="auto")
 
     args = parser.parse_args(argv)
-    if args.command == "daemon":
-        asyncio.run(_run_daemon(args.socket, args.db))
-        return 0
+    if args.command in ("daemon", "index"):
+        try:
+            backend_kind = _resolve_backend_kind(args.backend)
+            model_id = _resolve_model_id(args.model)
+            peak_vram = _resolve_peak_vram_mib(args.peak_vram_mib)
+        except ValueError as exc:
+            parser.error(str(exc))
 
-    if args.command == "index":
-        store, indexer = _build_runtime(args.db)
+        try:
+            store, indexer = _build_runtime(
+                args.db,
+                backend_kind=backend_kind,
+                model_id=model_id,
+                peak_vram_mib=peak_vram,
+                allow_gpu=not args.cpu_only,
+            )
+        except (RuntimeError, ValueError) as exc:
+            print(f"media-index: {exc}", file=sys.stderr)
+            return 2
+
+        if args.command == "daemon":
+            asyncio.run(_run_daemon(args.socket, store, indexer))
+            return 0
+
         try:
             res = asyncio.run(
-                indexer.index_folders(args.roots, steps=args.steps, batch_size=args.batch_size)
+                indexer.index_folders(
+                    args.roots,
+                    steps=args.steps,
+                    batch_size=args.batch_size,
+                    device=args.device,
+                )
             )
             print(json.dumps(res, indent=2))
         finally:
