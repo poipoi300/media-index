@@ -1,0 +1,105 @@
+# media-index Socket Protocol (v1)
+
+`media-index` serves newline-delimited JSON (NDJSON) over a Unix domain socket at
+`$XDG_RUNTIME_DIR/media-index.sock` (or `--socket <path>`). Each line sent by a
+client is one JSON request object; the server replies with one JSON response
+object on a single line.
+
+## Versioning & Envelope
+
+- Every response includes `"protocol_version": 1` and `"ok": true | false`.
+- Failed requests return:
+
+```json
+{"protocol_version": 1, "ok": false, "error": {"code": "invalid_request", "message": "..."}}
+```
+
+## Layout Space Identity
+
+Every vector-producing or text-scoring response includes:
+
+- `layout_space_id`: canonical string `"{model_id}:{representation}:{preprocess_version}:{pool}"`
+- `model_id`: embedding model identifier
+- `dim`: integer vector dimension
+
+`embed_images` and `vectors` are guaranteed to return vectors in the exact same
+`layout_space_id` whenever called with the same `pool` (`"mean"` default, or `"max"`).
+
+## Commands
+
+### `status`
+Request: `{"cmd": "status"}`
+
+Response fields:
+- `indexing`: `{"state": "idle"|"running"|"paused", "indexed_files": int, "total_estimated": int, "roots": [str]}`
+- `gpu`: `{"gpu_resident": bool, "driver_vram_free_bytes": int | null, "peak_vram_mib": int, "active_gpu_rpcs": int, "active_leases": [{"lease_id", "client", "purpose", "expires_in_s", "active_job"}]}`
+- `backend`: `{"model_id": str, "representation": str, "dim": int, "default_layout_space_id": str}`
+
+### `estimate`
+Request: `{"cmd": "estimate", "roots": ["/abs/dir", ...], "excludes": ["sub"]}`
+
+Response: counts by file kind (`{"image": int, ...}`), total files, and estimated duration in seconds.
+
+### `index_folders`
+Request: `{"cmd": "index_folders", "roots": ["/abs/dir", ...], "excludes": [], "steps": int | null, "batch_size": 32}`
+
+Indexes up to `steps` batches (or until complete when `steps` is omitted/null).
+Persists progress per file so pause/kill/resume never loses more than the in-flight item.
+
+### `pause` / `resume`
+Request: `{"cmd": "pause"}` / `{"cmd": "resume"}`
+
+Pauses or resumes indexing cleanly between items.
+
+### `search`
+Request: `{"cmd": "search", "query": "...", "kinds": ["image"], "roots": [...], "limit": 50}`
+
+Response: `{"hits": [{"path", "kind", "score", "page", "box", "time_range", "snippet"}]}` where `score` is normalized to `[0.0, 1.0]` and fuses FTS5 exact filename/word matches with vector similarity.
+
+### `vectors`
+Request: `{"cmd": "vectors", "roots": ["/abs/dir"], "pool": "mean"|"max"}`
+
+Response: `{"layout_space_id", "model_id", "dim", "vectors": {"/abs/img.png": [f32, ...]}}`.
+
+### `embed_text`
+Request: `{"cmd": "embed_text", "texts": ["..."], "pool": "mean"|"max"}`
+
+Response: `{"layout_space_id", "model_id", "dim", "vectors": [[f32, ...], ...]}`.
+
+### `embed_images`
+Request:
+```json
+{"cmd": "embed_images", "paths": ["/abs/a.png"], "pool": "mean", "persist": false, "device": "auto"}
+```
+- `device`: `"auto" | "cpu" | "gpu"` (default `"auto"`).
+- `persist`: when `false` (default), paths are NOT added to permanent indexed roots; vectors are cached in an ephemeral SQLite table keyed by `(file_sha256, layout_space_id)`.
+- Response: `{"layout_space_id", "model_id", "dim", "device_used": "cpu"|"gpu", "vectors": {"/abs/a.png": [...]}, "errors": {"/abs/bad.png": "..."}}`.
+
+### `score_texts`
+Request: `{"cmd": "score_texts", "roots": ["/abs/dir"], "texts": ["indoor", "outdoor"]}`
+
+Response: `{"layout_space_id", "model_id", "dim", "scoring_mode": "maxsim"|"cosine", "device_used": "cpu"|"gpu", "scores": {"/abs/img.png": [f32, ...]}}` with scores normalized to `[0.0, 1.0]`.
+
+### `score_texts_paths`
+Request: `{"cmd": "score_texts_paths", "paths": ["/abs/a.png"], "texts": ["sharp", "blurry"], "device": "auto"}`
+
+Response: `{"layout_space_id", "model_id", "dim", "scoring_mode": "maxsim"|"cosine", "device_used": "cpu"|"gpu", "scores": {"/abs/a.png": [f32, ...]}, "errors": {...}}` with scores normalized to `[0.0, 1.0]`.
+
+### Framing Limits
+
+Requests are capped at 16 MiB per NDJSON line (returning `frame_too_large` in a v1 error envelope if exceeded). Responses allow up to 256 MiB per line to accommodate full-catalog `vectors` and `score_texts` responses.
+
+### GPU Coexistence Leases (`gpu_evict_if_idle`, `gpu_renew`, `gpu_release`)
+
+All GPU-using RPCs automatically increment/decrement an internal `active_gpu_rpcs` refcount (no changes required from sibling clients like Strata). Before loading weights onto CUDA, the daemon checks live NVML driver-free VRAM (`driver_vram_free >= peak_vram + 2048 MiB`), routing automatically to CPU fallback if headroom is tight or while a `yield_block` lease is held.
+
+- **`gpu_evict_if_idle`**:
+  `{"cmd": "gpu_evict_if_idle", "client": "explorer", "wait_s": 5.0, "ttl_s": 30.0, "active_job": true}`
+  Waits up to `wait_s` for `active_gpu_rpcs == 0`, atomically acquires a `yield_block` lease (`ttl_s <= 60`), unloads CUDA weights + empties cache, and returns:
+  `{"lease_id": "..." | null, "gpu_resident": bool, "driver_vram_free_bytes": int | null, "blocking_rpcs": int}`.
+- **`gpu_renew`**:
+  `{"cmd": "gpu_renew", "lease_id": "...", "ttl_s": 30.0, "active_job": true}`
+  Extends lease TTL. When `active_job` is `false`, cumulative idle hold is capped at `60 s`; active external GPU jobs may renew without livelocking long workflows.
+- **`gpu_release`**:
+  `{"cmd": "gpu_release", "lease_id": "..."}`
+  Releases the lease immediately.
