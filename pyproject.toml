@@ -13,8 +13,11 @@ dependencies = [
 [project.optional-dependencies]
 gpu = [
     "torch>=2.5",
-    "transformers>=4.48",
+    "transformers>=5.0",
     "accelerate>=1.0",
+]
+eval = [
+    "scipy>=1.14",
 ]
 
 [project.scripts]

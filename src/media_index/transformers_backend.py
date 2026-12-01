@@ -1,0 +1,737 @@
+"""PyTorch + Hugging Face Transformers layout embedding backend for media-index."""
+
+from __future__ import annotations
+
+import gc
+import importlib
+import importlib.util
+import io
+import math
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from itertools import batched
+from typing import Any, Literal
+
+import numpy as np
+from PIL import Image, ImageOps
+
+from media_index.protocol import (
+    VALID_POOLS,
+    DeviceUsed,
+    PoolMode,
+    ProtocolError,
+    make_layout_space_id,
+)
+
+ModelFamily = Literal["siglip", "qwen3_vl"]
+DtypeName = Literal["float32", "bfloat16", "float16"]
+
+QWEN3_VL_IMAGE_FACTOR = 32
+QWEN3_VL_MIN_PIXELS = 4 * QWEN3_VL_IMAGE_FACTOR * QWEN3_VL_IMAGE_FACTOR
+QWEN3_VL_MAX_PIXELS = 1024 * QWEN3_VL_IMAGE_FACTOR * QWEN3_VL_IMAGE_FACTOR
+QWEN3_VL_DEFAULT_INSTRUCTION = "Represent the user's input."
+SIGLIP_MAX_TEXT_LENGTH = 64
+
+
+@dataclass(frozen=True, slots=True)
+class LayoutModelSpec:
+    """Calibrated runtime metadata for a supported layout embedding model."""
+
+    model_id: str
+    family: ModelFamily
+    dim: int
+    peak_vram_mib: int
+    gpu_dtype: DtypeName
+    cpu_dtype: Literal["float32", "bfloat16"] = "float32"
+    preprocess_version: str = "v1"
+    batch_size: int = 32
+
+
+KNOWN_LAYOUT_MODELS: dict[str, LayoutModelSpec] = {
+    "google/siglip2-base-patch16-224": LayoutModelSpec(
+        model_id="google/siglip2-base-patch16-224",
+        family="siglip",
+        dim=768,
+        peak_vram_mib=2048,
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        preprocess_version="v1",
+        batch_size=32,
+    ),
+    "google/siglip2-so400m-patch14-384": LayoutModelSpec(
+        model_id="google/siglip2-so400m-patch14-384",
+        family="siglip",
+        dim=1152,
+        peak_vram_mib=3840,
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        preprocess_version="v1",
+        batch_size=16,
+    ),
+    "Qwen/Qwen3-VL-Embedding-2B": LayoutModelSpec(
+        model_id="Qwen/Qwen3-VL-Embedding-2B",
+        family="qwen3_vl",
+        dim=2048,
+        peak_vram_mib=7168,
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        preprocess_version="v1",
+        batch_size=8,
+    ),
+}
+
+DEFAULT_LAYOUT_MODEL_ID = "google/siglip2-so400m-patch14-384"
+
+
+def transformers_available() -> bool:
+    """Return whether optional ``torch`` and ``transformers`` dependencies are installed."""
+    return (
+        importlib.util.find_spec("torch") is not None
+        and importlib.util.find_spec("transformers") is not None
+    )
+
+
+def _require_torch_and_transformers() -> tuple[Any, Any]:
+    """Import ``torch`` and ``transformers`` lazily with an actionable install error."""
+    try:
+        torch_mod = importlib.import_module("torch")
+        transformers_mod = importlib.import_module("transformers")
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "torch and transformers are required for TransformersLayoutBackend. "
+            "Install optional dependencies with 'uv sync --extra gpu' or pass "
+            "'--backend stub' for deterministic RGB-patch testing."
+        ) from exc
+    return torch_mod, transformers_mod
+
+
+def _detect_cuda_available(torch_mod: Any, device_index: int) -> bool:
+    if device_index < 0:
+        return False
+    try:
+        return bool(torch_mod.cuda.is_available() and device_index < torch_mod.cuda.device_count())
+    except Exception:
+        return False
+
+
+def _resolve_dtype(torch_mod: Any, dtype_name: DtypeName) -> Any:
+    mapping: dict[DtypeName, Any] = {
+        "float32": torch_mod.float32,
+        "bfloat16": torch_mod.bfloat16,
+        "float16": torch_mod.float16,
+    }
+    return mapping[dtype_name]
+
+
+def _extract_feature_tensor(output: Any) -> Any:
+    """Handle transformers 5.x ModelOutput objects and raw Tensor returns uniformly."""
+    pooler = getattr(output, "pooler_output", None)
+    if pooler is not None:
+        return pooler
+    last_hidden = getattr(output, "last_hidden_state", None)
+    if last_hidden is not None:
+        return last_hidden
+    return output
+
+
+def _l2_normalize_rows(matrix: np.ndarray) -> np.ndarray:
+    """L2-normalize each row of a 2D array to float32, preserving zero rows."""
+    arr = np.asarray(matrix, dtype=np.float32)
+    if arr.size == 0:
+        return arr
+    norms = np.linalg.norm(arr, axis=-1, keepdims=True)
+    safe = np.where(norms < 1e-12, 1.0, norms)
+    normalized = np.where(norms < 1e-12, 0.0, arr / safe)
+    return normalized.astype(np.float32, copy=False)
+
+
+def smart_resize_qwen3_vl(
+    image: Image.Image,
+    *,
+    factor: int = QWEN3_VL_IMAGE_FACTOR,
+    min_pixels: int = QWEN3_VL_MIN_PIXELS,
+    max_pixels: int = QWEN3_VL_MAX_PIXELS,
+) -> Image.Image:
+    """Resize an RGB image to Qwen3-VL patch multiples without exceeding ``max_pixels``."""
+    rgb = image.convert("RGB")
+    width, height = rgb.size
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Invalid image dimensions: {width}x{height}")
+
+    h_bar = max(factor, round(height / factor) * factor)
+    w_bar = max(factor, round(width / factor) * factor)
+    if h_bar * w_bar > max_pixels:
+        beta = math.sqrt((height * width) / max_pixels)
+        h_bar = max(factor, math.floor(height / beta / factor) * factor)
+        w_bar = max(factor, math.floor(width / beta / factor) * factor)
+    elif h_bar * w_bar < min_pixels:
+        beta = math.sqrt(min_pixels / (height * width))
+        h_bar = max(factor, math.ceil(height * beta / factor) * factor)
+        w_bar = max(factor, math.ceil(width * beta / factor) * factor)
+
+    # Extreme aspect ratios (e.g. 40000x1) can still exceed max_pixels after clamping
+    # the short side up to ``factor``; cap the longer side so area stays <= max_pixels.
+    if h_bar * w_bar > max_pixels:
+        if w_bar >= h_bar:
+            w_bar = max(factor, (max_pixels // h_bar // factor) * factor)
+        else:
+            h_bar = max(factor, (max_pixels // w_bar // factor) * factor)
+
+    if (w_bar, h_bar) == rgb.size:
+        return rgb
+    return rgb.resize((w_bar, h_bar), Image.Resampling.BICUBIC)
+
+
+def _infer_family_and_dim(
+    model_id: str,
+    *,
+    transformers_mod: Any,
+    local_files_only: bool = False,
+) -> tuple[ModelFamily, int]:
+    """Read model family and embedding dimension from Hugging Face config."""
+    cfg = transformers_mod.AutoConfig.from_pretrained(model_id, local_files_only=local_files_only)
+    model_type = str(getattr(cfg, "model_type", "")).lower()
+    if model_type in {"siglip", "siglip2"}:
+        family: ModelFamily = "siglip"
+        text_cfg = getattr(cfg, "text_config", None)
+        vision_cfg = getattr(cfg, "vision_config", None)
+        raw_dim = (
+            getattr(text_cfg, "projection_size", None)
+            or getattr(cfg, "projection_dim", None)
+            or getattr(text_cfg, "hidden_size", None)
+            or getattr(vision_cfg, "hidden_size", None)
+        )
+    elif model_type == "qwen3_vl":
+        family = "qwen3_vl"
+        text_cfg = getattr(cfg, "text_config", None)
+        raw_dim = getattr(text_cfg, "hidden_size", None) or getattr(cfg, "hidden_size", None)
+    else:
+        raise ValueError(
+            f"Unsupported transformers model_type {model_type!r} for {model_id!r}. "
+            "Supported families: siglip, siglip2, qwen3_vl."
+        )
+    if not isinstance(raw_dim, int) or raw_dim <= 0:
+        raise ValueError(f"Could not determine embedding dimension for {model_id!r}")
+    return family, raw_dim
+
+
+class TransformersLayoutBackend:
+    """Production single-vector image/text layout encoder with verified GPU and CPU paths.
+
+    Maintains isolated GPU and CPU model instances behind separate locks so:
+    - CPU fallback never initializes CUDA or perturbs GPU residency.
+    - ``unload_gpu()`` drops GPU weights and releases the CUDA allocator cache without
+      evicting a warm CPU fallback model needed during ComfyUI ``yield_block`` leases.
+    - Both devices emit identical ``layout_space_id`` strings and matching L2-normalized
+      ``float32`` vectors.
+    """
+
+    def __init__(
+        self,
+        model_id: str = DEFAULT_LAYOUT_MODEL_ID,
+        *,
+        family: Literal["auto", "siglip", "qwen3_vl"] = "auto",
+        dim: int | None = None,
+        peak_vram_mib: int | None = None,
+        gpu_dtype: DtypeName | None = None,
+        cpu_dtype: Literal["float32", "bfloat16"] | None = None,
+        preprocess_version: str | None = None,
+        batch_size: int | None = None,
+        allow_gpu: bool = True,
+        device_index: int = 0,
+        local_files_only: bool = False,
+        model_factory: Callable[[Any, Any], Any] | None = None,
+        processor_factory: Callable[[], Any] | None = None,
+        supports_gpu_override: bool | None = None,
+    ) -> None:
+        torch_mod, transformers_mod = _require_torch_and_transformers()
+        self._torch = torch_mod
+        self._transformers = transformers_mod
+
+        spec = KNOWN_LAYOUT_MODELS.get(model_id)
+        if family != "auto":
+            resolved_family: ModelFamily = family
+        elif spec is not None:
+            resolved_family = spec.family
+        else:
+            resolved_family, inferred_dim = _infer_family_and_dim(
+                model_id,
+                transformers_mod=transformers_mod,
+                local_files_only=local_files_only,
+            )
+            if dim is None:
+                dim = inferred_dim
+
+        if dim is not None:
+            resolved_dim = int(dim)
+        elif spec is not None:
+            resolved_dim = spec.dim
+        else:
+            _, resolved_dim = _infer_family_and_dim(
+                model_id,
+                transformers_mod=transformers_mod,
+                local_files_only=local_files_only,
+            )
+        if resolved_dim <= 0:
+            raise ValueError(f"Embedding dim must be positive, got {resolved_dim}")
+
+        self._model_id = model_id
+        self._family: ModelFamily = resolved_family
+        self._representation = "single_vector"
+        self._preprocess_version = (
+            preprocess_version
+            if preprocess_version is not None
+            else (spec.preprocess_version if spec is not None else "v1")
+        )
+        self._dim = resolved_dim
+        self._gpu_dtype_name: DtypeName = (
+            gpu_dtype
+            if gpu_dtype is not None
+            else (spec.gpu_dtype if spec is not None else "bfloat16")
+        )
+        self._cpu_dtype_name: Literal["float32", "bfloat16"] = (
+            cpu_dtype
+            if cpu_dtype is not None
+            else (spec.cpu_dtype if spec is not None else "float32")
+        )
+        default_batch = spec.batch_size if spec is not None else 16
+        self._batch_size = max(1, int(batch_size if batch_size is not None else default_batch))
+        self._device_index = device_index
+        self._local_files_only = local_files_only
+        self._model_factory = model_factory
+        self._processor_factory = processor_factory
+
+        if supports_gpu_override is not None:
+            self._supports_gpu = bool(allow_gpu and supports_gpu_override)
+        else:
+            self._supports_gpu = bool(allow_gpu and _detect_cuda_available(torch_mod, device_index))
+
+        default_vram = spec.peak_vram_mib if spec is not None else 4096
+        configured_vram = default_vram if peak_vram_mib is None else max(0, int(peak_vram_mib))
+        self._peak_vram_mib = configured_vram if self._supports_gpu else 0
+
+        self._proc_lock = threading.RLock()
+        self._cpu_lock = threading.RLock()
+        self._gpu_lock = threading.RLock()
+
+        self._processor: Any = None
+        self._cpu_model: Any = None
+        self._gpu_model: Any = None
+        self._gpu_resident = False
+        self._cuda_touched = False
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    @property
+    def family(self) -> ModelFamily:
+        return self._family
+
+    @property
+    def representation(self) -> str:
+        return self._representation
+
+    @property
+    def preprocess_version(self) -> str:
+        return self._preprocess_version
+
+    @property
+    def dim(self) -> int:
+        return self._dim
+
+    @property
+    def peak_vram_mib(self) -> int:
+        return self._peak_vram_mib
+
+    @property
+    def supports_gpu(self) -> bool:
+        return self._supports_gpu
+
+    @property
+    def gpu_resident(self) -> bool:
+        return self._gpu_resident
+
+    @property
+    def gpu_dtype(self) -> DtypeName:
+        return self._gpu_dtype_name
+
+    @property
+    def cpu_dtype(self) -> Literal["float32", "bfloat16"]:
+        return self._cpu_dtype_name
+
+    @property
+    def batch_size(self) -> int:
+        return self._batch_size
+
+    def layout_space_id(self, pool: PoolMode = "mean") -> str:
+        self._validate_pool(pool)
+        return make_layout_space_id(
+            self._model_id, self._representation, self._preprocess_version, pool
+        )
+
+    def _validate_pool(self, pool: PoolMode) -> None:
+        if pool not in VALID_POOLS:
+            raise ProtocolError("invalid_pool", f"Unsupported pool mode: {pool!r}")
+        if pool != "mean":
+            raise ProtocolError(
+                "invalid_pool",
+                f"Single-vector layout backend {self._model_id!r} only supports "
+                f"pool='mean' (got {pool!r}).",
+            )
+
+    def _get_processor(self) -> Any:
+        with self._proc_lock:
+            if self._processor is None:
+                if self._processor_factory is not None:
+                    self._processor = self._processor_factory()
+                elif self._family == "qwen3_vl":
+                    self._processor = self._transformers.AutoProcessor.from_pretrained(
+                        self._model_id,
+                        padding_side="right",
+                        local_files_only=self._local_files_only,
+                    )
+                else:
+                    self._processor = self._transformers.AutoProcessor.from_pretrained(
+                        self._model_id,
+                        local_files_only=self._local_files_only,
+                    )
+            return self._processor
+
+    def _instantiate_model(self, target_device: Any, target_dtype: Any) -> Any:
+        if self._model_factory is not None:
+            model = self._model_factory(target_device, target_dtype)
+            model.eval()
+            return model
+        if self._family == "qwen3_vl":
+            model = self._transformers.Qwen3VLModel.from_pretrained(
+                self._model_id,
+                dtype=target_dtype,
+                local_files_only=self._local_files_only,
+            )
+        else:
+            model = self._transformers.AutoModel.from_pretrained(
+                self._model_id,
+                dtype=target_dtype,
+                local_files_only=self._local_files_only,
+            )
+        model = model.to(target_device)
+        model.eval()
+        return model
+
+    def _release_cuda_cache(self) -> None:
+        if _detect_cuda_available(self._torch, self._device_index):
+            gc.collect()
+            self._torch.cuda.synchronize(self._device_index)
+            self._torch.cuda.empty_cache()
+
+    @contextmanager
+    def _use_model(self, device: DeviceUsed) -> Iterator[tuple[Any, Any]]:
+        """Hold the device lock, lazily load the model on ``device``, and yield ``(model, dev)``."""
+        if device == "gpu":
+            if not self._supports_gpu:
+                raise ProtocolError(
+                    "gpu_unavailable",
+                    "Active layout backend does not support GPU inference.",
+                )
+            cuda_device = self._torch.device(f"cuda:{self._device_index}")
+            with self._gpu_lock:
+                if self._gpu_model is None:
+                    dtype = _resolve_dtype(self._torch, self._gpu_dtype_name)
+                    self._cuda_touched = True
+                    try:
+                        self._gpu_model = self._instantiate_model(cuda_device, dtype)
+                    except BaseException:
+                        self._gpu_model = None
+                        self._gpu_resident = False
+                        self._release_cuda_cache()
+                        raise
+                self._gpu_resident = True
+                yield self._gpu_model, cuda_device
+            return
+
+        cpu_device = self._torch.device("cpu")
+        with self._cpu_lock:
+            if self._cpu_model is None:
+                dtype = _resolve_dtype(self._torch, self._cpu_dtype_name)
+                self._cpu_model = self._instantiate_model(cpu_device, dtype)
+            yield self._cpu_model, cpu_device
+
+    def unload_gpu(self) -> None:
+        """Drop CUDA weights and reclaim allocator memory without touching CPU fallback."""
+        with self._gpu_lock:
+            should_clear = self._gpu_model is not None or self._gpu_resident or self._cuda_touched
+            self._gpu_model = None
+            self._gpu_resident = False
+            if should_clear:
+                self._release_cuda_cache()
+                self._cuda_touched = False
+
+    def unload_cpu(self) -> None:
+        """Release the host-RAM CPU model copy."""
+        with self._cpu_lock:
+            self._cpu_model = None
+            gc.collect()
+
+    def _move_inputs(self, inputs: Mapping[str, Any], target_device: Any) -> dict[str, Any]:
+        moved: dict[str, Any] = {}
+        for key, value in inputs.items():
+            if hasattr(value, "to"):
+                moved[key] = value.to(target_device)
+            else:
+                moved[key] = value
+        return moved
+
+    def _pool_last_token(self, hidden: Any, attention_mask: Any) -> Any:
+        flipped = attention_mask.flip(dims=[1])
+        last_one_from_end = flipped.argmax(dim=1)
+        col = attention_mask.shape[1] - last_one_from_end - 1
+        row = self._torch.arange(hidden.shape[0], device=hidden.device)
+        return hidden[row, col]
+
+    def _prepare_siglip_images(
+        self, processor: Any, images: Sequence[Image.Image]
+    ) -> dict[str, Any]:
+        with self._proc_lock:
+            raw: dict[str, Any] = processor(images=list(images), return_tensors="pt")
+        return raw
+
+    def _prepare_siglip_texts(self, processor: Any, texts: Sequence[str]) -> dict[str, Any]:
+        # SigLIP2 checkpoints were trained on lowercased text padded to 64 tokens.
+        normalized_texts = [t.strip().lower() for t in texts]
+        with self._proc_lock:
+            raw: dict[str, Any] = processor(
+                text=normalized_texts,
+                padding="max_length",
+                max_length=SIGLIP_MAX_TEXT_LENGTH,
+                truncation=True,
+                return_tensors="pt",
+            )
+        return raw
+
+    def _prepare_qwen3_vl_inputs(
+        self,
+        processor: Any,
+        *,
+        images: Sequence[Image.Image] | None = None,
+        texts: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        conversations: list[list[dict[str, Any]]] = []
+        resized_images: list[Image.Image] | None = None
+        if images is not None:
+            resized_images = [smart_resize_qwen3_vl(img) for img in images]
+            for _ in resized_images:
+                conversations.append(
+                    [
+                        {
+                            "role": "system",
+                            "content": [{"type": "text", "text": QWEN3_VL_DEFAULT_INSTRUCTION}],
+                        },
+                        {"role": "user", "content": [{"type": "image"}]},
+                    ]
+                )
+        elif texts is not None:
+            for text in texts:
+                conversations.append(
+                    [
+                        {
+                            "role": "system",
+                            "content": [{"type": "text", "text": QWEN3_VL_DEFAULT_INSTRUCTION}],
+                        },
+                        {"role": "user", "content": [{"type": "text", "text": text}]},
+                    ]
+                )
+        else:
+            return {}
+
+        with self._proc_lock:
+            prompts = processor.apply_chat_template(
+                conversations,
+                add_generation_prompt=True,
+                tokenize=False,
+            )
+            proc_kwargs: dict[str, Any] = {
+                "text": prompts,
+                "padding": True,
+                "return_tensors": "pt",
+            }
+            if resized_images is not None:
+                proc_kwargs["images"] = resized_images
+            else:
+                proc_kwargs["truncation"] = True
+                proc_kwargs["max_length"] = 2048
+            raw: dict[str, Any] = processor(**proc_kwargs)
+        return raw
+
+    def _encode_siglip_images(
+        self,
+        model: Any,
+        processor: Any,
+        images: Sequence[Image.Image],
+        *,
+        target_device: Any,
+    ) -> np.ndarray:
+        raw_inputs = self._prepare_siglip_images(processor, images)
+        inputs = self._move_inputs(raw_inputs, target_device)
+        with self._torch.inference_mode():
+            feats = _extract_feature_tensor(
+                model.get_image_features(pixel_values=inputs["pixel_values"])
+            )
+            arr = feats.detach().to(device="cpu", dtype=self._torch.float32).numpy()
+        return _l2_normalize_rows(arr)
+
+    def _encode_siglip_texts(
+        self,
+        model: Any,
+        processor: Any,
+        texts: Sequence[str],
+        *,
+        target_device: Any,
+    ) -> np.ndarray:
+        raw_inputs = self._prepare_siglip_texts(processor, texts)
+        inputs = self._move_inputs(raw_inputs, target_device)
+        text_kwargs: dict[str, Any] = {"input_ids": inputs["input_ids"]}
+        if "attention_mask" in inputs:
+            text_kwargs["attention_mask"] = inputs["attention_mask"]
+        with self._torch.inference_mode():
+            feats = _extract_feature_tensor(model.get_text_features(**text_kwargs))
+            arr = feats.detach().to(device="cpu", dtype=self._torch.float32).numpy()
+        return _l2_normalize_rows(arr)
+
+    def _encode_qwen3_vl_batch(
+        self,
+        model: Any,
+        processor: Any,
+        *,
+        images: Sequence[Image.Image] | None = None,
+        texts: Sequence[str] | None = None,
+        target_device: Any,
+    ) -> np.ndarray:
+        raw_inputs = self._prepare_qwen3_vl_inputs(processor, images=images, texts=texts)
+        if not raw_inputs:
+            return np.zeros((0, self._dim), dtype=np.float32)
+        inputs = self._move_inputs(raw_inputs, target_device)
+        with self._torch.inference_mode():
+            outputs = model(**inputs)
+            feats = self._pool_last_token(outputs.last_hidden_state, inputs["attention_mask"])
+            arr = feats.detach().to(device="cpu", dtype=self._torch.float32).numpy()
+        return _l2_normalize_rows(arr)
+
+    def _validate_pool_and_device(self, pool: PoolMode, device: DeviceUsed) -> None:
+        self._validate_pool(pool)
+        if device == "gpu" and not self._supports_gpu:
+            raise ProtocolError(
+                "gpu_unavailable",
+                "Active layout backend does not support GPU inference.",
+            )
+
+    def decode_image_rgb(self, raw_bytes: bytes) -> Image.Image:
+        """Decode image bytes into an EXIF-oriented RGB PIL image."""
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            oriented = ImageOps.exif_transpose(img)
+            return oriented.convert("RGB")
+
+    def encode_image_bytes(
+        self,
+        items: Sequence[tuple[str, bytes]],
+        *,
+        pool: PoolMode = "mean",
+        device: DeviceUsed = "cpu",
+    ) -> tuple[dict[str, np.ndarray], dict[str, str]]:
+        """Decode and embed image bytes on ``device`` with per-item error isolation."""
+        self._validate_pool_and_device(pool, device)
+        if not items:
+            return {}, {}
+
+        decoded: list[tuple[str, Image.Image]] = []
+        errors: dict[str, str] = {}
+        for key, raw_bytes in items:
+            try:
+                decoded.append((key, self.decode_image_rgb(raw_bytes)))
+            except Exception as exc:
+                errors[key] = str(exc)
+
+        if not decoded:
+            return {}, errors
+
+        processor = self._get_processor()
+        vectors: dict[str, np.ndarray] = {}
+        with self._use_model(device) as (model, target_device):
+            for chunk in batched(decoded, self._batch_size):
+                keys = [k for k, _ in chunk]
+                imgs = [im for _, im in chunk]
+                if self._family == "qwen3_vl":
+                    mat = self._encode_qwen3_vl_batch(
+                        model,
+                        processor,
+                        images=imgs,
+                        target_device=target_device,
+                    )
+                else:
+                    mat = self._encode_siglip_images(
+                        model,
+                        processor,
+                        imgs,
+                        target_device=target_device,
+                    )
+                for key, row in zip(keys, mat, strict=True):
+                    vectors[key] = np.asarray(row, dtype=np.float32)
+
+        return vectors, errors
+
+    def encode_texts(
+        self,
+        texts: Sequence[str],
+        *,
+        pool: PoolMode = "mean",
+        device: DeviceUsed = "cpu",
+    ) -> np.ndarray:
+        """Embed text strings into the same normalized layout vector space."""
+        self._validate_pool_and_device(pool, device)
+        if not texts:
+            return np.zeros((0, self._dim), dtype=np.float32)
+
+        processor = self._get_processor()
+        batches: list[np.ndarray] = []
+        with self._use_model(device) as (model, target_device):
+            for chunk in batched(texts, self._batch_size):
+                if self._family == "qwen3_vl":
+                    mat = self._encode_qwen3_vl_batch(
+                        model,
+                        processor,
+                        texts=chunk,
+                        target_device=target_device,
+                    )
+                else:
+                    mat = self._encode_siglip_texts(
+                        model,
+                        processor,
+                        chunk,
+                        target_device=target_device,
+                    )
+                batches.append(mat)
+        return np.concatenate(batches, axis=0).astype(np.float32, copy=False)
+
+    def score_texts_against_vectors(
+        self,
+        vectors_by_path: Mapping[str, np.ndarray],
+        texts: Sequence[str],
+        *,
+        pool: PoolMode = "mean",
+        device: DeviceUsed = "cpu",
+    ) -> tuple[str, dict[str, list[float]]]:
+        """Score precomputed layout vectors against text queries using normalized cosine."""
+        self._validate_pool_and_device(pool, device)
+        if not vectors_by_path:
+            return "cosine", {}
+        if not texts:
+            return "cosine", {path: [] for path in vectors_by_path}
+        text_vecs = self.encode_texts(texts, pool=pool, device=device)
+        scores: dict[str, list[float]] = {}
+        for path, img_vec in vectors_by_path.items():
+            dots = text_vecs @ img_vec.astype(np.float32, copy=False)
+            normed = np.clip((dots + 1.0) * 0.5, 0.0, 1.0)
+            scores[path] = [round(float(x), 6) for x in normed.tolist()]
+        return "cosine", scores

@@ -8,12 +8,20 @@ import os
 import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 import numpy as np
 from PIL import Image
 
 from media_index.protocol import DeviceUsed, PoolMode, make_layout_space_id
+from media_index.transformers_backend import (
+    DEFAULT_LAYOUT_MODEL_ID,
+    DtypeName,
+    TransformersLayoutBackend,
+    transformers_available,
+)
+
+BackendKind = Literal["transformers", "stub"]
 
 
 class EmbeddingBackend(Protocol):
@@ -252,6 +260,52 @@ class StubImageBackend:
             normed = np.clip((dots + 1.0) * 0.5, 0.0, 1.0)
             scores[path] = [round(float(x), 6) for x in normed.tolist()]
         return "cosine", scores
+
+
+def create_backend(
+    kind: BackendKind = "transformers",
+    *,
+    model_id: str | None = None,
+    peak_vram_mib: int | None = None,
+    allow_gpu: bool = True,
+    gpu_dtype: DtypeName | None = None,
+    cpu_dtype: Literal["float32", "bfloat16"] | None = None,
+    batch_size: int | None = None,
+    device_index: int = 0,
+    local_files_only: bool = False,
+) -> EmbeddingBackend:
+    """Instantiate the configured image/text layout embedding backend."""
+    if kind == "stub":
+        return StubImageBackend(
+            model_id=model_id or "stub-visual-v1",
+            peak_vram_mib=peak_vram_mib or 0,
+            simulate_gpu=False,
+        )
+    if kind == "transformers":
+        return TransformersLayoutBackend(
+            model_id=model_id or DEFAULT_LAYOUT_MODEL_ID,
+            peak_vram_mib=peak_vram_mib,
+            gpu_dtype=gpu_dtype,
+            cpu_dtype=cpu_dtype,
+            batch_size=batch_size,
+            allow_gpu=allow_gpu,
+            device_index=device_index,
+            local_files_only=local_files_only,
+        )
+    raise ValueError(f"Unsupported backend kind: {kind!r}")
+
+
+__all__ = [
+    "DEFAULT_LAYOUT_MODEL_ID",
+    "BackendKind",
+    "EmbeddingBackend",
+    "StubImageBackend",
+    "TransformersLayoutBackend",
+    "create_backend",
+    "open_directory_fd",
+    "read_regular_file_bytes",
+    "transformers_available",
+]
 
 
 def open_directory_fd(root: Path) -> int:
