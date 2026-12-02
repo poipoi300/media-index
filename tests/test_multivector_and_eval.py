@@ -1,0 +1,328 @@
+"""Unit and integration tests for multi-vector compression, 3-stage CPU retrieval,
+MUVERA FDE, same-length bucketing, right-padding verification, hybrid backend, and eval harness."""
+
+from __future__ import annotations
+
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from media_index.backend import StubImageBackend
+from media_index.gpu_manager import GpuResourceManager
+from media_index.indexer import MediaIndexer
+from media_index.multimodal_backends import (
+    MODEL_CANDIDATES,
+    HybridLayoutRetrievalBackend,
+    MultiVectorStubBackend,
+    check_rtx5090_runtime,
+)
+from media_index.multivector import (
+    DEFAULT_MAX_CENTROIDS,
+    DEFAULT_MV_DIM,
+    MAX_MV_BYTES_64D,
+    MultiVectorRecord,
+    ThreeStageMultiVectorIndex,
+    bucket_by_token_length,
+    compress_token_vectors,
+    l2_normalize_rows,
+    muvera_fde,
+    normalized_maxsim,
+    verify_right_padding_equivalence,
+)
+from media_index.store import MediaIndexStore
+
+# Import eval harness directly via sys.path so tests stay self-contained.
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from evals.multimodal_eval import (  # noqa: E402
+    EvalItem,
+    EvalQuery,
+    evaluate_backend_on_dataset,
+    evaluate_pca_layout_gate,
+    render_markdown_report,
+)
+from evals.multimodal_eval import main as eval_main  # noqa: E402
+
+
+def test_multi_vector_record_meets_9472_byte_budget_and_roundtrips() -> None:
+    rng = np.random.default_rng(7)
+    tokens = rng.standard_normal((220, DEFAULT_MV_DIM)).astype(np.float32)
+    rec = compress_token_vectors(tokens, max_k=DEFAULT_MAX_CENTROIDS)
+
+    assert rec.dim == DEFAULT_MV_DIM
+    assert rec.num_centroids == DEFAULT_MAX_CENTROIDS
+    blob = rec.to_bytes()
+    assert len(blob) == MAX_MV_BYTES_64D
+    assert rec.byte_size == MAX_MV_BYTES_64D
+
+    restored = MultiVectorRecord.from_bytes(blob, dim=DEFAULT_MV_DIM)
+    np.testing.assert_allclose(restored.mean_f32, rec.mean_f32, atol=1e-7)
+    np.testing.assert_array_equal(restored.signs_packed, rec.signs_packed)
+    np.testing.assert_array_equal(restored.centroids_i8, rec.centroids_i8)
+
+    # Small sequences keep exact token count (< 128) and stay strictly under 9,472 B.
+    small = compress_token_vectors(rng.standard_normal((12, DEFAULT_MV_DIM)).astype(np.float32))
+    assert small.num_centroids == 12
+    assert len(small.to_bytes()) < MAX_MV_BYTES_64D
+
+
+def test_normalized_maxsim_is_in_unit_interval_and_query_length_invariant() -> None:
+    rng = np.random.default_rng(11)
+    doc = l2_normalize_rows(rng.standard_normal((16, 64)).astype(np.float32))
+    q_short = doc[:2]
+    q_repeated = np.concatenate([doc[:2]] * 5, axis=0)  # 5x longer query with identical tokens
+
+    s_short = normalized_maxsim(q_short, doc, noise_floor=0.15)
+    s_long = normalized_maxsim(q_repeated, doc, noise_floor=0.15)
+    assert 0.999 <= s_short <= 1.0
+    assert abs(s_short - s_long) < 1e-6
+
+    anti = -doc[:1]
+    assert normalized_maxsim(anti, doc[:1], noise_floor=0.15) == 0.0
+
+
+def test_three_stage_cpu_retriever_ranks_planted_target_first() -> None:
+    rng = np.random.default_rng(19)
+    index = ThreeStageMultiVectorIndex(dim=64)
+    target_tokens = l2_normalize_rows(rng.standard_normal((24, 64)).astype(np.float32))
+
+    for i in range(400):
+        toks = rng.standard_normal((32, 64)).astype(np.float32)
+        index.add(f"unit_{i:04d}", compress_token_vectors(toks, max_k=32))
+    index.add("unit_target", compress_token_vectors(target_tokens, max_k=24))
+
+    hits = index.search(target_tokens[:4], top_k=5, shortlist_k=80, rerank_k=25)
+    assert hits[0][0] == "unit_target"
+    assert hits[0][1] > 0.95
+    assert all(0.0 <= score <= 1.0 for _, score in hits)
+
+
+def test_muvera_fde_is_deterministic_fixed_dim_and_normalized() -> None:
+    rng = np.random.default_rng(23)
+    c1 = rng.standard_normal((17, 64)).astype(np.float32)
+    c2 = rng.standard_normal((93, 64)).astype(np.float32)
+    f1 = muvera_fde(c1, num_repetitions=4, num_simhash_bits=4, seed=42)
+    f1_again = muvera_fde(c1, num_repetitions=4, num_simhash_bits=4, seed=42)
+    f2 = muvera_fde(c2, num_repetitions=4, num_simhash_bits=4, seed=42)
+
+    assert f1.shape == f2.shape == (4 * 16 * 64,)
+    np.testing.assert_allclose(f1, f1_again, atol=1e-7)
+    assert abs(float(np.linalg.norm(f1)) - 1.0) < 1e-5
+
+
+def test_same_length_bucketing_and_right_padding_equivalence() -> None:
+    items = [("a", 128), ("b", 64), ("c", 128), ("d", 64), ("e", 128), ("f", 256)]
+    batches = bucket_by_token_length(items, lambda x: x[1], max_batch_size=2)
+    assert [[item[0] for item in b] for b in batches] == [["b", "d"], ["a", "c"], ["e"], ["f"]]
+
+    rng = np.random.default_rng(31)
+    seqs = [
+        rng.standard_normal((5, 16)).astype(np.float32),
+        rng.standard_normal((9, 16)).astype(np.float32),
+        rng.standard_normal((3, 16)).astype(np.float32),
+    ]
+
+    def clean_right_padded_encoder(batch: Sequence[np.ndarray]) -> list[np.ndarray]:
+        max_len = max(s.shape[0] for s in batch)
+        padded = np.zeros((len(batch), max_len, 16), dtype=np.float32)
+        mask = np.zeros((len(batch), max_len), dtype=np.float32)
+        for i, seq in enumerate(batch):
+            padded[i, : seq.shape[0]] = seq
+            mask[i, : seq.shape[0]] = 1.0
+        # Proper attention-masked mean/projection ignores pad positions.
+        outputs: list[np.ndarray] = []
+        for i, seq in enumerate(batch):
+            valid = padded[i] * mask[i][:, None]
+            outputs.append(valid[: seq.shape[0]] * 0.5 + 0.1)
+        return outputs
+
+    ok, diff = verify_right_padding_equivalence(clean_right_padded_encoder, seqs, atol=1e-4)
+    assert ok is True
+    assert diff < 1e-6
+
+    def leaky_right_padded_encoder(batch: Sequence[np.ndarray]) -> list[np.ndarray]:
+        # Buggy unmasked pooling leaks batch max_len into every sample.
+        max_len = max(s.shape[0] for s in batch)
+        return [seq / float(max_len) for seq in batch]
+
+    bad_ok, bad_diff = verify_right_padding_equivalence(leaky_right_padded_encoder, seqs, atol=1e-4)
+    assert bad_ok is False
+    assert bad_diff > 1e-2
+
+
+@pytest.mark.asyncio
+async def test_hybrid_backend_persists_multi_vector_blobs_and_searches_three_stage(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "docs"
+    root.mkdir()
+    doc_a = root / "aurora.md"
+    doc_b = root / "ocean.md"
+    doc_a.write_text("northern lights aurora magnetic storm sky glow", encoding="utf-8")
+    doc_b.write_text("deep sea coral reef marine biology tide", encoding="utf-8")
+
+    store = MediaIndexStore(tmp_path / "index.db")
+    backend = HybridLayoutRetrievalBackend(
+        retrieval_backend=MultiVectorStubBackend(dim=64),
+        layout_backend=StubImageBackend(dim=64, model_id="wemm-stub"),
+    )
+    gpu = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: False,
+        supports_gpu=False,
+    )
+    indexer = MediaIndexer(store=store, backend=backend, gpu=gpu)
+    try:
+        res = await indexer.index_folders([str(root)])
+        assert res["indexed"] == 2
+
+        unit_rows = store.load_unit_vectors(layout_space_id=backend.layout_space_id("mean"))
+        assert len(unit_rows) == 2
+        for urow in unit_rows:
+            assert urow.representation == "multi_vector_int8"
+            assert urow.multi_vector_blob is not None
+            assert len(urow.multi_vector_blob) <= MAX_MV_BYTES_64D
+
+        # Semantic-only search exercises ThreeStageMultiVectorIndex directly.
+        sem = await indexer.search(query="aurora magnetic sky", mode="semantic")
+        assert sem["hits"][0]["path"] == str(doc_a)
+        assert 0.0 <= sem["hits"][0]["score"] <= 1.0
+    finally:
+        store.close()
+
+
+def test_multimodal_eval_harness_and_4way_pca_layout_gate(tmp_path: Path) -> None:
+    items = [
+        EvalItem("i1", "/v/a.md", "document", "astronomy", "nebula telescope galaxy starlight"),
+        EvalItem(
+            "i2",
+            "/v/b.pdf",
+            "pdf",
+            "finance",
+            "quarterly ledger invoice balance",
+            page=2,
+            box=(0.1, 0.2, 0.8, 0.5),
+        ),
+        EvalItem(
+            "i3",
+            "/v/c.wav",
+            "audio",
+            "music",
+            "calm acoustic guitar rain pauses",
+            time_range=(0.0, 30.0),
+        ),
+        EvalItem(
+            "i4",
+            "/v/d.mp4",
+            "video",
+            "sports",
+            "soccer stadium goal replay crowd",
+            time_range=(0.0, 60.0),
+        ),
+    ]
+    queries = [
+        EvalQuery("q1", "galaxy telescope nebula", "document", ("i1",)),
+        EvalQuery(
+            "q2",
+            "invoice quarterly ledger",
+            "pdf",
+            ("i2",),
+            target_page=2,
+            target_box=(0.1, 0.2, 0.8, 0.5),
+        ),
+        EvalQuery("q3", "acoustic guitar rain", "audio", ("i3",), target_time_range=(0.0, 30.0)),
+        EvalQuery("q4", "soccer stadium goal", "video", ("i4",), target_time_range=(0.0, 60.0)),
+    ]
+
+    mv_backend = MultiVectorStubBackend()
+    metrics = evaluate_backend_on_dataset(mv_backend, items, queries)
+    assert metrics.recall_at_10 == 1.0
+    assert metrics.mrr == 1.0
+    assert metrics.page_accuracy == 1.0
+    assert metrics.mean_box_iou == 1.0
+    assert metrics.mean_span_iou == 1.0
+    assert metrics.throughput_files_per_sec > 0.0
+
+    # 4-way PCA gate test with cleanly clustered synthetic embeddings.
+    rng = np.random.default_rng(99)
+    labels = ["cat"] * 12 + ["dog"] * 12 + ["car"] * 12
+    centers = {"cat": np.eye(64)[0], "dog": np.eye(64)[1], "car": np.eye(64)[2]}
+    clean_mat = l2_normalize_rows(
+        np.stack([centers[lbl] + 0.05 * rng.standard_normal(64) for lbl in labels]).astype(
+            np.float32
+        )
+    )
+    noisy_mat = l2_normalize_rows(rng.standard_normal((36, 64)).astype(np.float32))
+    centroids = [np.stack([v, v], axis=0) for v in clean_mat]
+
+    gate_single = evaluate_pca_layout_gate(
+        labels=labels,
+        omnievie_mu_avg=clean_mat,
+        omnievie_mean_high_d=clean_mat,
+        omnievie_centroids=centroids,
+        single_vector_baseline=clean_mat,
+    )
+    assert gate_single.decision == "single_model_omnievie"
+
+    noisy_centroids = [np.stack([v, v], axis=0) for v in noisy_mat]
+    gate_hybrid = evaluate_pca_layout_gate(
+        labels=labels,
+        omnievie_mu_avg=noisy_mat,
+        omnievie_mean_high_d=noisy_mat,
+        omnievie_centroids=noisy_centroids,
+        single_vector_baseline=clean_mat,
+    )
+    assert gate_hybrid.decision == "hybrid_omnievie_plus_single_vector"
+
+    md = render_markdown_report([metrics], gate_single, check_rtx5090_runtime())
+    assert "4-Way Spatial Renderer PCA Layout Gate" in md
+    assert len(MODEL_CANDIDATES) == 4
+
+    # CLI end-to-end smoke test with --stub.
+    ds_path = tmp_path / "dataset.json"
+    ds_path.write_text(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "item_id": it.item_id,
+                        "path": it.path,
+                        "kind": it.kind,
+                        "category": it.category,
+                        "text": it.text,
+                        "page": it.page,
+                        "box": list(it.box) if it.box else None,
+                        "time_range": list(it.time_range) if it.time_range else None,
+                    }
+                    for it in items
+                ],
+                "queries": [
+                    {
+                        "query_id": q.query_id,
+                        "query": q.query,
+                        "kind": q.kind,
+                        "relevant_ids": list(q.relevant_ids),
+                        "target_page": q.target_page,
+                        "target_box": list(q.target_box) if q.target_box else None,
+                        "target_time_range": list(q.target_time_range)
+                        if q.target_time_range
+                        else None,
+                    }
+                    for q in queries
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out"
+    rc = eval_main(["--dataset", str(ds_path), "--output-dir", str(out_dir), "--stub"])
+    assert rc == 0
+    assert (out_dir / "multimodal_eval.json").exists()
+    assert (out_dir / "multimodal_eval.md").exists()
