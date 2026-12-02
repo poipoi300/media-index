@@ -1019,3 +1019,79 @@ def test_four_way_concurrent_legacy_database_opens_succeed_under_contention(
     """R15: repeated 4-way simultaneous opens of fresh legacy DBs never fail on WAL lock."""
     for trial in range(25):
         _run_four_way_legacy_open_trial(tmp_path / f"wal_race_{trial}.db")
+
+
+@pytest.mark.asyncio
+async def test_steps_one_indexing_advances_past_35_corrupt_files_and_retries_on_replace(
+    tmp_path: Path,
+) -> None:
+    """Issue #7: permanently failing files are recorded so steps=1 advances and retries on edit."""
+    root = tmp_path / "mixed"
+    root.mkdir()
+    bad_paths: list[Path] = []
+    for i in range(35):
+        p = root / f"a_bad_{i:02d}.png"
+        p.write_bytes(b"not a valid png image")
+        bad_paths.append(p)
+    good_paths: list[Path] = []
+    for i in range(5):
+        p = root / f"z_good_{i:02d}.png"
+        _write_png(p, (20 + i * 40, 100, 180))
+        good_paths.append(p)
+
+    store = MediaIndexStore(tmp_path / "index.db")
+    backend = StubImageBackend()
+    gpu = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: False,
+        supports_gpu=False,
+    )
+    indexer = MediaIndexer(store=store, backend=backend, gpu=gpu)
+
+    # First steps=1 call hits the first 32 bad files and records their failures.
+    step1 = await indexer.index_folders([str(root)], steps=1, batch_size=32)
+    assert step1["indexed"] == 0
+    assert step1["failed"] == 32
+    assert step1["failed_files"] == 32
+    assert step1["remaining"] == 8
+
+    # Second steps=1 call skips the 32 previously failed files and processes the
+    # remaining 3 bad files + all 5 valid images.
+    step2 = await indexer.index_folders([str(root)], steps=1, batch_size=32)
+    assert step2["skipped"] == 32
+    assert step2["indexed"] == 5
+    assert step2["failed"] == 3
+    assert step2["failed_files"] == 35
+    assert step2["remaining"] == 0
+
+    st = await indexer.status()
+    assert st["indexing"]["indexed_files"] == 5
+    assert st["indexing"]["failed_files"] == 35
+    assert len(st["indexing"]["failed_paths"]) == 35
+
+    # Third call skips everything (both 5 indexed and 35 failed unchanged snapshots).
+    step3 = await indexer.index_folders([str(root)], steps=1, batch_size=32)
+    assert step3["indexed"] == 0
+    assert step3["failed"] == 0
+    assert step3["skipped"] == 40
+    assert step3["remaining"] == 0
+
+    # Replacing a previously failed file with a valid image retries and indexes it.
+    repaired = bad_paths[0]
+    _write_png(repaired, (240, 60, 40))
+    step4 = await indexer.index_folders([str(root)], steps=1, batch_size=32)
+    assert step4["indexed"] == 1
+    assert step4["failed"] == 0
+    assert step4["failed_files"] == 34
+
+    # Deleting a failed file prunes its failure entry cleanly.
+    bad_paths[1].unlink()
+    step5 = await indexer.index_folders([str(root)], steps=1, batch_size=32)
+    assert step5["failed_files"] == 33
+    st_final = await indexer.status()
+    assert st_final["indexing"]["indexed_files"] == 6
+    assert st_final["indexing"]["failed_files"] == 33
+    assert str(repaired.resolve()) not in st_final["indexing"]["failed_paths"]
+    assert str(bad_paths[1].resolve()) not in st_final["indexing"]["failed_paths"]
+    store.close()

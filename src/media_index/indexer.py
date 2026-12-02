@@ -260,6 +260,8 @@ class MediaIndexer:
             "indexed": total_indexed,
             "skipped": total_skipped,
             "pruned": total_pruned,
+            "failed": len(merged_errors),
+            "failed_files": self.store.count_failed_files(last_meta["layout_space_id"]),
             "remaining": total_remaining,
             "errors": merged_errors,
         }
@@ -317,6 +319,8 @@ class MediaIndexer:
                 "indexed": 0,
                 "skipped": 0,
                 "pruned": 0,
+                "failed": 0,
+                "failed_files": self.store.count_failed_files(layout_id),
                 "remaining": 0,
                 "errors": {},
             }
@@ -345,11 +349,20 @@ class MediaIndexer:
                     live_set = {str(abs_path) for abs_path, _, _, _ in discovered}
                     pruned += self.store.prune_missing_under_root(root_str, live_set)
                 for img_path, rel_path, st_size, st_mtime_ns in discovered:
-                    existing = self.store.get_file_meta(str(img_path), layout_id)
+                    path_str = str(img_path)
+                    existing = self.store.get_file_meta(path_str, layout_id)
                     if (
                         existing is not None
                         and existing.size == st_size
                         and existing.mtime_ns == st_mtime_ns
+                    ):
+                        skipped += 1
+                        continue
+                    failed = self.store.get_file_failure(path_str, layout_id)
+                    if (
+                        failed is not None
+                        and failed.size == st_size
+                        and failed.mtime_ns == st_mtime_ns
                     ):
                         skipped += 1
                         continue
@@ -379,7 +392,7 @@ class MediaIndexer:
                 chunk = pending[cursor : cursor + batch_limit]
                 read_items: list[tuple[str, str, Path, Path, bytes, str, int, int]] = []
                 read_failures = 0
-                for root_str, img_path, rel_path, _size, _mtime_ns in chunk:
+                for root_str, img_path, rel_path, st_size, st_mtime_ns in chunk:
                     path_str = str(img_path)
                     try:
                         raw_bytes, digest, real_size, real_mtime = read_regular_file_bytes(
@@ -388,7 +401,17 @@ class MediaIndexer:
                             relative_path=rel_path,
                         )
                     except OSError as exc:
-                        errors[path_str] = str(exc)
+                        err_msg = str(exc)
+                        errors[path_str] = err_msg
+                        if not isinstance(exc, FileNotFoundError):
+                            self.store.record_file_failure(
+                                path=path_str,
+                                root_path=root_str,
+                                size=st_size,
+                                mtime_ns=st_mtime_ns,
+                                layout_space_id=layout_id,
+                                error=err_msg,
+                            )
                         read_failures += 1
                         continue
                     read_items.append(
@@ -435,6 +458,16 @@ class MediaIndexer:
                             break
                         vec = vectors.get(path_str)
                         if vec is None:
+                            err_msg = batch_errors.get(path_str, "Failed to encode image")
+                            errors[path_str] = err_msg
+                            self.store.record_file_failure(
+                                path=path_str,
+                                root_path=root_str,
+                                size=size,
+                                mtime_ns=mtime_ns,
+                                layout_space_id=layout_id,
+                                error=err_msg,
+                            )
                             committed_in_chunk += 1
                             continue
                         wrote = self._commit_indexed_file(
@@ -486,6 +519,8 @@ class MediaIndexer:
                 "indexed": indexed,
                 "skipped": skipped,
                 "pruned": pruned,
+                "failed": len(errors),
+                "failed_files": self.store.count_failed_files(layout_id),
                 "remaining": remaining,
                 "errors": errors,
             }
@@ -881,10 +916,14 @@ class MediaIndexer:
     async def status(self) -> dict[str, Any]:
         """Return combined indexing, GPU lease, and backend status."""
         folders = self.store.list_folders()
+        default_layout = self.backend.layout_space_id(self.default_pool)
+        failed_paths = self.store.list_file_failures(default_layout)
         return {
             "indexing": {
                 "state": self._state.state,
                 "indexed_files": self.store.count_indexed_files(),
+                "failed_files": len(failed_paths),
+                "failed_paths": failed_paths,
                 "total_estimated": self._state.total_estimated,
                 "roots": [root for root, _ in folders],
             },
@@ -893,6 +932,6 @@ class MediaIndexer:
                 "model_id": self.backend.model_id,
                 "representation": self.backend.representation,
                 "dim": self.backend.dim,
-                "default_layout_space_id": self.backend.layout_space_id(self.default_pool),
+                "default_layout_space_id": default_layout,
             },
         }

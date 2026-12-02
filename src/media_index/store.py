@@ -108,6 +108,18 @@ class IndexedFileMeta:
 
 
 @dataclass(frozen=True, slots=True)
+class FailedFileMeta:
+    """Per-layout failure record for unreadable or undecodable files."""
+
+    path: str
+    root_path: str
+    size: int
+    mtime_ns: int
+    layout_space_id: str
+    error: str
+
+
+@dataclass(frozen=True, slots=True)
 class VectorRow:
     """One stored file vector row."""
 
@@ -218,6 +230,20 @@ class MediaIndexStore:
                 )
                 self._conn.execute(
                     """
+                    CREATE TABLE IF NOT EXISTS file_failures (
+                        path TEXT NOT NULL,
+                        root_path TEXT NOT NULL,
+                        layout_space_id TEXT NOT NULL,
+                        source_size INTEGER NOT NULL,
+                        source_mtime_ns INTEGER NOT NULL,
+                        error TEXT NOT NULL,
+                        failed_at REAL NOT NULL,
+                        PRIMARY KEY (path, layout_space_id)
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
                     CREATE VIRTUAL TABLE IF NOT EXISTS fts_files USING fts5(
                         path UNINDEXED,
                         filename,
@@ -234,6 +260,13 @@ class MediaIndexStore:
                 self._conn.execute("CREATE INDEX IF NOT EXISTS idx_files_stem_cf ON files(stem_cf)")
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_vectors_space ON file_vectors(layout_space_id)"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_failures_root ON file_failures(root_path)"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_failures_space "
+                    "ON file_failures(layout_space_id)"
                 )
                 self._conn.execute("COMMIT")
             except BaseException:
@@ -315,6 +348,86 @@ class MediaIndexStore:
             file_sha256=str(row["source_sha256"]),
             layout_space_id=str(row["layout_space_id"]),
         )
+
+    def get_file_failure(self, path: str, layout_space_id: str) -> FailedFileMeta | None:
+        """Fetch a recorded indexing failure for a path and layout space."""
+        row = self._conn.execute(
+            """
+            SELECT path, root_path, source_size, source_mtime_ns, layout_space_id, error
+            FROM file_failures
+            WHERE path = ? AND layout_space_id = ?
+            """,
+            (path, layout_space_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return FailedFileMeta(
+            path=str(row["path"]),
+            root_path=str(row["root_path"]),
+            size=int(row["source_size"]),
+            mtime_ns=int(row["source_mtime_ns"]),
+            layout_space_id=str(row["layout_space_id"]),
+            error=str(row["error"]),
+        )
+
+    def record_file_failure(
+        self,
+        *,
+        path: str,
+        root_path: str,
+        size: int,
+        mtime_ns: int,
+        layout_space_id: str,
+        error: str,
+    ) -> None:
+        """Persist a per-snapshot indexing failure so incremental batches advance past it."""
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO file_failures (
+                    path, root_path, layout_space_id, source_size, source_mtime_ns,
+                    error, failed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(path, layout_space_id) DO UPDATE SET
+                    root_path = excluded.root_path,
+                    source_size = excluded.source_size,
+                    source_mtime_ns = excluded.source_mtime_ns,
+                    error = excluded.error,
+                    failed_at = excluded.failed_at
+                """,
+                (path, root_path, layout_space_id, size, mtime_ns, error, time.time()),
+            )
+
+    def list_file_failures(self, layout_space_id: str | None = None) -> dict[str, str]:
+        """Return failed file paths mapped to their error message."""
+        if layout_space_id is not None:
+            rows = self._conn.execute(
+                """
+                SELECT path, error FROM file_failures
+                WHERE layout_space_id = ?
+                ORDER BY path
+                """,
+                (layout_space_id,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT path, error FROM file_failures ORDER BY path"
+            ).fetchall()
+        return {str(row["path"]): str(row["error"]) for row in rows}
+
+    def count_failed_files(self, layout_space_id: str | None = None) -> int:
+        """Count distinct paths currently recorded in ``file_failures``."""
+        if layout_space_id is not None:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM file_failures WHERE layout_space_id = ?",
+                (layout_space_id,),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT COUNT(DISTINCT path) AS n FROM file_failures"
+            ).fetchone()
+        return int(row["n"]) if row is not None else 0
 
     def resolve_root_for_path(self, path: Path) -> str:
         """Return the matching registered root for ``path``, else existing root, else parent."""
@@ -448,6 +561,10 @@ class MediaIndexStore:
                     "INSERT INTO fts_files (path, filename, stem) VALUES (?, ?, ?)",
                     (path, p.name, p.stem),
                 )
+                self._conn.execute(
+                    "DELETE FROM file_failures WHERE path = ? AND layout_space_id = ?",
+                    (path, layout_space_id),
+                )
                 self._conn.execute("COMMIT")
             except BaseException:
                 self._conn.execute("ROLLBACK")
@@ -457,17 +574,28 @@ class MediaIndexStore:
         return True
 
     def prune_missing_under_root(self, root_path: str, live_paths: set[str]) -> int:
-        """Delete files recorded under root_path that are no longer on disk."""
+        """Delete files and stale failure records under root_path no longer on disk."""
         rows = self._conn.execute(
             "SELECT path FROM files WHERE root_path = ?", (root_path,)
         ).fetchall()
         stale = [str(row["path"]) for row in rows if str(row["path"]) not in live_paths]
-        if not stale:
+        fail_rows = self._conn.execute(
+            "SELECT DISTINCT path FROM file_failures WHERE root_path = ?", (root_path,)
+        ).fetchall()
+        stale_failures = [
+            str(row["path"]) for row in fail_rows if str(row["path"]) not in live_paths
+        ]
+        if not stale and not stale_failures:
             return 0
         with self._conn:
             for path in stale:
                 self._conn.execute("DELETE FROM fts_files WHERE path = ?", (path,))
                 self._conn.execute("DELETE FROM files WHERE path = ?", (path,))
+            for path in stale_failures:
+                self._conn.execute(
+                    "DELETE FROM file_failures WHERE root_path = ? AND path = ?",
+                    (root_path, path),
+                )
         return len(stale)
 
     def count_indexed_files(self) -> int:
