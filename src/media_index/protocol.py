@@ -11,9 +11,11 @@ PROTOCOL_VERSION = 1
 PoolMode = Literal["mean", "max"]
 DeviceRequest = Literal["auto", "cpu", "gpu"]
 DeviceUsed = Literal["cpu", "gpu"]
+SearchMode = Literal["hybrid", "fts", "semantic"]
 
 VALID_POOLS: frozenset[str] = frozenset({"mean", "max"})
 VALID_DEVICES: frozenset[str] = frozenset({"auto", "cpu", "gpu"})
+VALID_SEARCH_MODES: frozenset[str] = frozenset({"hybrid", "fts", "semantic"})
 
 MISSING: Any = object()
 
@@ -71,6 +73,18 @@ def validate_device(value: Any, default: DeviceRequest = "auto") -> DeviceReques
     if not isinstance(value, str) or value not in VALID_DEVICES:
         raise ProtocolError(
             "invalid_device", f"Expected device in {sorted(VALID_DEVICES)}, got {value!r}"
+        )
+    return value  # type: ignore[return-value]
+
+
+def validate_search_mode(value: Any, default: SearchMode = "hybrid") -> SearchMode:
+    """Validate and normalize a search mode field (``hybrid``, ``fts``, or ``semantic``)."""
+    if value is MISSING:
+        return default
+    if not isinstance(value, str) or value not in VALID_SEARCH_MODES:
+        raise ProtocolError(
+            "invalid_search_mode",
+            f"Expected mode in {sorted(VALID_SEARCH_MODES)}, got {value!r}",
         )
     return value  # type: ignore[return-value]
 

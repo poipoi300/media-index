@@ -4,26 +4,52 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import os
 import stat
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from PIL import Image
 
+from media_index.audio import (
+    AudioPipelineOptions,
+    extract_audio_units,
+    extract_video_segments,
+)
 from media_index.backend import EmbeddingBackend, open_directory_fd, read_regular_file_bytes
+from media_index.documents import (
+    DocumentExtractionOptions,
+    extract_document_units,
+    extract_image_ocr_unit,
+)
 from media_index.gpu_manager import GpuResourceManager
-from media_index.protocol import DeviceRequest, DeviceUsed, PoolMode, SearchHit
+from media_index.multivector import (
+    MultiVectorRecord,
+    ThreeStageMultiVectorIndex,
+    l2_normalize_rows,
+)
+from media_index.protocol import DeviceRequest, DeviceUsed, PoolMode, SearchHit, SearchMode
 from media_index.store import (
     MediaIndexStore,
+    UnitRecord,
+    classify_file_kind,
     is_skipped_dir,
     is_supported_image,
 )
 
 ESTIMATED_SECONDS_PER_IMAGE = 0.04
+ESTIMATED_SECONDS_BY_KIND: dict[str, float] = {
+    "image": 0.04,
+    "pdf": 0.25,
+    "document": 0.02,
+    "code": 0.02,
+    "audio": 0.60,
+    "video": 1.20,
+}
 
 
 async def _run_in_thread_shielded[T](fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
@@ -67,16 +93,26 @@ class _PausedIndexJob:
     batch_size: int
     pool: PoolMode
     device: DeviceRequest
+    include_code: bool | None = None
 
 
-def _discover_images_anchored(
+def _pool_vectors(vectors: Sequence[np.ndarray], pool: PoolMode) -> np.ndarray:
+    """Pool multiple unit vectors into one L2-normalized file layout vector."""
+    mat = np.stack([np.asarray(v, dtype=np.float32) for v in vectors], axis=0)
+    pooled = mat.max(axis=0) if pool == "max" else mat.mean(axis=0)
+    return l2_normalize_rows(pooled)
+
+
+def _discover_files_anchored(
     resolved_root: Path,
     root_fd: int,
     excludes: Sequence[str] = (),
-) -> tuple[list[tuple[Path, Path, int, int]], bool]:
+    *,
+    include_code: bool = False,
+) -> tuple[list[tuple[Path, Path, str, int, int]], bool]:
     """Walk an already-opened verified root directory descriptor without following symlinks.
 
-    Returns ``([(abs_path, rel_path, size, mtime_ns), ...], scan_complete)``.
+    Returns ``([(abs_path, rel_path, kind, size, mtime_ns), ...], scan_complete)``.
     Every subdirectory is opened via ``O_NOFOLLOW | O_DIRECTORY`` relative to its
     parent descriptor so concurrent pathname swaps cannot escape ``root_fd``.
     """
@@ -90,7 +126,7 @@ def _discover_images_anchored(
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
-    found: list[tuple[Path, Path, int, int]] = []
+    found: list[tuple[Path, Path, str, int, int]] = []
     scan_error = False
 
     def _walk(cur_fd: int, rel_dir: Path) -> None:
@@ -121,9 +157,10 @@ def _discover_images_anchored(
                 continue
             if not stat.S_ISREG(st.st_mode):
                 continue
-            if not is_supported_image(abs_path):
+            kind = classify_file_kind(abs_path, include_code=include_code)
+            if kind is None:
                 continue
-            found.append((abs_path, rel_path, st.st_size, st.st_mtime_ns))
+            found.append((abs_path, rel_path, kind, st.st_size, st.st_mtime_ns))
 
         for name, sub_rel in subdirs:
             try:
@@ -140,12 +177,46 @@ def _discover_images_anchored(
     return found, not scan_error
 
 
-def discover_images(root: Path, excludes: Sequence[str] = ()) -> tuple[list[Path], bool]:
-    """Walk ``root`` yielding safe regular images and whether the scan completed cleanly.
+def _discover_images_anchored(
+    resolved_root: Path,
+    root_fd: int,
+    excludes: Sequence[str] = (),
+) -> tuple[list[tuple[Path, Path, int, int]], bool]:
+    """Backwards-compatible anchored image-only discovery helper."""
+    entries, complete = _discover_files_anchored(
+        resolved_root, root_fd, excludes=excludes, include_code=False
+    )
+    images = [
+        (abs_p, rel_p, sz, mt)
+        for abs_p, rel_p, kind, sz, mt in entries
+        if kind == "image" and is_supported_image(abs_p)
+    ]
+    return images, complete
 
-    Anchors traversal to a single verified root directory descriptor opened
-    without following symlinks, rejecting symlinks and special files.
-    """
+
+def discover_files(
+    root: Path,
+    excludes: Sequence[str] = (),
+    *,
+    include_code: bool = False,
+) -> tuple[list[tuple[Path, str]], bool]:
+    """Walk ``root`` yielding safe regular indexable ``(path, kind)`` pairs."""
+    resolved_root = root.expanduser().resolve()
+    try:
+        root_fd = open_directory_fd(resolved_root)
+    except OSError:
+        return [], False
+    try:
+        entries, scan_complete = _discover_files_anchored(
+            resolved_root, root_fd, excludes=excludes, include_code=include_code
+        )
+    finally:
+        os.close(root_fd)
+    return [(abs_path, kind) for abs_path, _, kind, _, _ in entries], scan_complete
+
+
+def discover_images(root: Path, excludes: Sequence[str] = ()) -> tuple[list[Path], bool]:
+    """Walk ``root`` yielding safe regular images and whether the scan completed cleanly."""
     resolved_root = root.expanduser().resolve()
     try:
         root_fd = open_directory_fd(resolved_root)
@@ -161,7 +232,7 @@ def discover_images(root: Path, excludes: Sequence[str] = ()) -> tuple[list[Path
 
 
 class MediaIndexer:
-    """Coordinates incremental image indexing, ad-hoc embedding, and hybrid search."""
+    """Coordinates incremental multimodal indexing, ad-hoc embedding, and hybrid search."""
 
     def __init__(
         self,
@@ -170,17 +241,65 @@ class MediaIndexer:
         backend: EmbeddingBackend,
         gpu: GpuResourceManager,
         default_pool: PoolMode = "mean",
+        document_options: DocumentExtractionOptions | None = None,
+        audio_options: AudioPipelineOptions | None = None,
     ) -> None:
         self.store = store
         self.backend = backend
         self.gpu = gpu
         self.default_pool: PoolMode = default_pool
+        self.document_options = document_options or DocumentExtractionOptions()
+        self.audio_options = audio_options or AudioPipelineOptions()
         self._state = IndexingState()
         self._pause_event = asyncio.Event()
         self._pause_event.set()
         self._paused_jobs: list[_PausedIndexJob] = []
         self._active_index_runs = 0
         self._control_barrier: Callable[[], Awaitable[None]] | None = None
+
+    def add_root(
+        self,
+        root: str,
+        *,
+        excludes: Sequence[str] = (),
+        include_code: bool = False,
+        deepseek_ocr: bool = False,
+    ) -> dict[str, Any]:
+        """Register or update a folder root with optional excludes and opt-in flags."""
+        resolved = str(Path(root).expanduser().resolve())
+        self.store.upsert_folder(
+            resolved,
+            excludes=excludes,
+            include_code=include_code,
+            deepseek_ocr=deepseek_ocr,
+        )
+        return {
+            "root_path": resolved,
+            "excludes": list(excludes),
+            "include_code": include_code,
+            "deepseek_ocr": deepseek_ocr,
+        }
+
+    def remove_root(self, root: str) -> dict[str, Any]:
+        """Remove a folder root and delete all its indexed files, units, and vectors."""
+        resolved = str(Path(root).expanduser().resolve())
+        removed = self.store.remove_folder(resolved)
+        return {"root_path": resolved, **removed}
+
+    def list_roots(self) -> dict[str, Any]:
+        """Return all registered folder roots and their configurations."""
+        configs = self.store.list_folder_configs()
+        return {
+            "roots": [
+                {
+                    "root_path": cfg.root_path,
+                    "excludes": list(cfg.excludes),
+                    "include_code": cfg.include_code,
+                    "deepseek_ocr": cfg.deepseek_ocr,
+                }
+                for cfg in configs
+            ]
+        }
 
     def set_control_barrier(self, barrier: Callable[[], Awaitable[None]] | None) -> None:
         """Register an async boundary hook that services pending control RPCs."""
@@ -237,6 +356,7 @@ class MediaIndexer:
                 batch_size=job.batch_size,
                 pool=job.pool,
                 device=job.device,
+                include_code=job.include_code,
                 _requeue_front=True,
             )
             last_meta = {
@@ -270,18 +390,253 @@ class MediaIndexer:
         self,
         roots: Sequence[str],
         excludes: Sequence[str] = (),
+        *,
+        include_code: bool | None = None,
     ) -> dict[str, Any]:
-        """Count discoverable images under ``roots`` and estimate indexing duration."""
+        """Count discoverable files by kind under ``roots`` and estimate indexing duration."""
+        counts: dict[str, int] = {
+            "image": 0,
+            "pdf": 0,
+            "document": 0,
+            "audio": 0,
+            "video": 0,
+        }
         total = 0
+        est_seconds = 0.0
         for raw_root in roots:
-            found, _ = discover_images(Path(raw_root), excludes=excludes)
-            total += len(found)
+            resolved = Path(raw_root).expanduser().resolve()
+            cfg = self.store.get_folder_config(str(resolved))
+            eff_code = (
+                include_code
+                if include_code is not None
+                else (cfg.include_code if cfg is not None else False)
+            )
+            found, _ = discover_files(resolved, excludes=excludes, include_code=eff_code)
+            for _path, kind in found:
+                counts[kind] = counts.get(kind, 0) + 1
+                total += 1
+                est_seconds += ESTIMATED_SECONDS_BY_KIND.get(kind, ESTIMATED_SECONDS_PER_IMAGE)
         self._state.total_estimated = total
         return {
-            "counts": {"image": total},
+            "counts": counts,
             "total_files": total,
-            "estimated_seconds": round(total * ESTIMATED_SECONDS_PER_IMAGE, 2),
+            "estimated_seconds": round(est_seconds, 2),
         }
+
+    async def _build_non_image_units(
+        self,
+        *,
+        path: Path,
+        root_str: str,
+        kind: str,
+        raw_bytes: bytes,
+        use_pool: PoolMode,
+        device_used: DeviceUsed,
+        deepseek_ocr: bool,
+    ) -> tuple[np.ndarray, list[UnitRecord]]:
+        """Extract multimodal units and embed them into layout + unit retrieval vectors."""
+        path_str = str(path)
+        encode_mv_fn = getattr(self.backend, "encode_text_multi_vector", None)
+
+        if kind in ("pdf", "document", "code"):
+            doc_opts = (
+                replace(self.document_options, deepseek_ocr_enabled=True)
+                if deepseek_ocr and not self.document_options.deepseek_ocr_enabled
+                else self.document_options
+            )
+            extracted = await _run_in_thread_shielded(
+                extract_document_units, path, raw_bytes, options=doc_opts
+            )
+            texts = [u.text or path.name for u in extracted]
+            text_vecs = await _run_in_thread_shielded(
+                self.backend.encode_texts, texts, pool=use_pool, device=device_used
+            )
+            page_img_items = [
+                (f"{path_str}#page={u.page}", u.page_image_bytes)
+                for u in extracted
+                if u.page_image_bytes is not None
+            ]
+            page_img_vecs: dict[str, np.ndarray] = {}
+            if page_img_items:
+                page_img_vecs, _ = await _run_in_thread_shielded(
+                    self.backend.encode_image_bytes,
+                    page_img_items,
+                    pool=use_pool,
+                    device=device_used,
+                )
+
+            unit_records: list[UnitRecord] = []
+            unit_vecs: list[np.ndarray] = []
+            for idx, ex in enumerate(extracted):
+                t_vec = text_vecs[idx]
+                img_key = f"{path_str}#page={ex.page}"
+                p_vec = page_img_vecs.get(img_key)
+                u_vec = l2_normalize_rows(0.5 * t_vec + 0.5 * p_vec) if p_vec is not None else t_vec
+                unit_vecs.append(u_vec)
+                mv: MultiVectorRecord | None = None
+                if callable(encode_mv_fn):
+                    mv = await _run_in_thread_shielded(
+                        encode_mv_fn, ex.text or path.name, device=device_used
+                    )
+                uid = (
+                    f"{path_str}#page={ex.page}"
+                    if ex.page is not None
+                    else f"{path_str}#unit={ex.unit_index}"
+                )
+                unit_records.append(
+                    UnitRecord(
+                        unit_id=uid,
+                        kind=ex.kind,
+                        unit_index=ex.unit_index,
+                        page=ex.page,
+                        box=ex.box,
+                        char_start=ex.char_start,
+                        char_end=ex.char_end,
+                        text=ex.text,
+                        vector=u_vec,
+                        multi_vector=mv,
+                    )
+                )
+            file_vec = _pool_vectors(unit_vecs, use_pool) if unit_vecs else text_vecs[0]
+            return file_vec, unit_records
+
+        if kind == "audio":
+            audio_units = await _run_in_thread_shielded(
+                extract_audio_units, path, options=self.audio_options
+            )
+            if not audio_units:
+                fallback_mat = await _run_in_thread_shielded(
+                    self.backend.encode_texts, [path.name], pool=use_pool, device=device_used
+                )
+                return fallback_mat[0], [
+                    UnitRecord(
+                        unit_id=f"{path_str}#audio=0",
+                        kind="audio",
+                        unit_index=0,
+                        start_sec=0.0,
+                        end_sec=0.0,
+                        text="",
+                        vector=fallback_mat[0],
+                    )
+                ]
+            docs = [au.document or path.name for au in audio_units]
+            doc_vecs = await _run_in_thread_shielded(
+                self.backend.encode_texts, docs, pool=use_pool, device=device_used
+            )
+            unit_records = []
+            for idx, au in enumerate(audio_units):
+                mv = None
+                if callable(encode_mv_fn):
+                    mv = await _run_in_thread_shielded(
+                        encode_mv_fn, au.document or path.name, device=device_used
+                    )
+                unit_records.append(
+                    UnitRecord(
+                        unit_id=f"{path_str}#audio={au.unit_index}",
+                        kind="audio",
+                        unit_index=au.unit_index,
+                        start_sec=au.start_sec,
+                        end_sec=au.end_sec,
+                        text=au.document,
+                        transcript=au.transcript,
+                        features_json=json.dumps(au.features.to_dict(), sort_keys=True),
+                        caption=au.caption,
+                        vector=doc_vecs[idx],
+                        multi_vector=mv,
+                    )
+                )
+            file_vec = _pool_vectors(list(doc_vecs), use_pool)
+            return file_vec, unit_records
+
+        if kind == "video":
+            segments = await _run_in_thread_shielded(extract_video_segments, path)
+            audio_units = await _run_in_thread_shielded(
+                extract_audio_units, path, options=self.audio_options
+            )
+            unit_records = []
+            pooled_inputs: list[np.ndarray] = []
+            next_idx = 0
+
+            # 1) Native 60 s visual frame segments.
+            for seg in segments:
+                frame_items = [
+                    (f"{path_str}#vseg={seg.unit_index}#f={fi}", img_b)
+                    for fi, img_b in enumerate(seg.frame_images)
+                ]
+                frame_vecs_map, _ = await _run_in_thread_shielded(
+                    self.backend.encode_image_bytes,
+                    frame_items,
+                    pool=use_pool,
+                    device=device_used,
+                )
+                seg_vecs = [frame_vecs_map[k] for k, _ in frame_items if k in frame_vecs_map]
+                if not seg_vecs:
+                    continue
+                seg_vec = _pool_vectors(seg_vecs, use_pool)
+                pooled_inputs.append(seg_vec)
+                unit_records.append(
+                    UnitRecord(
+                        unit_id=f"{path_str}#vseg={seg.unit_index}",
+                        kind="video",
+                        unit_index=next_idx,
+                        start_sec=seg.start_sec,
+                        end_sec=seg.end_sec,
+                        text="",
+                        vector=seg_vec,
+                    )
+                )
+                next_idx += 1
+
+            # 2) Video soundtrack through the 30 s audio-as-described-text pipeline.
+            if audio_units:
+                docs = [au.document or path.name for au in audio_units]
+                doc_vecs = await _run_in_thread_shielded(
+                    self.backend.encode_texts, docs, pool=use_pool, device=device_used
+                )
+                for idx, au in enumerate(audio_units):
+                    pooled_inputs.append(doc_vecs[idx])
+                    mv = None
+                    if callable(encode_mv_fn):
+                        mv = await _run_in_thread_shielded(
+                            encode_mv_fn, au.document or path.name, device=device_used
+                        )
+                    unit_records.append(
+                        UnitRecord(
+                            unit_id=f"{path_str}#vaudio={au.unit_index}",
+                            kind="video",
+                            unit_index=next_idx,
+                            start_sec=au.start_sec,
+                            end_sec=au.end_sec,
+                            text=au.document,
+                            transcript=au.transcript,
+                            features_json=json.dumps(au.features.to_dict(), sort_keys=True),
+                            caption=au.caption,
+                            vector=doc_vecs[idx],
+                            multi_vector=mv,
+                        )
+                    )
+                    next_idx += 1
+
+            if not pooled_inputs:
+                fallback_mat = await _run_in_thread_shielded(
+                    self.backend.encode_texts, [path.name], pool=use_pool, device=device_used
+                )
+                pooled_inputs.append(fallback_mat[0])
+                unit_records.append(
+                    UnitRecord(
+                        unit_id=f"{path_str}#vseg=0",
+                        kind="video",
+                        unit_index=0,
+                        start_sec=0.0,
+                        end_sec=0.0,
+                        text="",
+                        vector=fallback_mat[0],
+                    )
+                )
+            return _pool_vectors(pooled_inputs, use_pool), unit_records
+
+        _ = root_str
+        raise ValueError(f"Unsupported non-image kind: {kind!r}")
 
     async def index_folders(
         self,
@@ -292,9 +647,10 @@ class MediaIndexer:
         batch_size: int = 32,
         pool: PoolMode | None = None,
         device: DeviceRequest = "auto",
+        include_code: bool | None = None,
         _requeue_front: bool = False,
     ) -> dict[str, Any]:
-        """Incrementally index image folders, committing progress per file."""
+        """Incrementally index multimodal folders, committing progress per file."""
         use_pool = pool or self.default_pool
         layout_id = self.backend.layout_space_id(use_pool)
         batch_limit = max(1, int(batch_size))
@@ -310,6 +666,7 @@ class MediaIndexer:
                     batch_size=batch_limit,
                     pool=use_pool,
                     device=device,
+                    include_code=include_code,
                 ),
                 front=_requeue_front,
             )
@@ -327,7 +684,7 @@ class MediaIndexer:
 
         self._active_index_runs += 1
         self._state.state = "running"
-        pending: list[tuple[str, Path, Path, int, int]] = []
+        pending: list[tuple[str, Path, Path, str, int, int, bool]] = []
         skipped = 0
         pruned = 0
         root_fds: dict[str, int] = {}
@@ -341,15 +698,25 @@ class MediaIndexer:
                         root_fds[root_str] = open_directory_fd(resolved_root)
                     except OSError:
                         continue
-                self.store.upsert_folder(root_str, excludes=excludes)
-                discovered, scan_complete = _discover_images_anchored(
-                    resolved_root, root_fds[root_str], excludes=excludes
+                self.store.upsert_folder(root_str, excludes=excludes, include_code=include_code)
+                folder_cfg = self.store.get_folder_config(root_str)
+                eff_code = (
+                    include_code
+                    if include_code is not None
+                    else (folder_cfg.include_code if folder_cfg is not None else False)
+                )
+                eff_deepseek = folder_cfg.deepseek_ocr if folder_cfg is not None else False
+                discovered, scan_complete = _discover_files_anchored(
+                    resolved_root,
+                    root_fds[root_str],
+                    excludes=excludes,
+                    include_code=eff_code,
                 )
                 if scan_complete:
-                    live_set = {str(abs_path) for abs_path, _, _, _ in discovered}
+                    live_set = {str(abs_path) for abs_path, _, _, _, _ in discovered}
                     pruned += self.store.prune_missing_under_root(root_str, live_set)
-                for img_path, rel_path, st_size, st_mtime_ns in discovered:
-                    path_str = str(img_path)
+                for file_path, rel_path, kind, st_size, st_mtime_ns in discovered:
+                    path_str = str(file_path)
                     existing = self.store.get_file_meta(path_str, layout_id)
                     if (
                         existing is not None
@@ -366,7 +733,9 @@ class MediaIndexer:
                     ):
                         skipped += 1
                         continue
-                    pending.append((root_str, img_path, rel_path, st_size, st_mtime_ns))
+                    pending.append(
+                        (root_str, file_path, rel_path, kind, st_size, st_mtime_ns, eff_deepseek)
+                    )
 
             self._state.total_estimated = skipped + len(pending)
             indexed = 0
@@ -390,13 +759,22 @@ class MediaIndexer:
                     effective_req = device
 
                 chunk = pending[cursor : cursor + batch_limit]
-                read_items: list[tuple[str, str, Path, Path, bytes, str, int, int]] = []
+                read_images: list[tuple[str, str, Path, Path, bytes, str, int, int, bool]] = []
+                read_others: list[tuple[str, str, Path, Path, str, bytes, str, int, int, bool]] = []
                 read_failures = 0
-                for root_str, img_path, rel_path, st_size, st_mtime_ns in chunk:
-                    path_str = str(img_path)
+                for (
+                    root_str,
+                    file_path,
+                    rel_path,
+                    kind,
+                    st_size,
+                    st_mtime_ns,
+                    use_deepseek,
+                ) in chunk:
+                    path_str = str(file_path)
                     try:
                         raw_bytes, digest, real_size, real_mtime = read_regular_file_bytes(
-                            img_path,
+                            file_path,
                             root_fd=root_fds[root_str],
                             relative_path=rel_path,
                         )
@@ -414,25 +792,42 @@ class MediaIndexer:
                             )
                         read_failures += 1
                         continue
-                    read_items.append(
-                        (
-                            root_str,
-                            path_str,
-                            img_path,
-                            rel_path,
-                            raw_bytes,
-                            digest,
-                            real_size,
-                            real_mtime,
+                    if kind == "image":
+                        read_images.append(
+                            (
+                                root_str,
+                                path_str,
+                                file_path,
+                                rel_path,
+                                raw_bytes,
+                                digest,
+                                real_size,
+                                real_mtime,
+                                use_deepseek,
+                            )
                         )
-                    )
+                    else:
+                        read_others.append(
+                            (
+                                root_str,
+                                path_str,
+                                file_path,
+                                rel_path,
+                                kind,
+                                raw_bytes,
+                                digest,
+                                real_size,
+                                real_mtime,
+                                use_deepseek,
+                            )
+                        )
 
                 committed_in_chunk = read_failures
-                if read_items:
+                if read_images:
                     async with self.gpu.inference_slot(effective_req) as device_used:
                         vectors, batch_errors = await _run_in_thread_shielded(
                             self.backend.encode_image_bytes,
-                            [(item[1], item[4]) for item in read_items],
+                            [(item[1], item[4]) for item in read_images],
                             pool=use_pool,
                             device=device_used,
                         )
@@ -447,7 +842,8 @@ class MediaIndexer:
                         digest,
                         size,
                         mtime_ns,
-                    ) in read_items:
+                        use_deepseek,
+                    ) in read_images:
                         if self._control_barrier is not None:
                             await self._control_barrier()
                         else:
@@ -470,6 +866,26 @@ class MediaIndexer:
                             )
                             committed_in_chunk += 1
                             continue
+                        img_opts = (
+                            replace(self.document_options, deepseek_ocr_enabled=True)
+                            if use_deepseek and not self.document_options.deepseek_ocr_enabled
+                            else self.document_options
+                        )
+                        ocr_unit = await _run_in_thread_shielded(
+                            extract_image_ocr_unit, raw_bytes, options=img_opts
+                        )
+                        img_units = [
+                            UnitRecord(
+                                unit_id=f"{path_str}#image=0",
+                                kind="image",
+                                unit_index=0,
+                                box=ocr_unit.box,
+                                char_start=ocr_unit.char_start,
+                                char_end=ocr_unit.char_end,
+                                text=ocr_unit.text,
+                                vector=vec,
+                            )
+                        ]
                         wrote = self._commit_indexed_file(
                             path=img_path,
                             root_path=root_str,
@@ -477,8 +893,75 @@ class MediaIndexer:
                             digest=digest,
                             size=size,
                             mtime_ns=mtime_ns,
+                            kind="image",
                             layout_id=layout_id,
                             vec=vec,
+                            units=img_units,
+                            root_fd=root_fds[root_str],
+                            relative_path=rel_path,
+                        )
+                        committed_in_chunk += 1
+                        if wrote:
+                            indexed += 1
+                            self._state.processed_in_run += 1
+
+                if not paused_mid_run and read_others:
+                    for (
+                        root_str,
+                        path_str,
+                        file_path,
+                        rel_path,
+                        kind,
+                        raw_bytes,
+                        digest,
+                        size,
+                        mtime_ns,
+                        use_deepseek,
+                    ) in read_others:
+                        if self._control_barrier is not None:
+                            await self._control_barrier()
+                        else:
+                            await asyncio.sleep(0)
+                        if not self._pause_event.is_set():
+                            self._state.state = "paused"
+                            paused_mid_run = True
+                            break
+                        try:
+                            async with self.gpu.inference_slot(effective_req) as device_used:
+                                file_vec, unit_records = await self._build_non_image_units(
+                                    path=file_path,
+                                    root_str=root_str,
+                                    kind=kind,
+                                    raw_bytes=raw_bytes,
+                                    use_pool=use_pool,
+                                    device_used=device_used,
+                                    deepseek_ocr=use_deepseek,
+                                )
+                        except Exception as exc:
+                            err_msg = str(exc)
+                            errors[path_str] = err_msg
+                            self.store.record_file_failure(
+                                path=path_str,
+                                root_path=root_str,
+                                size=size,
+                                mtime_ns=mtime_ns,
+                                layout_space_id=layout_id,
+                                error=err_msg,
+                            )
+                            committed_in_chunk += 1
+                            continue
+
+                        wrote = self._commit_indexed_file(
+                            path=file_path,
+                            root_path=root_str,
+                            raw_bytes=raw_bytes,
+                            digest=digest,
+                            size=size,
+                            mtime_ns=mtime_ns,
+                            kind=kind,
+                            layout_id=layout_id,
+                            vec=file_vec,
+                            units=unit_records,
                             root_fd=root_fds[root_str],
                             relative_path=rel_path,
                         )
@@ -506,6 +989,7 @@ class MediaIndexer:
                         batch_size=batch_limit,
                         pool=use_pool,
                         device=device,
+                        include_code=include_code,
                     ),
                     front=_requeue_front,
                 )
@@ -582,6 +1066,8 @@ class MediaIndexer:
         mtime_ns: int,
         layout_id: str,
         vec: np.ndarray,
+        kind: str = "image",
+        units: Sequence[UnitRecord] = (),
         root_fd: int | None = None,
         relative_path: Path | None = None,
     ) -> bool:
@@ -593,11 +1079,12 @@ class MediaIndexer:
         """
         width: int | None = None
         height: int | None = None
-        try:
-            with Image.open(io.BytesIO(raw_bytes)) as img:
-                width, height = img.size
-        except Exception:
-            pass
+        if kind == "image":
+            try:
+                with Image.open(io.BytesIO(raw_bytes)) as img:
+                    width, height = img.size
+            except Exception:
+                pass
 
         def _validate_snapshot() -> bool:
             if root_fd is not None:
@@ -643,11 +1130,14 @@ class MediaIndexer:
             size=size,
             mtime_ns=mtime_ns,
             digest=digest,
-            kind="image",
+            kind=kind,
             width=width,
             height=height,
             layout_space_id=layout_id,
             vector=vec,
+            units=units,
+            model_id=self.backend.model_id,
+            representation=self.backend.representation,
             validate_before_write=_validate_snapshot,
         )
 
@@ -867,17 +1357,51 @@ class MediaIndexer:
         limit: int = 50,
         pool: PoolMode | None = None,
         device: DeviceRequest = "auto",
+        mode: SearchMode = "hybrid",
     ) -> dict[str, Any]:
-        """Hybrid FTS5 exact filename + semantic vector search with normalized [0, 1] scores."""
+        """Hybrid FTS5 + multi/single-vector search with normalized [0, 1] scores and locations."""
         use_pool = pool or self.default_pool
         layout_id = self.backend.layout_space_id(use_pool)
         max_hits = max(1, min(int(limit), 1000))
 
-        fts_hits = self.store.fts_search_paths(query, roots=roots, kinds=kinds, limit=max_hits * 2)
-        rows = self.store.load_vectors(layout_space_id=layout_id, roots=roots, kinds=kinds)
+        fts_hits = (
+            []
+            if mode == "semantic"
+            else self.store.fts_search_units(query, roots=roots, kinds=kinds, limit=max_hits * 2)
+        )
+        if mode == "fts":
+            ranked_fts = [
+                SearchHit(
+                    path=h.path,
+                    kind=h.kind,
+                    score=h.score,
+                    page=h.page,
+                    box=h.box,
+                    time_range=h.time_range,
+                    snippet=h.snippet,
+                )
+                for h in fts_hits
+            ]
+            ranked_fts.sort(key=lambda hit: (-hit.score, hit.path))
+            return {"mode": mode, "hits": [hit.to_dict() for hit in ranked_fts[:max_hits]]}
 
-        sem_scores: dict[str, float] = {}
-        if rows and query.strip():
+        unit_rows = self.store.load_unit_vectors(
+            layout_space_id=layout_id, roots=roots, kinds=kinds
+        )
+        file_rows = self.store.load_vectors(layout_space_id=layout_id, roots=roots, kinds=kinds)
+        unit_by_id = {row.unit_id: row for row in unit_rows}
+        file_paths_with_units = {row.path for row in unit_rows}
+
+        sem_unit_scores: dict[str, float] = {}
+        sem_file_scores: dict[str, float] = {}
+
+        if (unit_rows or file_rows) and query.strip():
+            mv_rows = [row for row in unit_rows if row.multi_vector_blob is not None]
+            sv_unit_rows = [
+                row for row in unit_rows if row.multi_vector_blob is None and row.vector is not None
+            ]
+            encode_query_tokens = getattr(self.backend, "encode_query_tokens", None)
+
             async with self.gpu.inference_slot(device) as chosen:
                 q_mat = await _run_in_thread_shielded(
                     self.backend.encode_texts,
@@ -885,33 +1409,111 @@ class MediaIndexer:
                     pool=use_pool,
                     device=chosen,
                 )
+                q_tokens: np.ndarray | None = None
+                if mv_rows and callable(encode_query_tokens):
+                    q_tokens = await _run_in_thread_shielded(
+                        encode_query_tokens, query, device=chosen
+                    )
             q_vec = q_mat[0]
-            for row in rows:
-                cos = float(np.dot(row.vector, q_vec))
-                sem_scores[row.path] = max(0.0, min(1.0, (cos + 1.0) * 0.5))
 
-        kind_by_path = {row.path: row.kind for row in rows}
-        all_paths = set(fts_hits.keys()) | set(sem_scores.keys())
+            if mv_rows:
+                mv_dim = mv_rows[0].dim
+                mv_index = ThreeStageMultiVectorIndex(dim=mv_dim)
+                for row in mv_rows:
+                    assert row.multi_vector_blob is not None
+                    if row.dim != mv_dim:
+                        continue
+                    rec = MultiVectorRecord.from_bytes(row.multi_vector_blob, dim=row.dim)
+                    mv_index.add(row.unit_id, rec)
+                query_mv = q_tokens if q_tokens is not None else q_vec[:mv_dim][None, :]
+                for uid, mv_score in mv_index.search(
+                    query_mv, top_k=max(max_hits * 4, len(mv_rows))
+                ):
+                    sem_unit_scores[uid] = mv_score
+
+            for row in sv_unit_rows:
+                assert row.vector is not None
+                cos = float(np.dot(row.vector, q_vec))
+                sem_unit_scores[row.unit_id] = max(0.0, min(1.0, (cos + 1.0) * 0.5))
+
+            for frow in file_rows:
+                cos = float(np.dot(frow.vector, q_vec))
+                sem_file_scores[frow.path] = max(0.0, min(1.0, (cos + 1.0) * 0.5))
+
         ranked: list[SearchHit] = []
-        for path in all_paths:
-            fts_entry = fts_hits.get(path)
-            sem = sem_scores.get(path, 0.0)
-            if fts_entry is not None:
-                fts_score, snippet = fts_entry
-                fused = 1.0 if fts_score >= 0.999 else min(0.99, 0.65 * fts_score + 0.35 * sem)
+        seen_unit_ids: set[str] = set()
+        exact_paths: set[str] = set()
+
+        for fts in fts_hits:
+            if fts.unit_id is not None:
+                seen_unit_ids.add(fts.unit_id)
+                sem = sem_unit_scores.get(fts.unit_id, sem_file_scores.get(fts.path, 0.0))
             else:
-                snippet = None
-                fused = 0.85 * sem
+                sem = sem_file_scores.get(fts.path, 0.0)
+                if fts.score >= 0.999:
+                    exact_paths.add(fts.path)
+            fused = 1.0 if fts.score >= 0.999 else min(0.99, 0.65 * fts.score + 0.35 * sem)
+            ranked.append(
+                SearchHit(
+                    path=fts.path,
+                    kind=fts.kind,
+                    score=fused,
+                    page=fts.page,
+                    box=fts.box,
+                    time_range=fts.time_range,
+                    snippet=fts.snippet,
+                )
+            )
+
+        # Add purely semantic unit hits (not already emitted via FTS5).
+        for uid, sem in sem_unit_scores.items():
+            if uid in seen_unit_ids:
+                continue
+            urow = unit_by_id[uid]
+            if urow.path in exact_paths:
+                continue
+            tr = (
+                (urow.start_sec, urow.end_sec)
+                if urow.start_sec is not None and urow.end_sec is not None
+                else None
+            )
+            excerpt = urow.text[:220].strip() if urow.text else None
+            ranked.append(
+                SearchHit(
+                    path=urow.path,
+                    kind=urow.kind,
+                    score=0.85 * sem if mode == "hybrid" else sem,
+                    page=urow.page,
+                    box=urow.box,
+                    time_range=tr,
+                    snippet=excerpt,
+                )
+            )
+
+        # Legacy file-level vectors without unit rows.
+        fts_paths = {h.path for h in fts_hits}
+        kind_by_path = {frow.path: frow.kind for frow in file_rows}
+        for path, sem in sem_file_scores.items():
+            if path in file_paths_with_units or path in fts_paths:
+                continue
             ranked.append(
                 SearchHit(
                     path=path,
                     kind=kind_by_path.get(path, "image"),
-                    score=fused,
-                    snippet=snippet,
+                    score=0.85 * sem if mode == "hybrid" else sem,
+                    snippet=None,
                 )
             )
-        ranked.sort(key=lambda hit: (-hit.score, hit.path))
-        return {"hits": [hit.to_dict() for hit in ranked[:max_hits]]}
+
+        ranked.sort(
+            key=lambda hit: (
+                -hit.score,
+                hit.path,
+                hit.page if hit.page is not None else -1,
+                hit.time_range[0] if hit.time_range is not None else -1.0,
+            )
+        )
+        return {"mode": mode, "hits": [hit.to_dict() for hit in ranked[:max_hits]]}
 
     async def status(self) -> dict[str, Any]:
         """Return combined indexing, GPU lease, and backend status."""
@@ -922,6 +1524,8 @@ class MediaIndexer:
             "indexing": {
                 "state": self._state.state,
                 "indexed_files": self.store.count_indexed_files(),
+                "indexed_units": self.store.count_indexed_units(),
+                "counts_by_kind": self.store.counts_by_kind(),
                 "failed_files": len(failed_paths),
                 "failed_paths": failed_paths,
                 "total_estimated": self._state.total_estimated,

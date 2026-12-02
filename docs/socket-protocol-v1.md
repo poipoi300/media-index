@@ -31,19 +31,27 @@ Every vector-producing or text-scoring response includes:
 Request: `{"cmd": "status"}`
 
 Response fields:
-- `indexing`: `{"state": "idle"|"running"|"paused", "indexed_files": int, "total_estimated": int, "roots": [str]}`
+- `indexing`: `{"state": "idle"|"running"|"paused", "indexed_files": int, "indexed_units": int, "counts_by_kind": {kind: int}, "failed_files": int, "failed_paths": {path: error}, "total_estimated": int, "roots": [str]}`
 - `gpu`: `{"gpu_resident": bool, "driver_vram_free_bytes": int | null, "peak_vram_mib": int, "active_gpu_rpcs": int, "active_leases": [{"lease_id", "client", "purpose", "expires_in_s", "active_job"}]}`
 - `backend`: `{"model_id": str, "representation": str, "dim": int, "default_layout_space_id": str}`
 
-### `estimate`
-Request: `{"cmd": "estimate", "roots": ["/abs/dir", ...], "excludes": ["sub"]}`
+### `add_root` / `remove_root` / `list_roots`
+- `{"cmd": "add_root", "root": "/abs/dir", "excludes": ["sub"], "include_code": false, "deepseek_ocr": false}`
+  Registers or updates a folder root. Code extensions are skipped unless `include_code` is `true`.
+- `{"cmd": "remove_root", "root": "/abs/dir"}`
+  Removes the folder registration and purges all indexed files, units, vectors, and FTS5 rows under it.
+- `{"cmd": "list_roots"}`
+  Returns registered folder configurations.
 
-Response: counts by file kind (`{"image": int, ...}`), total files, and estimated duration in seconds.
+### `estimate`
+Request: `{"cmd": "estimate", "roots": ["/abs/dir", ...], "excludes": ["sub"], "include_code": false}`
+
+Response: counts by file kind (`{"image": int, "pdf": int, "document": int, "audio": int, "video": int}`), total files, and estimated duration in seconds.
 
 ### `index_folders`
-Request: `{"cmd": "index_folders", "roots": ["/abs/dir", ...], "excludes": [], "steps": int | null, "batch_size": 32}`
+Request: `{"cmd": "index_folders", "roots": ["/abs/dir", ...], "excludes": [], "steps": int | null, "batch_size": 32, "include_code": false}`
 
-Indexes up to `steps` batches (or until complete when `steps` is omitted/null).
+Indexes up to `steps` batches (or until complete when `steps` is omitted/null) across images (with fast OCR), PDFs (born-digital per page, fast OCR for scanned pages), documents (chunked stretches with character offsets), audio (overlapping 30 s windows), and video (60 s visual segments + 30 s audio windows).
 Persists progress per file so pause/kill/resume never loses more than the in-flight item.
 
 ### `pause` / `resume`
@@ -52,9 +60,11 @@ Request: `{"cmd": "pause"}` / `{"cmd": "resume"}`
 Pauses or resumes indexing cleanly between items.
 
 ### `search`
-Request: `{"cmd": "search", "query": "...", "kinds": ["image"], "roots": [...], "limit": 50}`
+Request: `{"cmd": "search", "query": "...", "kinds": ["image", "pdf", "document", "audio", "video"], "roots": [...], "limit": 50, "mode": "hybrid"|"fts"|"semantic"}`
 
-Response: `{"hits": [{"path", "kind", "score", "page", "box", "time_range", "snippet"}]}` where `score` is normalized to `[0.0, 1.0]` and fuses FTS5 exact filename/word matches with vector similarity.
+- `mode="fts"` executes only SQLite FTS5 + exact filename lookup with zero encoder/GPU latency (for live typing in file managers such as Strata).
+- `mode="hybrid"` (default) fuses FTS5 exact filename/passage matches with normalized `[0.0, 1.0]` multi-vector MaxSim / cosine vector similarity.
+- Response: `{"mode": "...", "hits": [{"path", "kind", "score", "page", "box", "time_range", "snippet"}]}` where `score` is normalized to `[0.0, 1.0]` and `snippet` highlights matched terms with `<mark>...</mark>`.
 
 ### `vectors`
 Request: `{"cmd": "vectors", "roots": ["/abs/dir"], "pool": "mean"|"max"}`

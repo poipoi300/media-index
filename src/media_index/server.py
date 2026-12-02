@@ -23,6 +23,7 @@ from media_index.protocol import (
     validate_non_negative_float,
     validate_pool,
     validate_positive_int,
+    validate_search_mode,
     validate_str_list,
 )
 
@@ -339,10 +340,43 @@ class MediaIndexServer:
         if cmd == "resume":
             return await self.indexer.resume()
 
+        if cmd == "add_root":
+            root = req.get("root")
+            if not isinstance(root, str) or not root.strip():
+                raise ProtocolError("invalid_request", "'root' must be a non-empty string")
+            excludes = validate_str_list(req.get("excludes", []), "excludes")
+            include_code = validate_bool(
+                req.get("include_code", MISSING), "include_code", default=False
+            )
+            deepseek_ocr = validate_bool(
+                req.get("deepseek_ocr", MISSING), "deepseek_ocr", default=False
+            )
+            return self.indexer.add_root(
+                root,
+                excludes=excludes,
+                include_code=include_code,
+                deepseek_ocr=deepseek_ocr,
+            )
+
+        if cmd == "remove_root":
+            root = req.get("root")
+            if not isinstance(root, str) or not root.strip():
+                raise ProtocolError("invalid_request", "'root' must be a non-empty string")
+            return self.indexer.remove_root(root)
+
+        if cmd == "list_roots":
+            return self.indexer.list_roots()
+
         if cmd == "estimate":
             roots = validate_str_list(req.get("roots", MISSING), "roots", allow_empty=False)
             excludes = validate_str_list(req.get("excludes", []), "excludes")
-            return self.indexer.estimate(roots, excludes=excludes)
+            raw_code = req.get("include_code", MISSING)
+            est_include_code: bool | None = (
+                None
+                if raw_code is MISSING or raw_code is None
+                else validate_bool(raw_code, "include_code")
+            )
+            return self.indexer.estimate(roots, excludes=excludes, include_code=est_include_code)
 
         if cmd == "index_folders":
             roots = validate_str_list(req.get("roots", MISSING), "roots", allow_empty=False)
@@ -358,6 +392,12 @@ class MediaIndexServer:
             )
             pool = validate_pool(req.get("pool", MISSING))
             device = validate_device(req.get("device", MISSING))
+            raw_code = req.get("include_code", MISSING)
+            idx_include_code: bool | None = (
+                None
+                if raw_code is MISSING or raw_code is None
+                else validate_bool(raw_code, "include_code")
+            )
             return await self.indexer.index_folders(
                 roots,
                 excludes=excludes,
@@ -365,6 +405,7 @@ class MediaIndexServer:
                 batch_size=batch_size,
                 pool=pool,
                 device=device,
+                include_code=idx_include_code,
             )
 
         if cmd == "vectors":
@@ -427,6 +468,7 @@ class MediaIndexServer:
             limit = validate_positive_int(req.get("limit", MISSING), "limit", default=50)
             pool = validate_pool(req.get("pool", MISSING))
             device = validate_device(req.get("device", MISSING))
+            mode = validate_search_mode(req.get("mode", MISSING))
             return await self.indexer.search(
                 query=query,
                 kinds=kinds,
@@ -434,6 +476,7 @@ class MediaIndexServer:
                 limit=limit,
                 pool=pool,
                 device=device,
+                mode=mode,
             )
 
         if cmd == "gpu_evict_if_idle":

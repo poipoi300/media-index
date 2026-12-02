@@ -148,12 +148,32 @@ def main(argv: list[str] | None = None) -> int:
     _add_backend_arguments(daemon_p)
     sub.add_parser("status", help="Query daemon status")
 
-    idx_p = sub.add_parser("index", help="Index image folders in foreground")
+    idx_p = sub.add_parser("index", help="Index multimodal folders in foreground")
     idx_p.add_argument("roots", nargs="+", help="Folder paths to index")
+    idx_p.add_argument("--exclude", action="append", default=[], help="Subfolder path to exclude")
+    idx_p.add_argument("--include-code", action="store_true", help="Opt in to indexing code files")
     idx_p.add_argument("--steps", type=int, default=None)
     idx_p.add_argument("--batch-size", type=int, default=32)
     idx_p.add_argument("--device", choices=("auto", "cpu", "gpu"), default="auto")
     _add_backend_arguments(idx_p)
+
+    add_p = sub.add_parser("add-root", help="Register a folder root via daemon")
+    add_p.add_argument("root", help="Folder path to register")
+    add_p.add_argument("--exclude", action="append", default=[])
+    add_p.add_argument("--include-code", action="store_true")
+    add_p.add_argument("--deepseek-ocr", action="store_true")
+
+    rm_p = sub.add_parser("remove-root", help="Remove a folder root and its data via daemon")
+    rm_p.add_argument("root", help="Folder path to remove")
+
+    sub.add_parser("list-roots", help="List registered folder roots via daemon")
+
+    srch_p = sub.add_parser("search", help="Search indexed content via daemon")
+    srch_p.add_argument("query", help="Search query string")
+    srch_p.add_argument("--mode", choices=("hybrid", "fts", "semantic"), default="hybrid")
+    srch_p.add_argument("--kind", action="append", default=None)
+    srch_p.add_argument("--root", action="append", default=None)
+    srch_p.add_argument("--limit", type=int, default=20)
 
     emb_p = sub.add_parser("embed-images", help="Embed ad-hoc image paths via daemon")
     emb_p.add_argument("paths", nargs="+")
@@ -189,9 +209,11 @@ def main(argv: list[str] | None = None) -> int:
             res = asyncio.run(
                 indexer.index_folders(
                     args.roots,
+                    excludes=args.exclude,
                     steps=args.steps,
                     batch_size=args.batch_size,
                     device=args.device,
+                    include_code=args.include_code or None,
                 )
             )
             print(json.dumps(res, indent=2))
@@ -202,6 +224,35 @@ def main(argv: list[str] | None = None) -> int:
     client = MediaIndexClient(args.socket)
     if args.command == "status":
         print(json.dumps(client.status(), indent=2))
+        return 0
+
+    if args.command == "add-root":
+        res = client.add_root(
+            args.root,
+            excludes=args.exclude,
+            include_code=args.include_code,
+            deepseek_ocr=args.deepseek_ocr,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.command == "remove-root":
+        print(json.dumps(client.remove_root(args.root), indent=2))
+        return 0
+
+    if args.command == "list-roots":
+        print(json.dumps(client.list_roots(), indent=2))
+        return 0
+
+    if args.command == "search":
+        res = client.search(
+            args.query,
+            kinds=args.kind,
+            roots=args.root,
+            limit=args.limit,
+            mode=args.mode,
+        )
+        print(json.dumps(res, indent=2))
         return 0
 
     if args.command == "embed-images":

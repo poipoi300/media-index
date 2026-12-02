@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from media_index.protocol import DeviceRequest, PoolMode
+from media_index.protocol import DeviceRequest, PoolMode, SearchMode
 from media_index.server import default_socket_path
 
 # Allow large catalog vector/score responses without clipping at the 16 MiB request cap.
@@ -68,6 +68,30 @@ class MediaIndexClient:
 
     def status(self) -> dict[str, Any]:
         return self.request({"cmd": "status"})
+
+    def add_root(
+        self,
+        root: str,
+        *,
+        excludes: Sequence[str] = (),
+        include_code: bool = False,
+        deepseek_ocr: bool = False,
+    ) -> dict[str, Any]:
+        return self.request(
+            {
+                "cmd": "add_root",
+                "root": root,
+                "excludes": list(excludes),
+                "include_code": include_code,
+                "deepseek_ocr": deepseek_ocr,
+            }
+        )
+
+    def remove_root(self, root: str) -> dict[str, Any]:
+        return self.request({"cmd": "remove_root", "root": root})
+
+    def list_roots(self) -> dict[str, Any]:
+        return self.request({"cmd": "list_roots"})
 
     def index_folders(
         self,
@@ -174,8 +198,14 @@ class MediaIndexClient:
         kinds: Sequence[str] | None = None,
         roots: Sequence[str] | None = None,
         limit: int = 50,
+        mode: SearchMode = "hybrid",
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"cmd": "search", "query": query, "limit": limit}
+        payload: dict[str, Any] = {
+            "cmd": "search",
+            "query": query,
+            "limit": limit,
+            "mode": mode,
+        }
         if kinds is not None:
             payload["kinds"] = list(kinds)
         if roots is not None:
