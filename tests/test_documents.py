@@ -12,9 +12,12 @@ from PIL import Image, ImageDraw, ImageFont
 
 from media_index.documents import (
     DocumentExtractionOptions,
+    _parse_tesseract_tsv,
     chunk_text_with_offsets,
     extract_document_units,
     extract_image_ocr_unit,
+    list_tesseract_languages,
+    resolve_tesseract_language,
     should_attempt_ocr_image,
 )
 
@@ -279,3 +282,69 @@ def test_deepseek_ocr_stage_is_strictly_opt_in_or_low_char_gated() -> None:
     assert ds_on.calls == [None]
     assert u_ds.ocr_engine == "deepseek-ocr-2"
     assert "DEEPSEEK_TABLE_99" in u_ds.text
+
+
+def test_resolve_tesseract_language_warns_once_per_missing_request(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import media_index.documents as docs
+
+    monkeypatch.setattr(docs, "_CACHED_TESSERACT_LANGS", ("afr",))
+    monkeypatch.setattr(docs, "_WARNED_TESSERACT_FALLBACKS", set())
+    with caplog.at_level("WARNING", logger="media_index.documents"):
+        assert resolve_tesseract_language("eng") == "afr"
+        assert resolve_tesseract_language("eng") == "afr"
+        assert resolve_tesseract_language("eng") == "afr"
+
+    warnings = [r.message for r in caplog.records if "not installed" in r.message]
+    assert len(warnings) == 1
+
+    # Refreshing installed languages clears the warning deduplication cache.
+    monkeypatch.setattr(shutil, "which", lambda _cmd: None)
+    assert list_tesseract_languages(refresh=True) == ()
+    assert not docs._WARNED_TESSERACT_FALLBACKS
+
+
+def test_parse_tesseract_tsv_drops_artwork_noise_and_keeps_real_text() -> None:
+    header = (
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\t"
+        "left\ttop\twidth\theight\tconf\ttext\n"
+    )
+    noise_tsv = header + "\n".join(
+        [
+            "5\t1\t1\t1\t1\t1\t10\t10\t20\t20\t35.0\t-",
+            "5\t1\t1\t1\t1\t2\t40\t10\t20\t20\t42.0\tA",
+            "5\t1\t1\t1\t1\t3\t70\t10\t20\t20\t28.0\t3\\",
+            "5\t1\t1\t1\t1\t4\t100\t10\t20\t20\t31.0\t@;",
+            "5\t1\t1\t1\t2\t1\t10\t50\t20\t20\t45.0\tp/",
+            "5\t1\t1\t1\t2\t2\t40\t50\t20\t20\t55.0\t$!",
+        ]
+    )
+    noise_text, noise_box = _parse_tesseract_tsv(noise_tsv, 400, 400)
+    assert noise_text == ""
+    assert noise_box is None
+
+    # High-confidence pure-punctuation / single-char scatter from illustrations is also rejected.
+    scatter_tsv = header + "\n".join(
+        [
+            "5\t1\t1\t1\t1\t1\t10\t10\t15\t15\t70.0\tT",
+            "5\t1\t1\t1\t1\t2\t30\t10\t15\t15\t75.0\t$",
+            "5\t1\t1\t1\t1\t3\t50\t10\t15\t15\t68.0\t4!{",
+        ]
+    )
+    scatter_text, scatter_box = _parse_tesseract_tsv(scatter_tsv, 400, 400)
+    assert scatter_text == ""
+    assert scatter_box is None
+
+    # Real text and short error codes pass cleanly with accurate union box.
+    real_tsv = header + "\n".join(
+        [
+            "5\t1\t1\t1\t1\t1\t40\t80\t120\t30\t92.0\tERR_42",
+            "5\t1\t1\t1\t1\t2\t170\t80\t110\t30\t88.0\tready",
+            "5\t1\t1\t1\t2\t1\t40\t120\t20\t20\t25.0\t~",
+        ]
+    )
+    real_text, real_box = _parse_tesseract_tsv(real_tsv, 400, 400)
+    assert real_text == "ERR_42 ready"
+    assert real_box == (0.1, 0.2, 0.7, 0.275)

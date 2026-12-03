@@ -362,11 +362,14 @@ def should_attempt_ocr_image(
 
 
 _CACHED_TESSERACT_LANGS: tuple[str, ...] | None = None
+_WARNED_TESSERACT_FALLBACKS: set[tuple[str, tuple[str, ...]]] = set()
 
 
 def list_tesseract_languages(*, refresh: bool = False) -> tuple[str, ...]:
     """Return installed Tesseract language codes (excluding ``osd``)."""
     global _CACHED_TESSERACT_LANGS
+    if refresh:
+        _WARNED_TESSERACT_FALLBACKS.clear()
     if _CACHED_TESSERACT_LANGS is not None and not refresh:
         return _CACHED_TESSERACT_LANGS
     if shutil.which("tesseract") is None:
@@ -410,16 +413,35 @@ def resolve_tesseract_language(
         return "+".join(matched)
     if fallback_to_installed:
         fallback = available[0]
-        logger.warning(
-            "Requested Tesseract language(s) %r not installed (available: %s); falling back to %r",
-            requested,
-            ", ".join(available),
-            fallback,
-        )
+        warn_key = (requested, available)
+        if warn_key not in _WARNED_TESSERACT_FALLBACKS:
+            _WARNED_TESSERACT_FALLBACKS.add(warn_key)
+            logger.warning(
+                "Requested Tesseract language(s) %r not installed (available: %s); "
+                "falling back to %r",
+                requested,
+                ", ".join(available),
+                fallback,
+            )
         return fallback
     raise RuntimeError(
         f"Requested Tesseract language(s) {requested!r} not installed; available: {available}"
     )
+
+
+def _is_coherent_ocr_text(tokens: list[str]) -> bool:
+    """Reject isolated symbol/character hallucinations from non-text photos and artwork."""
+    if not tokens:
+        return False
+    has_word = any(
+        sum(ch.isalpha() for ch in token) >= 2 or sum(ch.isalnum() for ch in token) >= 3
+        for token in tokens
+    )
+    if not has_word:
+        return False
+    non_space = "".join(tokens)
+    alnum_count = sum(ch.isalnum() for ch in non_space)
+    return alnum_count >= 3 and (alnum_count / len(non_space)) >= 0.6
 
 
 def _parse_tesseract_tsv(
@@ -427,10 +449,11 @@ def _parse_tesseract_tsv(
     width: int,
     height: int,
     *,
-    min_conf: float = 20.0,
+    min_conf: float = 50.0,
 ) -> tuple[str, tuple[float, float, float, float] | None]:
     """Parse Tesseract TSV output into cleaned text and normalized union bounding box."""
     lines_by_key: dict[tuple[int, int, int], list[str]] = {}
+    kept_tokens: list[str] = []
     x0_min: float | None = None
     y0_min: float | None = None
     x1_max: float | None = None
@@ -442,7 +465,7 @@ def _parse_tesseract_tsv(
         if len(cols) < 12:
             continue
         word = cols[11].strip()
-        if not word:
+        if not word or not any(ch.isalnum() for ch in word):
             continue
         try:
             conf = float(cols[10])
@@ -459,6 +482,7 @@ def _parse_tesseract_tsv(
             continue
         key = (block_num, par_num, line_num)
         lines_by_key.setdefault(key, []).append(word)
+        kept_tokens.append(word)
         if width > 0 and height > 0 and w > 0 and h > 0:
             nx0 = max(0.0, min(1.0, left / width))
             ny0 = max(0.0, min(1.0, top / height))
@@ -468,6 +492,9 @@ def _parse_tesseract_tsv(
             y0_min = ny0 if y0_min is None else min(y0_min, ny0)
             x1_max = nx1 if x1_max is None else max(x1_max, nx1)
             y1_max = ny1 if y1_max is None else max(y1_max, ny1)
+
+    if not _is_coherent_ocr_text(kept_tokens):
+        return "", None
 
     ordered_lines = [" ".join(lines_by_key[k]) for k in sorted(lines_by_key)]
     text = "\n".join(line for line in ordered_lines if line)
