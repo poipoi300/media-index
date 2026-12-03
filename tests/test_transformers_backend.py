@@ -991,6 +991,12 @@ def test_eval_held_out_test_failure_does_not_alter_selection(
             (cdir / f"img_{i:02d}.png").write_bytes(_make_png_bytes(img_rgb, size=(24, 24)))
 
     class _FakeTestTorch:
+        __version__ = "2.5.0-stub"
+
+        @staticmethod
+        def get_num_threads() -> int:
+            return 4
+
         class _Cuda:
             def is_available(self) -> bool:
                 return True
