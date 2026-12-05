@@ -177,7 +177,7 @@ segment as one native video input. `tests/test_qwen3_vl_gpu.py` checks the encod
 the bakeoff's sentence-transformers encoder on the same inputs (cosine ≥ 0.99 on photos,
 pages, texts, queries and video). Frame sampling differs: production takes 4 evenly spaced
 frames per 60 s segment, the bakeoff took OmniEVIE's 16-per-minute keyframes, so production
-video retrieval is not measured here. The default backend is unchanged. OmniEVIE stays a
+video retrieval is not measured here. It is the default `--model` since this result. OmniEVIE stays a
 library backend (not a CLI option) until it handles GPU yield leases and its storage key
 covers hybrid configurations.
 
@@ -265,9 +265,10 @@ validation CSV, `zenodo.org/records/4783391`); captioners never see the captions
   0). MOSS-8B (17.2 GiB) and Qwen3-Omni are over budget: the AWQ checkpoint is 20 GB on disk
   and vLLM held 28 GiB of the card. Production: `--audio-captioner paraspeechclap`
   (`MEDIA_INDEX_AUDIO_CAPTIONER`), vendored model code, checked against the recorded run by
-  `tests/test_audio_captioner_gpu.py`. The daemon runs it on CPU, because audio models are
-  outside the GPU admission budget and yield leases. The default stays the deterministic
-  caption.
+  `tests/test_audio_captioner_gpu.py`, on GPU and on CPU. It is the default captioner when
+  torch and transformers are installed (the `gpu` extra). It runs on the device the GPU slot
+  grants with a 3.5 GiB budget (3062 MiB measured above the CUDA context, plus 15%), and
+  eviction or a yield lease unloads it.
 - **What the score hides.** Gender is near perfect for every model (0.95–1.00), so the
   primary score is driven by emotion, which stays close to chance for all of them
   (ParaSpeechCLAP 0.221 on CREMA-D and 0.339 on RAVDESS, against 0.167 and 0.125 chance).
@@ -281,15 +282,24 @@ validation CSV, `zenodo.org/records/4783391`); captioners never see the captions
 - **Native audio (rule 3).** Ovis-Omni-Embedding-3B on raw Clotho audio reaches MRR 0.225,
   below the best text pipeline (0.301), so no native-audio follow-up is triggered. Its
   near-chance #2 results suggest the reconstructed prompt is at fault (`#12`).
-- **ASR (rule 4): `small` on CPU int8 stays.** WER 3.40% vs 9.63% for `large-v3` on CUDA
-  fp16. large-v3 fell into repetition loops on 10 of 200 utterances (the hypothesis repeats
-  the sentence or adds unrelated text); without them it is still 4.2%. large-v3 is 3.5×
-  faster (RTF 0.045 vs 0.158). All word timestamps were monotonic and in range. WER uses a
-  simple lowercase normalizer, not Whisper's English normalizer, so British spellings and
-  digits count as errors for both models. Production: `--asr small` (`MEDIA_INDEX_ASR`),
-  on CPU. The bakeoff's CUDA run needed CUDA 12 cuBLAS and cuDNN 9 on `LD_LIBRARY_PATH`
-  (`pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"`), because ctranslate2 4.9
-  loads `libcublas.so.12`, which the CUDA 13 torch build does not ship.
+- **ASR (rule 4): `small` stays; it now runs on the GPU.** WER 3.40% for `small` on CPU int8
+  vs 9.63% for `large-v3` on CUDA fp16, so the model does not switch. large-v3 fell into
+  repetition loops on 10 of 200 utterances (the hypothesis repeats the sentence or adds
+  unrelated text); without them it is still 4.2%. All word timestamps were monotonic and in
+  range. WER uses a simple lowercase normalizer, not Whisper's English normalizer, so British
+  spellings and digits count as errors for every configuration. `small` on CUDA fp16, added
+  after the decision once audio moved onto the GPU slot (marked † in the report), scores
+  3.15% WER, −0.24 pp against CPU int8 (paired bootstrap 95% CI −0.88 to +0.20 pp, so no
+  difference): 159 of 200 hypotheses are identical, and most of int8's extra errors come
+  from one utterance where it repeats the sentence, so `small` loops too, if rarely. RTF
+  0.018 (warm-up included; 0.017 without), 9× faster than CPU int8, with a 1312 MiB process
+  peak (nvidia-smi every 50 ms, CUDA context included), recorded in the run metadata.
+  Production: `--asr small` (`MEDIA_INDEX_ASR`), the default when faster-whisper imports
+  (the `audio` extra), on the device the GPU slot grants, budgeted at 1536 MiB. ctranslate2
+  4.9 loads `libcublas.so.12`, which the CUDA 13 torch build does not ship, so the `audio`
+  extra pulls `nvidia-cublas-cu12` and the backend preloads it after torch (cuDNN comes from
+  torch). The large-v3 run used `LD_LIBRARY_PATH` instead; the small CUDA run used the
+  preload.
 - Clotho MRR embeds each window document with OmniEVIE-4B, as pre-registered, although
   `#2` selected Qwen3-VL-Embedding-2B.
 

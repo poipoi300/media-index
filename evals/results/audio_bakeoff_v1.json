@@ -463,22 +463,52 @@
  },
  "asr": {
   "asr-large-v3-cuda-float16": {
+   "preregistered": true,
+   "rtf_after_first": 0.03893319344749965,
+   "wer_vs_baseline": {
+    "diff": 0.06234718826405868,
+    "ci_low": 0.029232399406925656,
+    "ci_high": 0.09935167993680394
+   },
    "utterances": 200,
    "wer": 0.09633251833740832,
    "rtf": 0.04540600512681243,
    "timestamps_monotonic": 1.0,
    "timestamps_in_range": 1.0,
    "language_en": 1.0,
-   "load_seconds": 1.87
+   "load_seconds": 1.87,
+   "peak_process_vram_mib": null
   },
   "asr-small-cpu-int8": {
+   "preregistered": true,
+   "rtf_after_first": 0.15773125983572267,
+   "wer_vs_baseline": null,
    "utterances": 200,
    "wer": 0.03398533007334963,
    "rtf": 0.15824323876771035,
    "timestamps_monotonic": 1.0,
    "timestamps_in_range": 1.0,
    "language_en": 1.0,
-   "load_seconds": 21.91
+   "load_seconds": 21.91,
+   "peak_process_vram_mib": null
+  },
+  "asr-small-cuda-float16": {
+   "preregistered": false,
+   "rtf_after_first": 0.017306091009900465,
+   "wer_vs_baseline": {
+    "diff": -0.0024449877750611247,
+    "ci_low": -0.00881162632656575,
+    "ci_high": 0.0019871086447040553
+   },
+   "utterances": 200,
+   "wer": 0.03154034229828851,
+   "rtf": 0.017651005822310245,
+   "timestamps_monotonic": 1.0,
+   "timestamps_in_range": 1.0,
+   "language_en": 1.0,
+   "load_seconds": 0.99,
+   "peak_process_vram_mib": 1312,
+   "vram_sample_interval_s": 0.05
   }
  }
 }

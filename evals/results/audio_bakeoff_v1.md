@@ -23,7 +23,10 @@ Attribute clips: 240 CREMA-D and 192 RAVDESS speech clips, balanced by emotion a
 
 ## ASR: LibriSpeech test-clean (200 utterances)
 
-| Configuration | WER | RTF | Timestamps monotonic / in range | Load s |
-|---|---:|---:|---:|---:|
-| `asr-large-v3-cuda-float16` | **0.0963** | 0.0454 | 1.00 / 1.00 | 1.9 |
-| `asr-small-cpu-int8` | **0.0340** | 0.1582 | 1.00 / 1.00 | 21.9 |
+| Configuration | WER | ΔWER vs `asr-small-cpu-int8` [95% CI] | RTF (incl. / excl. first utterance) | Timestamps monotonic / in range | Load s | Peak process VRAM MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| `asr-large-v3-cuda-float16` | **0.0963** | +0.0623 [+0.0292, +0.0994] | 0.0454 / 0.0389 | 1.00 / 1.00 | 1.9 | — |
+| `asr-small-cpu-int8` | **0.0340** | — | 0.1582 / 0.1577 | 1.00 / 1.00 | 21.9 | — |
+| `asr-small-cuda-float16` † | **0.0315** | -0.0024 [-0.0088, +0.0020] | 0.0177 / 0.0173 | 1.00 / 1.00 | 1.0 | 1312 |
+
+† Added after the rule-4 decision (post hoc), when audio moved onto the GPU slot. Peak VRAM is the process total from nvidia-smi, CUDA context included.
