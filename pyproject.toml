@@ -25,6 +25,9 @@ audio = [
 ]
 eval = [
     "scipy>=1.14",
+    # Public bakeoff datasets (parquet) and audio decoding in evals/.
+    "polars>=1.0",
+    "librosa>=0.10",
 ]
 # OmniEVIE-4B multi-vector backend and the GPU bakeoffs in evals/. flash-attn must come from
 # the wheel matching your torch/CUDA build (see evals/README.md "GPU environment").

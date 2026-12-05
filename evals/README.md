@@ -45,9 +45,22 @@ Verified on driver 620.73.04 with these versions:
 - **Embedding/eval venv:** torch `2.10.0+cu130`, transformers `5.17.0`,
   sentence-transformers `6.3.0`, flash-attn `2.8.3`
   (`flash_attn-2.8.3+cu13torch2.10cxx11abiTRUE-cp312` release wheel), omnievie `1.0.0`
-  (`Tencent/OmniEVIE@af99816`), faster-whisper `1.2.1` (ctranslate2 `4.9.2`).
-  `uv sync --extra omnievie` installs everything except flash-attn, whose wheel must match
-  the local torch/CUDA build.
+  (`Tencent/OmniEVIE@af99816`), faster-whisper `1.2.1` (ctranslate2 `4.9.2`). It is a
+  separate venv, not the project lock: `omnievie` depends on flash-attn, which must be the
+  wheel matching torch and CUDA, and torch comes from the cu130 index. It was built with:
+
+  ```sh
+  V=~/.cache/media-index/venvs/gpu-eval
+  uv venv --python 3.12 $V && export VIRTUAL_ENV=$V
+  uv pip install --index-url https://download.pytorch.org/whl/cu130 \
+    "torch==2.10.*" "torchvision==0.25.*" "torchaudio==2.10.*"
+  uv pip install --torch-backend cu130 \
+    https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu13torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl \
+    "transformers>=5.13.1,<5.18" "sentence-transformers[image,video]==6.3.0" "accelerate>=1.1" \
+    "omnievie @ git+https://github.com/Tencent/OmniEVIE@af998169e5c5edd50ab1f2b6aa21d2c47e21654a" \
+    scipy scikit-learn pypdfium2 faster-whisper soundfile librosa polars pyarrow av \
+    pytest pytest-asyncio -e .
+  ```
 - **Gated DeltaNet kernels:** flash-linear-attention `0.6.1` needs Triton >= 3.7.1 on
   Blackwell, and torch 2.10 ships Triton 3.6. With it, batched outputs drift (cosine 0.992
   vs 0.9996 for the torch path), so the evals block it (`--gdn-kernel torch`) and use
@@ -214,17 +227,17 @@ Report: [`results/audio_bakeoff_v1.md`](results/audio_bakeoff_v1.md).
 | Captioner | Primary | Δ vs MOSS-4B [95% CI] | Peak VRAM | RTF (Clotho) | Clotho MRR |
 |---|---:|---:|---:|---:|---:|
 | ParaSpeechCLAP-Combined | **0.627** | +0.034 [+0.011, +0.057] | 3.0 GiB | 0.002 | 0.027 |
-| Qwen3-Omni-30B-A3B-Captioner (AWQ) | 0.603 | +0.009 [−0.009, +0.029] | over budget | 0.013 (batch 16) | **0.303** |
-| MOSS-Audio-8B-Instruct | 0.602 | +0.009 [−0.007, +0.025] | 17.2 GiB | 0.152 | 0.202 |
-| MOSS-Audio-4B-Instruct | 0.593 | — | 10.0 GiB | 0.095 | 0.169 |
-| Deterministic acoustic caption | 0.000 | −0.593 | — | — | 0.020 |
+| Qwen3-Omni-30B-A3B-Captioner (AWQ) | 0.603 | +0.009 [−0.009, +0.029] | over budget | 0.013 (batch 16) | **0.301** |
+| MOSS-Audio-8B-Instruct | 0.602 | +0.009 [−0.007, +0.025] | 17.2 GiB | 0.152 | 0.200 |
+| MOSS-Audio-4B-Instruct | 0.593 | — | 10.0 GiB | 0.095 | 0.170 |
+| Deterministic acoustic caption | 0.000 | −0.593 | — | — | 0.021 |
 
 CIs are paired bootstraps of the primary score, resampling clips within each dataset so
 both datasets keep equal weight. Chance on the primary score is about 0.32 (gender 0.5,
 emotion 1/6 and 1/8); the deterministic caption names neither, so it scores 0. Peak VRAM is
 `torch.cuda.max_memory_allocated` (vLLM: device memory in use), which leaves out the CUDA
-context. Clotho MRR uses 290 of the 300 clips as queries: the other 10 have captions that
-cannot be split back into five reliably, and stay in the corpus.
+context. Each Clotho query is one of the clip's five official captions (Clotho v2.1
+validation CSV, `zenodo.org/records/4783391`); captioners never see the captions.
 
 - **Default captioner (rule 2): ParaSpeechCLAP.** It has the highest primary score among the
   models within 16 GiB and RTF 0.25, and it is not tied with MOSS-4B (gap 0.034, CI excludes
@@ -242,10 +255,10 @@ cannot be split back into five reliably, and stay in the corpus.
   clips where MOSS-8B names an emotion its accuracy matches ParaSpeechCLAP's. Scoring
   abstentions at chance would cut the gap to MOSS-4B to 0.023, just over the 0.02 tie bar.
   ParaSpeechCLAP only tags voices: on Clotho sounds it is barely above the deterministic
-  caption (MRR 0.027 vs 0.020), while Qwen3-Omni (0.303) and MOSS (0.17–0.20) do describe
+  caption (MRR 0.027 vs 0.021), while Qwen3-Omni (0.301) and MOSS (0.17–0.20) do describe
   sounds. No in-budget model covers both voices and sounds well (`#16`).
-- **Native audio (rule 3).** Ovis-Omni-Embedding-3B on raw Clotho audio reaches MRR 0.218,
-  below the best text pipeline (0.303), so no native-audio follow-up is triggered. Its
+- **Native audio (rule 3).** Ovis-Omni-Embedding-3B on raw Clotho audio reaches MRR 0.225,
+  below the best text pipeline (0.301), so no native-audio follow-up is triggered. Its
   near-chance #2 results suggest the reconstructed prompt is at fault (`#12`).
 - **ASR (rule 4): `small` on CPU int8 stays.** WER 3.40% vs 9.63% for `large-v3` on CUDA
   fp16. large-v3 fell into repetition loops on 10 of 200 utterances (the hypothesis repeats

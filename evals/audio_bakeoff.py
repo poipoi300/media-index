@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-import itertools
+import hashlib
 import json
 import random
 import re
@@ -63,6 +63,7 @@ SEED = 20261204
 PER_EMOTION = {"crema-d": 40, "ravdess": 24}
 CLOTHO_CLIPS = 300
 CLOTHO_CAPTIONS = 5
+CLOTHO_CSV = PUBLIC / "clotho-csv" / "clotho_captions_validation.csv"
 ASR_UTTERANCES = 200
 N_BOOT = 10_000
 
@@ -168,24 +169,15 @@ def _split_captions_v1(text: str) -> list[str]:
     return [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z])", text) if s.strip()]
 
 
-def split_clotho_captions(text: str) -> list[str] | None:
-    """Clotho's five reference captions, or ``None`` when the joined text is ambiguous.
-
-    Captions are joined by whitespace; most end in punctuation, some start lowercase, and some
-    lack a final period. Breaks after ``.!?`` are certain. If that leaves fewer than five,
-    breaks before a capital letter after a lowercase word are added only when exactly the
-    missing number exists.
-    """
-    text = text.strip()
-    hard = [m.end() for m in re.finditer(r"(?<=[.!?])\s+", text)]
-    if len(hard) != CLOTHO_CAPTIONS - 1:
-        soft = [m.end() for m in re.finditer(r"(?<=[a-z,])\s+(?=[A-Z])", text)]
-        if len(hard) + len(soft) != CLOTHO_CAPTIONS - 1:
-            return None
-        hard = sorted(hard + soft)
-    bounds = [0, *hard, len(text)]
-    parts = [text[a:b].strip() for a, b in itertools.pairwise(bounds)]
-    return parts if all(parts) else None
+def official_clotho_captions() -> dict[str, list[str]]:
+    """Whitespace-normalized joined text -> the five captions, from the official Clotho v2.1
+    validation CSV (zenodo.org/records/4783391), whose clips the HF parquet re-hosts."""
+    table: dict[str, list[str]] = {}
+    with CLOTHO_CSV.open(newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            caps = [row[f"caption_{i}"].strip() for i in range(1, CLOTHO_CAPTIONS + 1)]
+            table[" ".join(" ".join(caps).split())] = caps
+    return table
 
 
 def _clotho(rng: random.Random) -> list[dict[str, Any]]:
@@ -195,6 +187,7 @@ def _clotho(rng: random.Random) -> list[dict[str, Any]]:
     out_dir.mkdir(parents=True, exist_ok=True)
     df = pl.read_parquet(PUBLIC / "clotho" / "data" / "*.parquet")
     rows = sorted(df.iter_rows(named=True), key=lambda r: r["index"])
+    official = official_clotho_captions()
     picked = rng.sample(rows, CLOTHO_CLIPS)
     out = []
     for r in picked:
@@ -203,18 +196,15 @@ def _clotho(rng: random.Random) -> list[dict[str, Any]]:
         if not dest.exists():
             dest.write_bytes(r["audio"]["bytes"])
         rng.choice(_split_captions_v1(r["text"]))  # keeps the v1 random stream
-        captions = split_clotho_captions(r["text"])
+        captions = official[" ".join(r["text"].split())]
         out.append(
             {
                 "id": f"clotho:{cid}",
                 "path": str(dest),
                 "dataset": "clotho",
-                # One held-out reference caption; clips whose captions cannot be split
-                # reliably stay in the corpus but get no query.
-                "query": random.Random(f"{SEED}:clotho:{cid}").choice(captions)
-                if captions
-                else None,
-                "num_captions": len(captions) if captions else None,
+                # One held-out official reference caption per clip.
+                "query": random.Random(f"{SEED}:clotho:{cid}").choice(captions),
+                "num_captions": len(captions),
                 "duration_sec": float(r["audio_len"]),
             }
         )
@@ -522,6 +512,12 @@ def run_asr(model_size: str, device: str, compute_type: str) -> None:
 # --------------------------------------------------------------------------- Clotho retrieval
 
 
+def clotho_manifest(data: dict[str, Any]) -> str:
+    """Hash of the ordered Clotho corpus and queries that a set of ranks belongs to."""
+    rows = [(c["id"], c["query"]) for c in data["clotho"]]
+    return hashlib.sha256(json.dumps(rows).encode("utf-8")).hexdigest()
+
+
 def _ranks(scores: np.ndarray, targets: list[int]) -> list[int]:
     """1-based rank of each query's own clip (``targets[i]``) in row i, ties counted against."""
     return [
@@ -543,10 +539,16 @@ def retrieval(gdn_kernel: str = "torch") -> None:
     clips = data["clotho"]
     targets = [i for i, c in enumerate(clips) if c["query"]]
     queries = [clips[i]["query"] for i in targets]
+    manifest = clotho_manifest(data)
     wavs = [decode(c["path"]) for c in clips]
     feats = [compute_deterministic_features(w, 16000) for w in wavs]
     out_path = RUNS / "clotho-retrieval.json"
-    results = json.loads(out_path.read_text()) if out_path.exists() else {}
+    saved = json.loads(out_path.read_text()) if out_path.exists() else {}
+    # Cached ranks are reused only for the same corpus and queries.
+    results: dict[str, Any] = saved.get("systems", {}) if saved.get("manifest") == manifest else {}
+
+    def save() -> None:
+        out_path.write_text(json.dumps({"manifest": manifest, "systems": results}), "utf-8")
 
     docs_by_system: dict[str, list[str]] = {}
     for name in CAPTIONERS:
@@ -576,7 +578,7 @@ def retrieval(gdn_kernel: str = "torch") -> None:
                     ]
                 )
                 results[system] = {"ranks": _ranks(scores, targets)}
-                out_path.write_text(json.dumps(results), encoding="utf-8")
+                save()
         finally:
             backend.unload_gpu()
     if "ovis-native-audio" not in results:
@@ -588,7 +590,7 @@ def retrieval(gdn_kernel: str = "torch") -> None:
                 docs += enc.encode_chunk("audio_native", wavs[start : start + 4])
             q = np.stack(enc.encode_queries(queries))
             results["ovis-native-audio"] = {"ranks": _ranks(q @ np.stack(docs).T, targets)}
-            out_path.write_text(json.dumps(results), encoding="utf-8")
+            save()
         finally:
             enc.unload()
     for system, r in results.items():
@@ -734,8 +736,11 @@ def report(out: Path) -> None:
     for s in rep["captioners"].values():
         s.pop("_preds")
     clotho_path = RUNS / "clotho-retrieval.json"
-    if clotho_path.exists():
-        for system, r in json.loads(clotho_path.read_text()).items():
+    saved = json.loads(clotho_path.read_text()) if clotho_path.exists() else {}
+    if saved and saved.get("manifest") != clotho_manifest(data):
+        print("Clotho ranks are for another corpus or query set; rerun `retrieval`")
+    elif saved:
+        for system, r in saved["systems"].items():
             ranks = np.array(r["ranks"])
             rep["clotho"][system] = {
                 "mrr": float(np.mean(1 / ranks)),
@@ -799,9 +804,8 @@ def render_markdown(rep: dict[str, Any], data: dict[str, Any]) -> str:
         lines += [
             "",
             "## Clotho text -> audio retrieval "
-            f"({len(data['clotho'])} clips; {sum(1 for c in data['clotho'] if c['query'])} "
-            "queries, each one held-out reference caption of its clip; clips whose five captions "
-            "cannot be split reliably stay in the corpus without a query)",
+            f"({len(data['clotho'])} clips; each query is one held-out official reference "
+            "caption of its clip)",
             "",
             "| System | MRR | R@1 | R@10 |",
             "|---|---:|---:|---:|",

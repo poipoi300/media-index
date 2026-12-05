@@ -10,16 +10,16 @@ Attribute clips: 240 CREMA-D and 192 RAVDESS speech clips, balanced by emotion a
 | `moss-4b` | **0.593** | ref | 0.954 / 0.179 | 1.000 / 0.240 | 0.85 | 0.98 / 0.59 | 0.095 | 10259.9 | 0 |
 | `deterministic` | **0.000** | -0.593 [-0.608, -0.579] | 0.000 / 0.000 | 0.000 / 0.000 | 0.00 | 0.00 / 0.00 | 0.000 | 0.0 | 0 |
 
-## Clotho text -> audio retrieval (300 clips; 290 queries, each one held-out reference caption of its clip; clips whose five captions cannot be split reliably stay in the corpus without a query)
+## Clotho text -> audio retrieval (300 clips; each query is one held-out official reference caption of its clip)
 
 | System | MRR | R@1 | R@10 |
 |---|---:|---:|---:|
-| `omnievie+qwen3-omni-captioner` | **0.303** | 0.186 | 0.569 |
-| `ovis-native-audio` | **0.218** | 0.128 | 0.390 |
-| `omnievie+moss-8b` | **0.202** | 0.100 | 0.403 |
-| `omnievie+moss-4b` | **0.169** | 0.086 | 0.324 |
-| `omnievie+paraspeechclap` | **0.027** | 0.003 | 0.059 |
-| `omnievie+deterministic` | **0.020** | 0.000 | 0.048 |
+| `omnievie+qwen3-omni-captioner` | **0.301** | 0.187 | 0.563 |
+| `ovis-native-audio` | **0.225** | 0.130 | 0.383 |
+| `omnievie+moss-8b` | **0.200** | 0.097 | 0.407 |
+| `omnievie+moss-4b` | **0.170** | 0.087 | 0.323 |
+| `omnievie+paraspeechclap` | **0.027** | 0.003 | 0.057 |
+| `omnievie+deterministic` | **0.021** | 0.000 | 0.053 |
 
 ## ASR: LibriSpeech test-clean (200 utterances)
 
