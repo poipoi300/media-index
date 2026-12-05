@@ -1,0 +1,497 @@
+"""Run the ``media-index#2`` live GPU retrieval bakeoff on a dataset JSON.
+
+Models run strictly one after another on the single GPU so VRAM and throughput numbers are
+uncontended. Encoded representations are checkpointed per model and kind on a time budget
+(``--checkpoint-every``), so a crash or OOM loses at most a couple of minutes; rerunning the
+same command resumes. Throughput only counts items encoded in the current process.
+
+    python evals/run_bakeoff.py \
+        --dataset ~/.cache/media-index/evals/public-bakeoff-v1/dataset.json \
+        --run-dir ~/.cache/media-index/evals/runs/public-bakeoff-v1 --models omnievie-4b wemm-4b
+
+Then aggregate (CPU only) into ``evals/results``:
+
+    python evals/run_bakeoff.py --dataset ... --run-dir ... --report evals/results/bakeoff_public_v1
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import subprocess
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+_REPO = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(_REPO), str(_REPO / "src")]
+
+KINDS_ORDER = ("image", "page", "video", "text", "audio")
+TOP_K_SAVED = 100
+
+
+def save_reps(path: Path, reps: dict[str, np.ndarray]) -> None:
+    """Atomic ``.npz`` of variable-length 2D representations (ids, concat rows, offsets)."""
+    ids = list(reps)
+    mats = [np.atleast_2d(reps[i]) for i in ids]
+    offsets = np.cumsum([0] + [m.shape[0] for m in mats])
+    data = np.concatenate(mats) if mats else np.zeros((0, 1), dtype=np.float32)
+    tmp = path.with_suffix(".tmp.npz")
+    np.savez(tmp, ids=np.asarray(ids, dtype=np.str_), data=data, offsets=offsets)
+    os.replace(tmp, path)
+
+
+def load_reps(path: Path, *, single_vector: bool) -> dict[str, np.ndarray]:
+    if not path.exists():
+        return {}
+    z = np.load(path)
+    off = z["offsets"]
+    rows = [z["data"][off[i] : off[i + 1]] for i in range(len(z["ids"]))]
+    return {str(i): (r[0] if single_vector else r) for i, r in zip(z["ids"], rows, strict=True)}
+
+
+def write_json(path: Path, payload: Any) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=1, default=str), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def runtime_info() -> dict[str, Any]:
+    import importlib.metadata as md
+
+    import torch
+
+    def ver(pkg: str) -> str | None:
+        try:
+            return md.version(pkg)
+        except md.PackageNotFoundError:
+            return None
+
+    smi = subprocess.run(
+        ["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
+    return {
+        "python": platform.python_version(),
+        "torch": torch.__version__,
+        "cuda_runtime": torch.version.cuda,
+        "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "compute_capability": ".".join(map(str, torch.cuda.get_device_capability(0)))
+        if torch.cuda.is_available()
+        else None,
+        "nvidia_smi": smi,
+        "packages": {
+            p: ver(p)
+            for p in (
+                "transformers",
+                "sentence-transformers",
+                "flash-attn",
+                "flash-linear-attention",
+                "triton",
+                "omnievie",
+                "accelerate",
+                "faster-whisper",
+            )
+        },
+        "git_commit": subprocess.run(
+            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, cwd=_REPO, check=False
+        ).stdout.strip(),
+        "load_average": os.getloadavg(),
+        "gdn_kernel": "torch" if "fla" in sys.modules and sys.modules["fla"] is None else "fla",
+    }
+
+
+def run_model(
+    name: str, dataset: dict[str, Any], run_dir: Path, *, checkpoint_every: float
+) -> None:
+    from bakeoff_encoders import make_encoder
+
+    enc = make_encoder(name)
+    single = enc.representation == "single_vector"
+    mdir = run_dir / name
+    mdir.mkdir(parents=True, exist_ok=True)
+    result_path = mdir / "result.json"
+    result: dict[str, Any] = json.loads(result_path.read_text()) if result_path.exists() else {}
+    result.update({"model": name, "model_id": enc.model_id, "representation": enc.representation})
+
+    t0 = time.perf_counter()
+    enc.load()
+    result["load_seconds"] = round(time.perf_counter() - t0, 2)
+    import torch
+
+    result["resident_vram_mib"] = round(torch.cuda.memory_allocated() / 2**20, 1)
+
+    corpus: dict[str, np.ndarray] = {}
+    kinds = {it["item_id"]: it["kind"] for it in dataset["items"]}
+    result.setdefault("encode", {})
+    for kind in KINDS_ORDER:
+        items = [it for it in dataset["items"] if it["kind"] == kind]
+        if not items:
+            continue
+        ckpt = mdir / f"reps-{kind}.npz"
+        done = load_reps(ckpt, single_vector=single)
+        before = len(done)
+        stats = enc.encode_kind(
+            kind,
+            items,
+            done,
+            checkpoint=lambda d, p=ckpt: save_reps(p, d),
+            checkpoint_every_s=checkpoint_every,
+        )
+        prev = result["encode"].get(kind, {})
+        if stats.items:
+            result["encode"][kind] = {
+                "items_total": len(items),
+                "items_timed": stats.items,
+                "resumed_from": before,
+                "seconds": round(stats.seconds, 2),
+                "files_per_sec": round(stats.items / max(stats.seconds, 1e-9), 3),
+                "peak_vram_mib": round(stats.peak_vram_mib, 1),
+                "errors": stats.errors,
+            }
+        elif prev:
+            result["encode"][kind] = prev
+        corpus.update(done)
+        write_json(result_path, result)
+        print(
+            f"[{name}] {kind}: {len(done)}/{len(items)} encoded, {result['encode'].get(kind)}",
+            flush=True,
+        )
+
+    t0 = time.perf_counter()
+    q_texts = [q["query"] for q in dataset["queries"]]
+    q_reps = enc.encode_queries(q_texts)
+    result["query_encode_seconds"] = round(time.perf_counter() - t0, 2)
+    rankings: dict[str, Any] = {}
+    for q, rep in zip(dataset["queries"], q_reps, strict=True):
+        scores = enc.score(rep, corpus, kinds)
+        order = sorted(scores, key=lambda u: (-scores[u], u))
+        rel = set(q["relevant_ids"])
+        first = next((i + 1 for i, u in enumerate(order) if u in rel), None)
+        rankings[q["query_id"]] = {"first_relevant_rank": first, "top": order[:TOP_K_SAVED]}
+    write_json(mdir / "rankings.json", rankings)
+    result["num_corpus"] = len(corpus)
+    result["missing_items"] = sorted(set(kinds) - set(corpus))
+
+    if name == "omnievie-4b":
+        result["localization"] = page_localization(enc, dataset)
+    write_json(result_path, result)
+    enc.unload()
+
+
+def page_localization(enc: Any, dataset: dict[str, Any]) -> dict[str, Any]:
+    """OmniEVIE page-box localization on the oracle target page of each boxed page query.
+
+    ``top_box`` follows the official ``localize_image`` default (clusters whose box covers more
+    than 5% of the page are skipped); it is rebuilt here from one unfiltered call so the heat map
+    can also be scored. ``heat_lift`` is the share of query-match heat inside the annotated box
+    divided by the box's share of the page: 1.0 is chance.
+    """
+    from evals.multimodal_eval import box_iou
+    from PIL import Image
+
+    max_area = 0.05
+    model = enc.backend._ensure_loaded("gpu")
+    gate = enc.backend._gate
+    items = {it["item_id"]: it for it in dataset["items"]}
+    rows = []
+    for q in dataset["queries"]:
+        if q["kind"] != "page" or not q.get("target_box"):
+            continue
+        encoded = model.encode_query(text=q["query"], target="image")
+        weights = gate.weights(
+            encoded.vectors, encoded.vision_mask, encoded.aug_mask, encoded.has_text
+        )
+        with Image.open(items[q["target_box_item"]]["path"]) as img:
+            loc = model.localize_image(
+                encoded, img.convert("RGB"), weights=weights, max_area_ratio=None
+            )
+        gt = tuple(q["target_box"])
+        small = [
+            h
+            for h in loc.token_hits
+            if (h["box_norm"][2] - h["box_norm"][0]) * (h["box_norm"][3] - h["box_norm"][1])
+            <= max_area
+        ]
+        pred = tuple(max(small, key=lambda h: h["contribution"])["box_norm"]) if small else None
+        iou = box_iou(pred, gt) if pred is not None else 0.0
+        center_hit = (
+            pred is not None
+            and gt[0] <= (pred[0] + pred[2]) / 2 <= gt[2]
+            and gt[1] <= (pred[1] + pred[3]) / 2 <= gt[3]
+        )
+        heat = loc.heat_map.numpy()
+        gh, gw = heat.shape
+        cy, cx = (np.mgrid[0:gh, 0:gw] + 0.5) / np.array([gh, gw])[:, None, None]
+        inside = (cx >= gt[0]) & (cx <= gt[2]) & (cy >= gt[1]) & (cy <= gt[3])
+        total = float(heat.sum())
+        heat_in = float(heat[inside].sum()) / total if total > 0 else None
+        area = float(inside.mean())
+        rows.append(
+            {
+                "query_id": q["query_id"],
+                "iou": iou,
+                "center_in_gt": bool(center_hit),
+                "pred": pred,
+                "gt": gt,
+                "heat_in_gt": heat_in,
+                "gt_area": area,
+                "heat_lift": heat_in / area if heat_in is not None and area > 0 else None,
+                "min_cluster_area": min(
+                    (
+                        (h["box_norm"][2] - h["box_norm"][0])
+                        * (h["box_norm"][3] - h["box_norm"][1])
+                        for h in loc.token_hits
+                    ),
+                    default=None,
+                ),
+            }
+        )
+    n = len(rows)
+    lifts = [r["heat_lift"] for r in rows if r["heat_lift"] is not None]
+    return {
+        "queries": n,
+        "max_area_ratio": max_area,
+        "no_prediction_rate": float(np.mean([r["pred"] is None for r in rows])) if n else None,
+        "mean_iou": float(np.mean([r["iou"] for r in rows])) if n else None,
+        "center_hit_rate": float(np.mean([r["center_in_gt"] for r in rows])) if n else None,
+        "median_heat_lift": float(np.median(lifts)) if lifts else None,
+        "median_min_cluster_area": float(
+            np.median([r["min_cluster_area"] for r in rows if r["min_cluster_area"] is not None])
+        )
+        if n
+        else None,
+        "rows": rows,
+    }
+
+
+# --------------------------------------------------------------------------- report
+
+
+def per_query_metrics(rankings: dict[str, Any], queries: list[dict]) -> dict[str, dict[str, float]]:
+    out = {}
+    for q in queries:
+        r = rankings[q["query_id"]]["first_relevant_rank"]
+        out[q["query_id"]] = {
+            "kind": q["kind"],
+            "rr": 1.0 / r if r else 0.0,
+            "r10": 1.0 if r and r <= 10 else 0.0,
+            "r1": 1.0 if r == 1 else 0.0,
+        }
+    return out
+
+
+def macro(metric: str, pq: dict[str, dict[str, Any]], ids: list[str] | None = None) -> float:
+    ids = ids if ids is not None else list(pq)
+    by_kind: dict[str, list[float]] = {}
+    for i in ids:
+        by_kind.setdefault(pq[i]["kind"], []).append(pq[i][metric])
+    return float(np.mean([np.mean(v) for v in by_kind.values()]))
+
+
+def paired_bootstrap(
+    a: dict, b: dict, metric: str, *, n_boot: int = 10_000, seed: int = 0
+) -> dict[str, float]:
+    """95% CI of macro(metric, a) - macro(metric, b), resampling queries within each kind."""
+    rng = np.random.default_rng(seed)
+    by_kind: dict[str, list[str]] = {}
+    for qid, row in a.items():
+        by_kind.setdefault(row["kind"], []).append(qid)
+    diffs = np.empty(n_boot)
+    for i in range(n_boot):
+        ids = [qid for qs in by_kind.values() for qid in rng.choice(qs, size=len(qs), replace=True)]
+        diffs[i] = macro(metric, a, ids) - macro(metric, b, ids)
+    return {
+        "diff": macro(metric, a) - macro(metric, b),
+        "ci_low": float(np.percentile(diffs, 2.5)),
+        "ci_high": float(np.percentile(diffs, 97.5)),
+    }
+
+
+def build_report(dataset: dict[str, Any], run_dir: Path, models: list[str]) -> dict[str, Any]:
+    queries = dataset["queries"]
+    report: dict[str, Any] = {
+        "dataset": dataset.get("name"),
+        "num_items": len(dataset["items"]),
+        "num_queries": len(queries),
+        "items_per_kind": dict(Counter(it["kind"] for it in dataset["items"])),
+        "queries_per_kind": dict(Counter(q["kind"] for q in queries)),
+        "models": {},
+    }
+    pqs = {}
+    for name in models:
+        res = json.loads((run_dir / name / "result.json").read_text())
+        rankings = json.loads((run_dir / name / "rankings.json").read_text())
+        pq = per_query_metrics(rankings, queries)
+        pqs[name] = pq
+        kinds = sorted({row["kind"] for row in pq.values()}, key=KINDS_ORDER.index)
+        res["metrics"] = {
+            "macro_mrr": macro("rr", pq),
+            "macro_recall_at_10": macro("r10", pq),
+            "macro_recall_at_1": macro("r1", pq),
+            "per_kind": {
+                k: {
+                    m: float(np.mean([r[m] for r in pq.values() if r["kind"] == k]))
+                    for m in ("rr", "r10", "r1")
+                }
+                for k in kinds
+            },
+        }
+        report["models"][name] = res
+    ref = "omnievie-4b"
+    if ref in pqs:
+        report["paired_vs_omnievie"] = {
+            name: {m: paired_bootstrap(pqs[name], pqs[ref], m) for m in ("rr", "r10")}
+            for name in pqs
+            if name != ref
+        }
+    return report
+
+
+def _delta(d: dict[str, float], digits: int) -> str:
+    return f"{d['diff']:+.{digits}f} [{d['ci_low']:+.{digits}f}, {d['ci_high']:+.{digits}f}]"
+
+
+def _counts(per_kind: dict[str, int]) -> str:
+    return ", ".join(f"{n} {kind}" for kind, n in per_kind.items())
+
+
+def render_markdown(report: dict[str, Any], runtime: dict[str, Any]) -> str:
+    models = report["models"]
+    kinds = [k for k in KINDS_ORDER if any(k in m["metrics"]["per_kind"] for m in models.values())]
+    lines = [
+        f"# Live GPU retrieval bakeoff: `{report['dataset']}` (`media-index#2`)",
+        "",
+        f"{report['num_items']} items in one mixed corpus ({_counts(report['items_per_kind'])}), "
+        f"{report['num_queries']} text queries ({_counts(report['queries_per_kind'])}). "
+        "Each query is ranked against every item of every kind.",
+        "",
+        "## Retrieval (primary metric: macro MRR over kinds)",
+        "",
+        "| Model | Macro MRR | Macro R@10 | Macro R@1 | "
+        + " | ".join(f"{k} MRR / R@10" for k in kinds)
+        + " |",
+        "|---|---:|---:|---:|" + "---:|" * len(kinds),
+    ]
+    for m in sorted(models.values(), key=lambda m: -m["metrics"]["macro_mrr"]):
+        mt = m["metrics"]
+        cells = [
+            f"{mt['per_kind'][k]['rr']:.3f} / {mt['per_kind'][k]['r10']:.2f}"
+            if k in mt["per_kind"]
+            else "n/a"
+            for k in kinds
+        ]
+        lines.append(
+            f"| `{m['model_id']}` | **{mt['macro_mrr']:.3f}** | {mt['macro_recall_at_10']:.3f} | "
+            f"{mt['macro_recall_at_1']:.3f} | " + " | ".join(cells) + " |"
+        )
+    if "paired_vs_omnievie" in report:
+        lines += [
+            "",
+            "Paired bootstrap (10,000 resamples within kind) of model minus OmniEVIE-4B:",
+            "",
+            "| Model | Δ macro MRR [95% CI] | Δ macro R@10 [95% CI] |",
+            "|---|---:|---:|",
+        ]
+        for name, d in report["paired_vs_omnievie"].items():
+            lines.append(
+                f"| `{models[name]['model_id']}` | {_delta(d['rr'], 3)} | {_delta(d['r10'], 3)} |"
+            )
+    lines += [
+        "",
+        "## Indexing throughput and VRAM (one run, see caveats)",
+        "",
+        "| Model | Load s | Resident VRAM MiB | "
+        + " | ".join(f"{k} files/s (peak MiB)" for k in kinds)
+        + " | Encode errors |",
+        "|---|---:|---:|" + "---:|" * len(kinds) + "---:|",
+    ]
+    for m in models.values():
+        enc = m.get("encode", {})
+        cells = [
+            f"{enc[k]['files_per_sec']:.2f} ({enc[k]['peak_vram_mib']:.0f})" if k in enc else "n/a"
+            for k in kinds
+        ]
+        errs = sum(len(e.get("errors", [])) for e in enc.values())
+        lines.append(
+            f"| `{m['model_id']}` | {m.get('load_seconds', 0):.0f} | "
+            f"{m.get('resident_vram_mib', 0):.0f} | " + " | ".join(cells) + f" | {errs} |"
+        )
+    loc = models.get("omnievie-4b", {}).get("localization")
+    if loc and loc.get("queries"):
+        lines += [
+            "",
+            "## OmniEVIE-4B page-box localization (oracle target page)",
+            "",
+            f"- {loc['queries']} ViDoRe V3 page queries with annotated answer boxes",
+            f"- No `top_box` at the official {loc['max_area_ratio']:.0%} cluster-area cap: "
+            f"**{loc['no_prediction_rate']:.0%}** of queries "
+            f"(median smallest matched-cluster box: {loc['median_min_cluster_area']:.0%} of page)",
+            f"- Mean IoU of `top_box` vs annotated box: **{loc['mean_iou']:.3f}**",
+            f"- Predicted box centre inside the annotated box: **{loc['center_hit_rate']:.2%}**",
+            "- Median heat-map lift (share of match heat inside the box / box share of page; "
+            f"1.0 = chance): **{loc['median_heat_lift']:.2f}**",
+        ]
+    lines += [
+        "",
+        "## Runtime",
+        "",
+        f"- GPU: `{runtime.get('nvidia_smi')}` (SM {runtime.get('compute_capability')})",
+        f"- torch `{runtime.get('torch')}` (CUDA {runtime.get('cuda_runtime')}), "
+        + ", ".join(f"{k} `{v}`" for k, v in runtime.get("packages", {}).items() if v),
+        f"- Host load average at report time: {runtime.get('load_average')}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--dataset", type=Path, required=True)
+    parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument("--models", nargs="*", default=None)
+    parser.add_argument("--checkpoint-every", type=float, default=120.0)
+    parser.add_argument("--report", type=Path, default=None, help="Write <path>.json/.md and exit")
+    parser.add_argument(
+        "--gdn-kernel",
+        choices=("torch", "fla"),
+        default="torch",
+        help="Gated DeltaNet kernels for the Qwen3.5 models (OmniEVIE, WeMM). 'torch' blocks the "
+        "flash-linear-attention import so transformers uses its reference path: fla on Triton "
+        "3.6 is unsupported on Blackwell and drifts more under batching.",
+    )
+    args = parser.parse_args(argv)
+    if args.gdn_kernel == "torch":
+        sys.modules["fla"] = None  # type: ignore[assignment]  # ImportError -> torch fallback
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from bakeoff_encoders import ENCODER_NAMES
+
+    dataset = json.loads(args.dataset.read_text(encoding="utf-8"))
+    args.run_dir.mkdir(parents=True, exist_ok=True)
+    models = args.models or list(ENCODER_NAMES)
+    if args.report is not None:
+        runtime = runtime_info()
+        report = build_report(dataset, args.run_dir, models)
+        report["runtime"] = runtime
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        write_json(args.report.with_suffix(".json"), report)
+        args.report.with_suffix(".md").write_text(
+            render_markdown(report, runtime), encoding="utf-8"
+        )
+        return 0
+    write_json(args.run_dir / "runtime.json", runtime_info())
+    for name in models:
+        run_model(name, dataset, args.run_dir, checkpoint_every=args.checkpoint_every)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
