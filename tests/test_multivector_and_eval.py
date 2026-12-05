@@ -45,6 +45,9 @@ from evals.multimodal_eval import (  # noqa: E402
     EvalQuery,
     evaluate_backend_on_dataset,
     evaluate_pca_layout_gate,
+    knn_cluster_purity_3d,
+    knn_correct_3d,
+    pca_3d_project,
     render_markdown_report,
 )
 from evals.multimodal_eval import main as eval_main  # noqa: E402
@@ -326,3 +329,26 @@ def test_multimodal_eval_harness_and_4way_pca_layout_gate(tmp_path: Path) -> Non
     assert rc == 0
     assert (out_dir / "multimodal_eval.json").exists()
     assert (out_dir / "multimodal_eval.md").exists()
+
+
+def test_pca_3d_project_normalizes_rows_like_spatial_renderer() -> None:
+    """Mixed-Media-Spatial-Renderer's spatial_pca L2-normalizes every row before centring,
+    so the layout of a vector must not depend on its norm (e.g. unnormalized MUVERA FDEs)."""
+    rng = np.random.default_rng(0)
+    base = rng.standard_normal((40, 16))
+    scaled = base * rng.uniform(0.1, 50.0, size=(40, 1))
+    a = pca_3d_project(base)
+    b = pca_3d_project(scaled)
+    signs = np.sign(np.sum(a * b, axis=0))
+    np.testing.assert_allclose(a, b * signs, atol=1e-9)
+
+
+def test_knn_correct_3d_matches_purity() -> None:
+    rng = np.random.default_rng(1)
+    coords = np.vstack([rng.normal(0, 1, (20, 3)), rng.normal(6, 1, (20, 3))])
+    labels = ["a"] * 20 + ["b"] * 20
+    labels[3] = "b"  # one outlier inside cluster a
+    correct = knn_correct_3d(coords, labels, k=5)
+    assert correct.dtype == bool and correct.shape == (40,)
+    assert not correct[3]
+    assert knn_cluster_purity_3d(coords, labels, k=5) == pytest.approx(correct.mean())

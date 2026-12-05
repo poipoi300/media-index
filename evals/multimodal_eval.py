@@ -46,7 +46,7 @@ class EvalItem:
 
     item_id: str
     path: str
-    kind: str  # "image" | "pdf" | "document" | "audio" | "video"
+    kind: str  # "image" | "page" | "pdf" | "document" | "text" | "audio" | "video"
     category: str
     text: str = ""
     page: int | None = None
@@ -122,10 +122,14 @@ def span_iou(a: tuple[float, float], b: tuple[float, float]) -> float:
 
 
 def pca_3d_project(vectors: np.ndarray) -> np.ndarray:
-    """Deterministic SVD-based 3D PCA projection matching Mixed-Media-Spatial-Renderer."""
+    """Deterministic SVD-based 3D PCA projection matching Mixed-Media-Spatial-Renderer.
+
+    Like the renderer's ``spatial_pca`` crate, every row is L2-normalized before centring.
+    """
     mat = np.asarray(vectors, dtype=np.float64)
     if mat.ndim != 2 or mat.shape[0] == 0:
         return np.zeros((0, 3), dtype=np.float64)
+    mat = mat / np.maximum(np.linalg.norm(mat, axis=1, keepdims=True), 1e-12)
     centered = mat - mat.mean(axis=0, keepdims=True)
     _, _, vt = np.linalg.svd(centered, full_matrices=False)
     k = min(3, vt.shape[0])
@@ -136,25 +140,31 @@ def pca_3d_project(vectors: np.ndarray) -> np.ndarray:
     return proj
 
 
-def knn_cluster_purity_3d(coords_3d: np.ndarray, labels: Sequence[str], *, k: int = 5) -> float:
-    """Compute leave-one-out k-NN label purity in 3D PCA space as layout quality score."""
+def knn_correct_3d(coords_3d: np.ndarray, labels: Sequence[str], *, k: int = 5) -> np.ndarray:
+    """Per-item leave-one-out k-NN vote correctness in 3D PCA space (ties -> smallest label)."""
     n = len(labels)
     if n < 2:
-        return 0.0
+        return np.zeros(n, dtype=bool)
     eff_k = min(max(1, k), n - 1)
     diffs = coords_3d[:, None, :] - coords_3d[None, :, :]
     dists = np.sum(diffs * diffs, axis=2)
     np.fill_diagonal(dists, np.inf)
-    correct = 0
+    correct = np.zeros(n, dtype=bool)
     for i in range(n):
-        nn = np.argsort(dists[i])[:eff_k]
+        nn = np.argsort(dists[i], kind="stable")[:eff_k]
         votes: dict[str, int] = defaultdict(int)
         for j in nn:
             votes[labels[int(j)]] += 1
         pred = max(sorted(votes), key=lambda lbl: votes[lbl])
-        if pred == labels[i]:
-            correct += 1
-    return correct / float(n)
+        correct[i] = pred == labels[i]
+    return correct
+
+
+def knn_cluster_purity_3d(coords_3d: np.ndarray, labels: Sequence[str], *, k: int = 5) -> float:
+    """Compute leave-one-out k-NN label purity in 3D PCA space as layout quality score."""
+    if len(labels) < 2:
+        return 0.0
+    return float(knn_correct_3d(coords_3d, labels, k=k).mean())
 
 
 def evaluate_pca_layout_gate(
