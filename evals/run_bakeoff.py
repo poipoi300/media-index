@@ -50,10 +50,11 @@ def save_reps(path: Path, reps: dict[str, np.ndarray]) -> None:
 def load_reps(path: Path, *, single_vector: bool) -> dict[str, np.ndarray]:
     if not path.exists():
         return {}
-    z = np.load(path)
-    off = z["offsets"]
-    rows = [z["data"][off[i] : off[i + 1]] for i in range(len(z["ids"]))]
-    return {str(i): (r[0] if single_vector else r) for i, r in zip(z["ids"], rows, strict=True)}
+    with np.load(path) as z:
+        # Each ``z[key]`` decompresses a fresh copy: read every array exactly once.
+        ids, data, off = z["ids"], z["data"], z["offsets"]
+    rows = [data[off[i] : off[i + 1]] for i in range(len(ids))]
+    return {str(i): (r[0] if single_vector else r) for i, r in zip(ids, rows, strict=True)}
 
 
 def write_json(path: Path, payload: Any) -> None:
