@@ -10,7 +10,12 @@ import signal
 import sys
 from pathlib import Path
 
-from media_index.audio import AsrBackend, AudioPipelineOptions, FasterWhisperAsrBackend
+from media_index.audio import (
+    AsrBackend,
+    AudioCaptioner,
+    AudioPipelineOptions,
+    FasterWhisperAsrBackend,
+)
 from media_index.backend import (
     DEFAULT_LAYOUT_MODEL_ID,
     BackendKind,
@@ -48,28 +53,46 @@ def _resolve_model_id(cli_value: str | None) -> str | None:
     return cleaned or None
 
 
-def _resolve_asr(
-    cli_value: str | None, device_value: str | None, *, allow_gpu: bool
-) -> AsrBackend | None:
+def _resolve_audio_device(device_value: str | None, *, allow_gpu: bool) -> str:
+    raw = (
+        device_value if device_value is not None else os.environ.get("MEDIA_INDEX_AUDIO_DEVICE", "")
+    )
+    device = raw.strip().lower() or "cpu"
+    if device not in ("cpu", "cuda"):
+        raise ValueError(f"Invalid audio device {raw!r}: expected 'cpu' or 'cuda'.")
+    if device == "cuda" and not allow_gpu:
+        raise ValueError("Audio device 'cuda' conflicts with --cpu-only.")
+    return device
+
+
+def _resolve_asr(cli_value: str | None, device: str) -> AsrBackend | None:
     """faster-whisper ASR from ``--asr``/``MEDIA_INDEX_ASR`` (a model size, or ``none``).
 
-    Off by default: a GPU Whisper model is not counted in the embedding backend's VRAM
-    admission budget, so enabling it is the operator's call.
+    Off by default: GPU audio models are not counted in the embedding backend's VRAM
+    admission budget, so enabling them is the operator's call.
     """
     raw = cli_value if cli_value is not None else os.environ.get("MEDIA_INDEX_ASR", "")
     model = raw.strip()
     if not model or model.lower() == "none":
         return None
-    dev_raw = (
-        device_value if device_value is not None else os.environ.get("MEDIA_INDEX_ASR_DEVICE", "")
-    )
-    device = dev_raw.strip().lower() or "cpu"
-    if device not in ("cpu", "cuda"):
-        raise ValueError(f"Invalid ASR device {dev_raw!r}: expected 'cpu' or 'cuda'.")
-    if device == "cuda" and not allow_gpu:
-        raise ValueError("ASR device 'cuda' conflicts with --cpu-only.")
     compute_type = "float16" if device == "cuda" else "int8"
     return FasterWhisperAsrBackend(model, device=device, compute_type=compute_type)
+
+
+def _resolve_captioner(cli_value: str | None, device: str) -> AudioCaptioner | None:
+    """``--audio-captioner``/``MEDIA_INDEX_AUDIO_CAPTIONER``: ``deterministic`` (default)
+    or ``paraspeechclap``, the ``media-index#3`` bakeoff's in-budget winner."""
+    raw = cli_value if cli_value is not None else os.environ.get("MEDIA_INDEX_AUDIO_CAPTIONER", "")
+    name = raw.strip().lower()
+    if not name or name == "deterministic":
+        return None
+    if name == "paraspeechclap":
+        from media_index.audio_captioners import ParaSpeechClapCaptioner
+
+        return ParaSpeechClapCaptioner(device=device)
+    raise ValueError(
+        f"Invalid audio captioner {raw!r}: expected 'deterministic' or 'paraspeechclap'."
+    )
 
 
 def _resolve_peak_vram_mib(cli_value: int | None) -> int | None:
@@ -99,6 +122,7 @@ def _build_runtime(
     peak_vram_mib: int | None = None,
     allow_gpu: bool = True,
     asr: AsrBackend | None = None,
+    captioner: AudioCaptioner | None = None,
 ) -> tuple[MediaIndexStore, MediaIndexer]:
     backend = create_backend(
         backend_kind,
@@ -114,7 +138,10 @@ def _build_runtime(
         supports_gpu=backend.supports_gpu,
     )
     indexer = MediaIndexer(
-        store=store, backend=backend, gpu=gpu, audio_options=AudioPipelineOptions(asr=asr)
+        store=store,
+        backend=backend,
+        gpu=gpu,
+        audio_options=AudioPipelineOptions(asr=asr, captioner=captioner),
     )
     return store, indexer
 
@@ -177,11 +204,17 @@ def _add_backend_arguments(parser: argparse.ArgumentParser) -> None:
         "(default: MEDIA_INDEX_ASR or 'none')",
     )
     parser.add_argument(
-        "--asr-device",
+        "--audio-captioner",
+        choices=("deterministic", "paraspeechclap"),
+        default=None,
+        help="Audio window captioner (default: MEDIA_INDEX_AUDIO_CAPTIONER or 'deterministic')",
+    )
+    parser.add_argument(
+        "--audio-device",
         choices=("cpu", "cuda"),
         default=None,
-        help="ASR device: cpu runs int8, cuda runs float16 "
-        "(default: MEDIA_INDEX_ASR_DEVICE or cpu)",
+        help="Device for ASR and the neural captioner; ASR runs int8 on cpu, float16 on cuda "
+        "(default: MEDIA_INDEX_AUDIO_DEVICE or cpu)",
     )
 
 
@@ -234,7 +267,9 @@ def main(argv: list[str] | None = None) -> int:
             backend_kind = _resolve_backend_kind(args.backend)
             model_id = _resolve_model_id(args.model)
             peak_vram = _resolve_peak_vram_mib(args.peak_vram_mib)
-            asr = _resolve_asr(args.asr, args.asr_device, allow_gpu=not args.cpu_only)
+            audio_device = _resolve_audio_device(args.audio_device, allow_gpu=not args.cpu_only)
+            asr = _resolve_asr(args.asr, audio_device)
+            captioner = _resolve_captioner(args.audio_captioner, audio_device)
         except ValueError as exc:
             parser.error(str(exc))
 
@@ -246,6 +281,7 @@ def main(argv: list[str] | None = None) -> int:
                 peak_vram_mib=peak_vram,
                 allow_gpu=not args.cpu_only,
                 asr=asr,
+                captioner=captioner,
             )
         except (RuntimeError, ValueError) as exc:
             print(f"media-index: {exc}", file=sys.stderr)

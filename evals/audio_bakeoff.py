@@ -58,7 +58,6 @@ PUBLIC = Path.home() / ".cache" / "media-index" / "evals" / "public"
 ROOT = Path.home() / ".cache" / "media-index" / "evals" / "audio-bakeoff-v1"
 RUNS = Path.home() / ".cache" / "media-index" / "evals" / "runs" / "audio-bakeoff-v1"
 MOSS_SRC = Path.home() / ".cache" / "media-index" / "src" / "MOSS-Audio"
-CLAP_SRC = Path.home() / ".cache" / "media-index" / "src" / "paraspeechclap"
 SEED = 20261204
 PER_EMOTION = {"crema-d": 40, "ravdess": 24}
 CLOTHO_CLIPS = 300
@@ -331,111 +330,29 @@ class MossCaptioner:
         }
 
 
-CLAP_TEMPLATE = "A person is speaking in a {} style."
-CLAP_GENDER = {"female": "A woman is speaking.", "male": "A man is speaking."}
-# Emotion labels -> ParaSpeechCLAP's trained situational tags (``neutral`` and ``surprised``
-# are not in its vocabulary and run zero-shot through the same template).
-CLAP_EMOTION = {
-    "anger": "angry",
-    "disgust": "disgusted",
-    "fear": "scared",
-    "happy": "happy",
-    "neutral": "neutral",
-    "sad": "saddened",
-    "calm": "calm",
-    "surprise": "surprised",
-}
-CLAP_INTRINSIC = (
-    "shrill",
-    "nasal",
-    "deep",
-    "silky",
-    "husky",
-    "raspy",
-    "guttural",
-    "vocal-fry",
-    "crisp",
-    "slurred",
-    "stammering",
-    "flowing",
-    "punctuated",
-    "hesitant",
-    "singsong",
-    "monotonous",
-    "booming",
-    "authoritative",
-    "loud",
-    "soft",
-)
-
-
 class ClapTagger:
-    """ParaSpeechCLAP-Combined zero-shot tags rendered as a short caption."""
+    """ParaSpeechCLAP-Combined zero-shot tags, through the production captioner."""
 
     name = "paraspeechclap"
 
     def load(self) -> None:
-        import torch
-        from huggingface_hub import hf_hub_download
-        from transformers import AutoTokenizer, Wav2Vec2FeatureExtractor
+        from media_index.audio_captioners import ParaSpeechClapCaptioner
 
-        sys.path.insert(0, str(CLAP_SRC))
-        from paraspeechclap.model import CLAP  # type: ignore[import-not-found]
-
-        speech, text = "microsoft/wavlm-large", "ibm-granite/granite-embedding-278m-multilingual"
-        self.model = CLAP(speech_name=speech, text_name=text, embedding_dim=768).float()
-        ckpt = hf_hub_download("ajd12342/paraspeechclap-combined", "slap-combined.pth.tar")
-        state = torch.load(ckpt, map_location="cpu", weights_only=True)
-        state = state.get("state_dict", state) if isinstance(state, dict) else state
-        missing, _unexpected = self.model.load_state_dict(state, strict=False)
-        if missing:
-            raise RuntimeError(
-                f"ParaSpeechCLAP checkpoint missing {len(missing)} keys: {missing[:5]}"
-            )
-        self.model.cuda().eval()
-        self.fe = Wav2Vec2FeatureExtractor.from_pretrained(speech)
-        self.tok = AutoTokenizer.from_pretrained(text)
-        prompts = {
-            **{f"gender:{k}": v for k, v in CLAP_GENDER.items()},
-            **{f"emotion:{k}": CLAP_TEMPLATE.format(v) for k, v in CLAP_EMOTION.items()},
-            **{f"style:{t}": CLAP_TEMPLATE.format(t) for t in CLAP_INTRINSIC},
-        }
-        self.keys = list(prompts)
-        with torch.inference_mode():
-            t = self.tok(
-                list(prompts.values()), padding="longest", truncation=True, return_tensors="pt"
-            ).to("cuda")
-            self.text_emb = self.model.get_text_embedding(t, normalize=True)
+        self.cap = ParaSpeechClapCaptioner(device="cuda")
+        self.cap._ensure_loaded()
 
     def caption(self, wav: np.ndarray) -> dict[str, Any]:
-        import torch
+        from media_index.audio_captioners import best_label, render_clap_caption
 
-        x = self.fe(
-            wav, sampling_rate=16000, return_tensors="pt", padding="do_not_pad"
-        ).input_values.to("cuda")
-        with torch.inference_mode():
-            a = self.model.get_audio_embedding(x, normalize=True)
-        scores = dict(zip(self.keys, (a @ self.text_emb.T).squeeze(0).tolist(), strict=True))
-
-        def top(prefix: str, allowed: Iterable[str] | None = None) -> str:
-            cands = {k.split(":", 1)[1]: v for k, v in scores.items() if k.startswith(prefix)}
-            if allowed is not None:
-                cands = {k: v for k, v in cands.items() if k in set(allowed)}
-            return max(cands, key=lambda k: (cands[k], k))
-
-        styles = sorted((k for k in scores if k.startswith("style:")), key=lambda k: -scores[k])
-        gender = top("gender:")
-        emotion = top("emotion:")
-        caption = (
-            f"A {gender} voice in a {CLAP_EMOTION[emotion]} style; "
-            + ", ".join(s.split(":", 1)[1] for s in styles[:3])
-            + "."
-        )
+        scores = self.cap.scores(wav)
         return {
-            "caption": caption,
+            "caption": render_clap_caption(scores),
             "scores": scores,
-            "gender": gender,
-            "emotion": {ds: top("emotion:", labels) for ds, labels in DATASET_EMOTIONS.items()},
+            "gender": best_label(scores, "gender:"),
+            "emotion": {
+                ds: best_label(scores, "emotion:", labels)
+                for ds, labels in DATASET_EMOTIONS.items()
+            },
         }
 
 
@@ -768,6 +685,8 @@ def report(out: Path) -> None:
             }
     for path in sorted(RUNS.glob("asr-*.jsonl")):
         rows = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+        if not rows:  # a run that failed before its first utterance
+            continue
         meta_path = path.with_suffix(".meta.json")
         rep["asr"][path.stem] = {
             "utterances": len(rows),
