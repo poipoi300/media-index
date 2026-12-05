@@ -192,7 +192,12 @@ class OmniEVIEEncoder(LiveEncoder):
         return out
 
     def score(
-        self, query_rep: Any, corpus: dict[str, np.ndarray], kinds: dict[str, str]
+        self,
+        query_rep: Any,
+        corpus: dict[str, np.ndarray],
+        kinds: dict[str, str],
+        *,
+        video_query_for_video: bool = True,
     ) -> dict[str, float]:
         from media_index.multivector import OMNIEVIE_NOISE_BETA, OMNIEVIE_NOISE_THETA
 
@@ -217,7 +222,8 @@ class OmniEVIEEncoder(LiveEncoder):
             best = sim.amax(dim=2)
             boosted = best + OMNIEVIE_NOISE_BETA * torch.relu(best - OMNIEVIE_NOISE_THETA)
             scores.append((boosted * w[None, :]).sum(dim=1))
-        final = torch.where(is_video, scores[1], scores[0]).cpu().numpy()
+        video_scores = scores[1] if video_query_for_video else scores[0]
+        final = torch.where(is_video, video_scores, scores[0]).cpu().numpy()
         return dict(zip(ids, final.tolist(), strict=True))
 
 

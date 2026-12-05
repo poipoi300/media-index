@@ -176,7 +176,23 @@ def run_model(
         order = sorted(scores, key=lambda u: (-scores[u], u))
         rel = set(q["relevant_ids"])
         first = next((i + 1 for i, u in enumerate(order) if u in rel), None)
-        rankings[q["query_id"]] = {"first_relevant_rank": first, "top": order[:TOP_K_SAVED]}
+        # Post-hoc, exploratory: the rank among items of the query's own kind (a search
+        # filtered by kind, which is how OmniEVIE's reference usage scopes its index).
+        own = [u for u in order if kinds[u] == q["kind"]]
+        within = next((i + 1 for i, u in enumerate(own) if u in rel), None)
+        row = {
+            "first_relevant_rank": first,
+            "first_relevant_rank_within_kind": within,
+            "top": order[:TOP_K_SAVED],
+        }
+        if name == "omnievie-4b":
+            # Exploratory: score video candidates with the general query too.
+            alt = enc.score(rep, corpus, kinds, video_query_for_video=False)
+            alt_order = sorted(alt, key=lambda u: (-alt[u], u))
+            row["first_relevant_rank_general_query"] = next(
+                (i + 1 for i, u in enumerate(alt_order) if u in rel), None
+            )
+        rankings[q["query_id"]] = row
     write_json(mdir / "rankings.json", rankings)
     result["num_corpus"] = len(corpus)
     result["missing_items"] = sorted(set(kinds) - set(corpus))
@@ -276,10 +292,12 @@ def page_localization(enc: Any, dataset: dict[str, Any]) -> dict[str, Any]:
 # --------------------------------------------------------------------------- report
 
 
-def per_query_metrics(rankings: dict[str, Any], queries: list[dict]) -> dict[str, dict[str, float]]:
+def per_query_metrics(
+    rankings: dict[str, Any], queries: list[dict], field: str = "first_relevant_rank"
+) -> dict[str, dict[str, float]]:
     out = {}
     for q in queries:
-        r = rankings[q["query_id"]]["first_relevant_rank"]
+        r = rankings[q["query_id"]].get(field)
         out[q["query_id"]] = {
             "kind": q["kind"],
             "rr": 1.0 / r if r else 0.0,
@@ -345,6 +363,18 @@ def build_report(dataset: dict[str, Any], run_dir: Path, models: list[str]) -> d
                 for k in kinds
             },
         }
+        exploratory = {}
+        for field in ("first_relevant_rank_within_kind", "first_relevant_rank_general_query"):
+            if all(field in r for r in rankings.values()):
+                epq = per_query_metrics(rankings, queries, field)
+                exploratory[field] = {
+                    "macro_mrr": macro("rr", epq),
+                    "per_kind_mrr": {
+                        k: float(np.mean([r["rr"] for r in epq.values() if r["kind"] == k]))
+                        for k in kinds
+                    },
+                }
+        res["exploratory"] = exploratory
         report["models"][name] = res
     ref = "omnievie-4b"
     if ref in pqs:
@@ -425,6 +455,31 @@ def render_markdown(report: dict[str, Any], runtime: dict[str, Any]) -> str:
             f"| `{m['model_id']}` | {m.get('load_seconds', 0):.0f} | "
             f"{m.get('resident_vram_mib', 0):.0f} | " + " | ".join(cells) + f" | {errs} |"
         )
+    if any(m.get("exploratory") for m in models.values()):
+        lines += [
+            "",
+            "## Post-hoc, exploratory (not part of the pre-registered rule)",
+            "",
+            "Within-kind: each query ranked only against items of its own kind, as with a "
+            "kind-filtered search (OmniEVIE's reference usage scopes its index by modality). "
+            "General query: OmniEVIE video candidates scored with the general query instead "
+            "of the video-target query.",
+            "",
+            "| Model | Ranking | Macro MRR | " + " | ".join(f"{k} MRR" for k in kinds) + " |",
+            "|---|---|---:|" + "---:|" * len(kinds),
+        ]
+        labels = {
+            "first_relevant_rank_within_kind": "within kind",
+            "first_relevant_rank_general_query": "mixed, general query for video",
+        }
+        for m in models.values():
+            for field, e in m.get("exploratory", {}).items():
+                cells = [f"{e['per_kind_mrr'].get(k, float('nan')):.3f}" for k in kinds]
+                lines.append(
+                    f"| `{m['model_id']}` | {labels[field]} | {e['macro_mrr']:.3f} | "
+                    + " | ".join(cells)
+                    + " |"
+                )
     loc = models.get("omnievie-4b", {}).get("localization")
     if loc and loc.get("queries"):
         lines += [
