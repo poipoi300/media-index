@@ -13,19 +13,25 @@ dependencies = [
 [project.optional-dependencies]
 gpu = [
     "torch>=2.5",
+    # Qwen3-VL's fast image and video processors need torchvision.
+    "torchvision>=0.20",
     "transformers>=5.0",
     "accelerate>=1.0",
+]
+# Audio transcripts (`--asr`) and the ParaSpeechCLAP captioner (`--audio-captioner`), on CPU.
+audio = [
+    "media-index[gpu]",
+    "faster-whisper>=1.2",
 ]
 eval = [
     "scipy>=1.14",
 ]
-# OmniEVIE-4B multi-vector backend (`--backend omnievie`). flash-attn must come from the wheel
-# matching your torch/CUDA build (see evals/README.md "GPU environment").
+# OmniEVIE-4B multi-vector backend and the GPU bakeoffs in evals/. flash-attn must come from
+# the wheel matching your torch/CUDA build (see evals/README.md "GPU environment").
 omnievie = [
-    "media-index[gpu]",
+    "media-index[audio]",
     "omnievie @ git+https://github.com/Tencent/OmniEVIE@af998169e5c5edd50ab1f2b6aa21d2c47e21654a",
     "sentence-transformers>=6.3",
-    "faster-whisper>=1.2",
 ]
 
 [project.scripts]
