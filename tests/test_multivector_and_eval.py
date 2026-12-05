@@ -7,6 +7,7 @@ import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 import pytest
@@ -352,6 +353,115 @@ def test_knn_correct_3d_matches_purity() -> None:
     assert correct.dtype == bool and correct.shape == (40,)
     assert not correct[3]
     assert knn_cluster_purity_3d(coords, labels, k=5) == pytest.approx(correct.mean())
+
+
+class _VisualStub(MultiVectorStubBackend):
+    """Stub with OmniEVIE's visual hooks: a solid-colour image or clip encodes as its colour
+    word, and query targets are recorded so the indexer's video routing can be checked."""
+
+    COLOURS: ClassVar[dict[str, tuple[int, int, int]]] = {
+        "red": (255, 0, 0),
+        "green": (0, 255, 0),
+        "blue": (0, 0, 255),
+    }
+
+    def __init__(self) -> None:
+        super().__init__(dim=64)
+        self.targets: list[str] = []
+        self.video_calls = 0
+
+    def _colour_record(self, img: object) -> MultiVectorRecord:
+        from media_index.multivector import record_from_unit_vectors
+
+        rgb = np.asarray(img, dtype=np.float32).reshape(-1, 3).mean(axis=0)
+        name = min(self.COLOURS, key=lambda c: float(np.sum((rgb - self.COLOURS[c]) ** 2)))
+        return record_from_unit_vectors(self._token_vec(name)[None, :])
+
+    def encode_images_multi_vector(
+        self, images: Sequence[object], *, device: str = "cpu"
+    ) -> list[MultiVectorRecord]:
+        return [self._colour_record(img) for img in images]
+
+    def encode_video_multi_vector(
+        self, segments: Sequence[Sequence[object]], *, device: str = "cpu"
+    ) -> MultiVectorRecord:
+        self.video_calls += 1
+        return self._colour_record(segments[0][0])
+
+    def encode_query_with_weights(
+        self, query: str, *, target: str = "general", device: str = "cpu"
+    ) -> object:
+        from types import SimpleNamespace
+
+        self.targets.append(target)
+        tokens = np.stack([self._token_vec(t) for t in query.split()])
+        return SimpleNamespace(vectors=tokens, weights=np.ones(len(tokens), dtype=np.float32))
+
+
+@pytest.mark.asyncio
+async def test_indexer_uses_visual_multi_vectors_and_video_target_queries(
+    tmp_path: Path,
+) -> None:
+    import shutil
+    import subprocess
+
+    from PIL import Image
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg required")
+    root = tmp_path / "media"
+    root.mkdir()
+    for name in ("red", "blue"):
+        Image.new("RGB", (64, 48), _VisualStub.COLOURS[name]).save(root / f"{name}.png")
+    clip = root / "green.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x00ff00:s=64x48:d=2",
+            "-pix_fmt",
+            "yuv420p",
+            str(clip),
+        ],
+        check=True,
+    )
+    store = MediaIndexStore(tmp_path / "index.db")
+    stub = _VisualStub()
+    backend = HybridLayoutRetrievalBackend(
+        retrieval_backend=stub, layout_backend=StubImageBackend(dim=64, model_id="layout-stub")
+    )
+    gpu = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: False,
+        supports_gpu=False,
+    )
+    indexer = MediaIndexer(store=store, backend=backend, gpu=gpu)
+    try:
+        res = await indexer.index_folders([str(root)])
+        assert res["indexed"] == 3, res
+        rows = store.load_unit_vectors(layout_space_id=backend.layout_space_id("mean"))
+        by_id = {r.unit_id: r for r in rows}
+        assert by_id[f"{root / 'red.png'}#image=0"].multi_vector_blob is not None
+        vseg = [r for uid, r in by_id.items() if "#vseg=" in uid]
+        assert vseg and all(r.multi_vector_blob is not None for r in vseg)
+        assert stub.video_calls == len(vseg)
+
+        for colour, path in (
+            ("red", root / "red.png"),
+            ("blue", root / "blue.png"),
+            ("green", clip),
+        ):
+            stub.targets.clear()
+            hits = (await indexer.search(query=colour, mode="semantic"))["hits"]
+            assert hits[0]["path"] == str(path), (colour, hits[:3])
+            assert sorted(stub.targets) == ["general", "video"]
+    finally:
+        store.close()
 
 
 def test_hybrid_vram_budget_counts_both_resident_models() -> None:

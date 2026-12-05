@@ -52,6 +52,32 @@ ESTIMATED_SECONDS_BY_KIND: dict[str, float] = {
 }
 
 
+def _decode_rgb(raw: bytes) -> Image.Image | None:
+    """Decode image bytes for multi-vector encoding; ``None`` if PIL cannot read them."""
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            return img.convert("RGB")
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+
+
+def _image_multi_vectors(
+    backend: Any, images: Sequence[bytes], device: DeviceUsed
+) -> list[MultiVectorRecord | None]:
+    """Visual multi-vector records for raw images when the backend has a visual path."""
+    fn = getattr(backend, "encode_images_multi_vector", None)
+    if not callable(fn) or not images:
+        return [None] * len(images)
+    decoded = [_decode_rgb(raw) for raw in images]
+    ok = [i for i, img in enumerate(decoded) if img is not None]
+    out: list[MultiVectorRecord | None] = [None] * len(images)
+    if ok:
+        records = fn([decoded[i] for i in ok], device=device)
+        for i, rec in zip(ok, records, strict=True):
+            out[i] = rec
+    return out
+
+
 async def _run_in_thread_shielded[T](fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
     """Run ``fn`` on a worker thread and never return before the thread finishes.
 
@@ -465,6 +491,15 @@ class MediaIndexer:
                     device=device_used,
                 )
 
+            # Rendered pages get the backend's visual multi-vector record when it has one
+            # (OmniEVIE indexes document pages as images); text-only units fall back to text.
+            page_mvs = await _run_in_thread_shielded(
+                _image_multi_vectors,
+                self.backend,
+                [u.page_image_bytes for u in extracted if u.page_image_bytes is not None],
+                device_used,
+            )
+            page_mv_iter = iter(page_mvs)
             unit_records: list[UnitRecord] = []
             unit_vecs: list[np.ndarray] = []
             for idx, ex in enumerate(extracted):
@@ -473,8 +508,10 @@ class MediaIndexer:
                 p_vec = page_img_vecs.get(img_key)
                 u_vec = l2_normalize_rows(0.5 * t_vec + 0.5 * p_vec) if p_vec is not None else t_vec
                 unit_vecs.append(u_vec)
-                mv: MultiVectorRecord | None = None
-                if callable(encode_mv_fn):
+                mv: MultiVectorRecord | None = (
+                    next(page_mv_iter) if ex.page_image_bytes is not None else None
+                )
+                if mv is None and callable(encode_mv_fn):
                     mv = await _run_in_thread_shielded(
                         encode_mv_fn, ex.text or path.name, device=device_used
                     )
@@ -550,6 +587,7 @@ class MediaIndexer:
 
         if kind == "video":
             segments = await _run_in_thread_shielded(extract_video_segments, path)
+            encode_video_mv_fn = getattr(self.backend, "encode_video_multi_vector", None)
             audio_units = await _run_in_thread_shielded(
                 extract_audio_units, path, options=self.audio_options
             )
@@ -574,6 +612,13 @@ class MediaIndexer:
                     continue
                 seg_vec = _pool_vectors(seg_vecs, use_pool)
                 pooled_inputs.append(seg_vec)
+                seg_mv: MultiVectorRecord | None = None
+                if callable(encode_video_mv_fn):
+                    frames = [img for img in map(_decode_rgb, seg.frame_images) if img is not None]
+                    if frames:
+                        seg_mv = await _run_in_thread_shielded(
+                            encode_video_mv_fn, [frames], device=device_used
+                        )
                 unit_records.append(
                     UnitRecord(
                         unit_id=f"{path_str}#vseg={seg.unit_index}",
@@ -583,6 +628,7 @@ class MediaIndexer:
                         end_sec=seg.end_sec,
                         text="",
                         vector=seg_vec,
+                        multi_vector=seg_mv,
                     )
                 )
                 next_idx += 1
@@ -831,6 +877,15 @@ class MediaIndexer:
                             pool=use_pool,
                             device=device_used,
                         )
+                        image_mvs = await _run_in_thread_shielded(
+                            _image_multi_vectors,
+                            self.backend,
+                            [item[4] for item in read_images],
+                            device_used,
+                        )
+                    mv_by_path = {
+                        item[1]: mv for item, mv in zip(read_images, image_mvs, strict=True)
+                    }
                     errors.update(batch_errors)
 
                     for (
@@ -884,6 +939,7 @@ class MediaIndexer:
                                 char_end=ocr_unit.char_end,
                                 text=ocr_unit.text,
                                 vector=vec,
+                                multi_vector=mv_by_path.get(path_str),
                             )
                         ]
                         wrote = self._commit_indexed_file(
@@ -1401,6 +1457,12 @@ class MediaIndexer:
                 row for row in unit_rows if row.multi_vector_blob is None and row.vector is not None
             ]
             encode_query_tokens = getattr(self.backend, "encode_query_tokens", None)
+            encode_weighted = getattr(self.backend, "encode_query_with_weights", None)
+            # Native video segments are scored with the video-target query (OmniEVIE encodes
+            # a different query prefix for video candidates); everything else uses the
+            # general query.
+            is_visual_video = {row.unit_id: "#vseg=" in row.unit_id for row in mv_rows}
+            targets = ["general"] + (["video"] if any(is_visual_video.values()) else [])
 
             async with self.gpu.inference_slot(device) as chosen:
                 q_mat = await _run_in_thread_shielded(
@@ -1409,27 +1471,41 @@ class MediaIndexer:
                     pool=use_pool,
                     device=chosen,
                 )
-                q_tokens: np.ndarray | None = None
-                if mv_rows and callable(encode_query_tokens):
-                    q_tokens = await _run_in_thread_shielded(
-                        encode_query_tokens, query, device=chosen
+                q_tokens: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
+                if mv_rows and callable(encode_weighted):
+                    for target in targets:
+                        enc = await _run_in_thread_shielded(
+                            encode_weighted, query, target=target, device=chosen
+                        )
+                        q_tokens[target] = (enc.vectors, enc.weights)
+                elif mv_rows and callable(encode_query_tokens):
+                    q_tokens["general"] = (
+                        await _run_in_thread_shielded(encode_query_tokens, query, device=chosen),
+                        None,
                     )
             q_vec = q_mat[0]
 
             if mv_rows:
                 mv_dim = mv_rows[0].dim
-                mv_index = ThreeStageMultiVectorIndex(dim=mv_dim)
+                indexes: dict[str, ThreeStageMultiVectorIndex] = {}
                 for row in mv_rows:
                     assert row.multi_vector_blob is not None
                     if row.dim != mv_dim:
                         continue
+                    target = (
+                        "video"
+                        if is_visual_video[row.unit_id] and "video" in q_tokens
+                        else ("general")
+                    )
+                    idx = indexes.setdefault(target, ThreeStageMultiVectorIndex(dim=mv_dim))
                     rec = MultiVectorRecord.from_bytes(row.multi_vector_blob, dim=row.dim)
-                    mv_index.add(row.unit_id, rec)
-                query_mv = q_tokens if q_tokens is not None else q_vec[:mv_dim][None, :]
-                for uid, mv_score in mv_index.search(
-                    query_mv, top_k=max(max_hits * 4, len(mv_rows))
-                ):
-                    sem_unit_scores[uid] = mv_score
+                    idx.add(row.unit_id, rec)
+                for target, mv_index in indexes.items():
+                    tokens, weights = q_tokens.get(target, (q_vec[:mv_dim][None, :], None))
+                    for uid, mv_score in mv_index.search(
+                        tokens, top_k=max(max_hits * 4, len(mv_index)), query_weights=weights
+                    ):
+                        sem_unit_scores[uid] = mv_score
 
             for row in sv_unit_rows:
                 assert row.vector is not None
