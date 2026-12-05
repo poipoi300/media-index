@@ -109,6 +109,57 @@ ships no reference encoder, so its prompt is reconstructed from ms-swift's `*_em
 (`"Represent the user's input."` system prompt, empty assistant turn, `<|endoftext|>` pooled).
 Video-span localization is not scored, because QVHighlights is gated.
 
+### Result (2026-12-05)
+
+Reports: [`results/bakeoff_public_v1.md`](results/bakeoff_public_v1.md),
+[`results/pca_gate_v1.md`](results/pca_gate_v1.md),
+[`results/omnievie_throughput_v1.json`](results/omnievie_throughput_v1.json).
+
+| Model | Macro MRR | Δ vs OmniEVIE [95% CI] | Peak indexing VRAM |
+|---|---:|---:|---:|
+| Qwen3-VL-Embedding-2B | **0.781** | +0.040 [+0.006, +0.072] | 6.2 GiB |
+| WeMM-Embedding-4B | 0.766 | +0.024 [−0.009, +0.057] | 18.7 GiB |
+| OmniEVIE-4B | 0.742 | — | 17.5 GiB |
+| Ovis-Omni-Embedding-3B | 0.165 | −0.577 [−0.615, −0.538] | 13.8 GiB |
+
+- **Retrieval (rule 1): Qwen3-VL-Embedding-2B wins.** It has the highest macro MRR, its CI
+  against OmniEVIE excludes 0, and it fits the 16 GiB budget. WeMM's CI includes 0, and it
+  would also be over budget. Known gaps over 0.05 MRR against OmniEVIE: photos (0.821 vs
+  0.962) and pages (0.700 vs 0.879). Qwen3-VL is far ahead on video (0.773 vs 0.251).
+- **Why OmniEVIE lost.** In one mixed corpus its video-target scores sit below its photo
+  scores, so photos fill 695 of the 1000 top-10 slots for video queries. Ranked within each
+  kind (post hoc, not part of the rule) it scores 0.890 macro MRR against Qwen3-VL's 0.828,
+  so per-modality score calibration could change the result.
+- **Localization.** OmniEVIE's page boxes did not work on ViDoRe V3: 81% of queries get no
+  box at the official 5% area cap, mean IoU 0.019. That advantage from `#2`'s prior decision
+  does not hold here.
+- **PCA gate (rule 2).** OmniEVIE alone would fail imagenette-test (best variant −0.076
+  against WeMM) and need a hybrid index. Rule 2 was written for OmniEVIE keeping search;
+  with Qwen3-VL selected, its own vectors are within 0.02 of WeMM, or above it, on all four
+  sets (+0.046, −0.002, +0.047, −0.003), so one single-vector model serves both search and
+  layout. Applying the gate's bar to the winner is an adaptation, recorded as such.
+- **OmniEVIE batching (rule 3).** Production `OmniEVIE4BBackend`, `max_batch_size` 1 vs 8,
+  7 ABBA runs per side after 2 warm-ups (host load average 11–17 from other work):
+  photos 28.8 → 39.6 items/s (1.38×, p = 0.0006), texts 22.3 → 25.6 (1.15×, p = 0.011),
+  1700×2200 pages 1.44 → 1.48 (no measurable difference, p = 0.54). Those pages are about
+  3.7k tokens each, so the 16k-token cap batches them 4 at a time with no gain. GPU
+  utilization was 70–88% with 1.8–4 CPU cores busy, so CPU-side ST-HAC pooling and packing
+  is a likely co-limiter (not profiled). Peak VRAM was 12.9 GiB here, but the bakeoff
+  peaked at 17.5 GiB on mixed page sizes through the same backend, which is over the
+  16 GiB budget. bf16 batched vectors differ from batch 1 by at most 0.03 per component;
+  in fp32 the GPU tests show right-padded text batches match batch 1 within 1e-4 (and
+  that the check fails when pads leak), and same-geometry image buckets match within 5e-3
+  max abs (cosine > 0.9999, GEMM-shape rounding rather than padding).
+- **Ovis** scores near chance on every kind. Its prompt is reconstructed (no reference
+  encoder ships), so this most likely measures the reconstruction, not the model.
+
+Production serves the winner through `TransformersLayoutBackend`:
+`media-index --backend transformers --model Qwen/Qwen3-VL-Embedding-2B` (or
+`MEDIA_INDEX_MODEL`). It uses the shipped 1.31 MP image budget and embeds each 60 s video
+segment as one native video input. `tests/test_qwen3_vl_gpu.py` checks its vectors against
+the bakeoff's sentence-transformers encoder (cosine ≥ 0.99 on photos, pages, texts, queries
+and video). The default backend is unchanged.
+
 ## `media-index#3` Live GPU Audio Bakeoff (pre-registered 2026-12-04)
 
 There are no personal labelled recordings yet, so [`audio_bakeoff.py`](audio_bakeoff.py)

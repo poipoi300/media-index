@@ -1,0 +1,208 @@
+{
+ "seed": 20261204,
+ "k": 5,
+ "tolerance": 0.02,
+ "sets": {
+  "imagenette-val": {
+   "n": 500,
+   "num_labels": 10,
+   "majority_rate": 0.1,
+   "purity": {
+    "omnievie_64d_mu_avg": 0.906,
+    "omnievie_mean_2048d": 0.874,
+    "omnievie_muvera_fde": 0.872,
+    "wemm-4b": 0.898,
+    "qwen3-vl-2b": 0.944,
+    "ovis-omni-3b": 0.284
+   },
+   "dims": {
+    "omnievie_64d_mu_avg": 64,
+    "omnievie_mean_2048d": 2048,
+    "omnievie_muvera_fde": 4096,
+    "wemm-4b": 2560,
+    "qwen3-vl-2b": 2048,
+    "ovis-omni-3b": 2048
+   },
+   "vs_reference": {
+    "omnievie_64d_mu_avg": {
+     "diff": 0.008,
+     "ci_low": -0.024,
+     "ci_high": 0.04
+    },
+    "omnievie_mean_2048d": {
+     "diff": -0.024,
+     "ci_low": -0.058,
+     "ci_high": 0.01
+    },
+    "omnievie_muvera_fde": {
+     "diff": -0.026,
+     "ci_low": -0.06,
+     "ci_high": 0.01
+    },
+    "qwen3-vl-2b": {
+     "diff": 0.046,
+     "ci_low": 0.018,
+     "ci_high": 0.076
+    },
+    "ovis-omni-3b": {
+     "diff": -0.614,
+     "ci_low": -0.66,
+     "ci_high": -0.568
+    }
+   },
+   "best_omnievie_variant": "omnievie_64d_mu_avg",
+   "passes": true
+  },
+  "imagenette-test": {
+   "n": 500,
+   "num_labels": 10,
+   "majority_rate": 0.1,
+   "purity": {
+    "omnievie_64d_mu_avg": 0.884,
+    "omnievie_mean_2048d": 0.886,
+    "omnievie_muvera_fde": 0.89,
+    "wemm-4b": 0.966,
+    "qwen3-vl-2b": 0.964,
+    "ovis-omni-3b": 0.376
+   },
+   "dims": {
+    "omnievie_64d_mu_avg": 64,
+    "omnievie_mean_2048d": 2048,
+    "omnievie_muvera_fde": 4096,
+    "wemm-4b": 2560,
+    "qwen3-vl-2b": 2048,
+    "ovis-omni-3b": 2048
+   },
+   "vs_reference": {
+    "omnievie_64d_mu_avg": {
+     "diff": -0.082,
+     "ci_low": -0.112,
+     "ci_high": -0.052
+    },
+    "omnievie_mean_2048d": {
+     "diff": -0.08,
+     "ci_low": -0.108,
+     "ci_high": -0.052
+    },
+    "omnievie_muvera_fde": {
+     "diff": -0.076,
+     "ci_low": -0.104,
+     "ci_high": -0.048
+    },
+    "qwen3-vl-2b": {
+     "diff": -0.002,
+     "ci_low": -0.02,
+     "ci_high": 0.016
+    },
+    "ovis-omni-3b": {
+     "diff": -0.59,
+     "ci_low": -0.634,
+     "ci_high": -0.546
+    }
+   },
+   "best_omnievie_variant": "omnievie_muvera_fde",
+   "passes": false
+  },
+  "msrvtt": {
+   "n": 300,
+   "num_labels": 20,
+   "majority_rate": 0.11333333333333333,
+   "purity": {
+    "omnievie_64d_mu_avg": 0.2633333333333333,
+    "omnievie_mean_2048d": 0.2866666666666667,
+    "omnievie_muvera_fde": 0.23666666666666666,
+    "wemm-4b": 0.21333333333333335,
+    "qwen3-vl-2b": 0.26,
+    "ovis-omni-3b": 0.23666666666666666
+   },
+   "dims": {
+    "omnievie_64d_mu_avg": 64,
+    "omnievie_mean_2048d": 2048,
+    "omnievie_muvera_fde": 4096,
+    "wemm-4b": 2560,
+    "qwen3-vl-2b": 2048,
+    "ovis-omni-3b": 2048
+   },
+   "vs_reference": {
+    "omnievie_64d_mu_avg": {
+     "diff": 0.05,
+     "ci_low": -0.006666666666666667,
+     "ci_high": 0.11
+    },
+    "omnievie_mean_2048d": {
+     "diff": 0.07333333333333333,
+     "ci_low": 0.02,
+     "ci_high": 0.13
+    },
+    "omnievie_muvera_fde": {
+     "diff": 0.023333333333333334,
+     "ci_low": -0.03,
+     "ci_high": 0.07666666666666666
+    },
+    "qwen3-vl-2b": {
+     "diff": 0.04666666666666667,
+     "ci_low": -0.013333333333333334,
+     "ci_high": 0.10666666666666667
+    },
+    "ovis-omni-3b": {
+     "diff": 0.023333333333333334,
+     "ci_low": -0.03333333333333333,
+     "ci_high": 0.08
+    }
+   },
+   "best_omnievie_variant": "omnievie_mean_2048d",
+   "passes": true
+  },
+  "mixed": {
+   "n": 700,
+   "num_labels": 24,
+   "majority_rate": 0.14285714285714285,
+   "purity": {
+    "omnievie_64d_mu_avg": 0.6057142857142858,
+    "omnievie_mean_2048d": 0.63,
+    "omnievie_muvera_fde": 0.6328571428571429,
+    "wemm-4b": 0.6157142857142858,
+    "qwen3-vl-2b": 0.6128571428571429,
+    "ovis-omni-3b": 0.53
+   },
+   "dims": {
+    "omnievie_64d_mu_avg": 64,
+    "omnievie_mean_2048d": 2048,
+    "omnievie_muvera_fde": 4096,
+    "wemm-4b": 2560,
+    "qwen3-vl-2b": 2048,
+    "ovis-omni-3b": 2048
+   },
+   "vs_reference": {
+    "omnievie_64d_mu_avg": {
+     "diff": -0.01,
+     "ci_low": -0.03857142857142857,
+     "ci_high": 0.017142857142857144
+    },
+    "omnievie_mean_2048d": {
+     "diff": 0.014285714285714285,
+     "ci_low": -0.008571428571428572,
+     "ci_high": 0.03571428571428571
+    },
+    "omnievie_muvera_fde": {
+     "diff": 0.017142857142857144,
+     "ci_low": -0.007142857142857143,
+     "ci_high": 0.04
+    },
+    "qwen3-vl-2b": {
+     "diff": -0.002857142857142857,
+     "ci_low": -0.024285714285714285,
+     "ci_high": 0.018571428571428572
+    },
+    "ovis-omni-3b": {
+     "diff": -0.08571428571428572,
+     "ci_low": -0.11285714285714285,
+     "ci_high": -0.05857142857142857
+    }
+   },
+   "best_omnievie_variant": "omnievie_muvera_fde",
+   "passes": true
+  }
+ },
+ "decision": "hybrid_omnievie_plus_single_vector"
+}
