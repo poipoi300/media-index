@@ -596,21 +596,36 @@ class MediaIndexer:
             next_idx = 0
 
             # 1) Native 60 s visual frame segments.
+            native_video = bool(getattr(self.backend, "supports_native_video", False))
             for seg in segments:
-                frame_items = [
-                    (f"{path_str}#vseg={seg.unit_index}#f={fi}", img_b)
-                    for fi, img_b in enumerate(seg.frame_images)
-                ]
-                frame_vecs_map, _ = await _run_in_thread_shielded(
-                    self.backend.encode_image_bytes,
-                    frame_items,
-                    pool=use_pool,
-                    device=device_used,
-                )
-                seg_vecs = [frame_vecs_map[k] for k, _ in frame_items if k in frame_vecs_map]
-                if not seg_vecs:
-                    continue
-                seg_vec = _pool_vectors(seg_vecs, use_pool)
+                if native_video:
+                    # One video input per segment (Qwen3-VL), as the #2 bakeoff measured it.
+                    native_frames = [
+                        img for img in map(_decode_rgb, seg.frame_images) if img is not None
+                    ]
+                    if not native_frames:
+                        continue
+                    seg_vec = await _run_in_thread_shielded(
+                        self.backend.encode_video_frames,  # type: ignore[attr-defined]
+                        native_frames,
+                        duration_sec=max(seg.end_sec - seg.start_sec, 1e-3),
+                        device=device_used,
+                    )
+                else:
+                    frame_items = [
+                        (f"{path_str}#vseg={seg.unit_index}#f={fi}", img_b)
+                        for fi, img_b in enumerate(seg.frame_images)
+                    ]
+                    frame_vecs_map, _ = await _run_in_thread_shielded(
+                        self.backend.encode_image_bytes,
+                        frame_items,
+                        pool=use_pool,
+                        device=device_used,
+                    )
+                    seg_vecs = [frame_vecs_map[k] for k, _ in frame_items if k in frame_vecs_map]
+                    if not seg_vecs:
+                        continue
+                    seg_vec = _pool_vectors(seg_vecs, use_pool)
                 pooled_inputs.append(seg_vec)
                 seg_mv: MultiVectorRecord | None = None
                 if callable(encode_video_mv_fn):

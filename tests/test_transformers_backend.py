@@ -1187,3 +1187,87 @@ async def test_live_winning_model_gpu_cpu_agreement_and_vram_budget(tmp_path: Pa
         backend.unload_gpu()
         backend.unload_cpu()
         store.close()
+
+
+class _FakeQwen3VLVideoProcessor:
+    """Records the video call; one input row with a mean-colour cue in the last token."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def apply_chat_template(self, conversations: list[Any], **_kwargs: Any) -> list[str]:
+        return ["<video prompt>" for _ in conversations]
+
+    def __call__(self, **kwargs: Any) -> dict[str, _FakeTensor]:
+        self.calls.append(kwargs)
+        (video,) = kwargs["videos"]
+        cue = video.reshape(-1, 3).mean(axis=0) / 255.0
+        hidden = np.zeros((1, 3, 8), dtype=np.float32)
+        hidden[0, -1, :3] = cue + 0.1
+        return {
+            "hidden": _FakeTensor(hidden),
+            "attention_mask": _FakeTensor(np.ones((1, 3), dtype=np.float32)),
+        }
+
+
+class _FakeQwen3VLModel:
+    def eval(self) -> _FakeQwen3VLModel:
+        return self
+
+    def to(self, _device: Any) -> _FakeQwen3VLModel:
+        return self
+
+    def __call__(self, *, hidden: _FakeTensor, **_kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(last_hidden_state=hidden)
+
+
+def test_qwen3_vl_native_video_keeps_every_frame_with_real_timing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_torch = _make_fake_torch(cuda_available=False)
+    monkeypatch.setattr(
+        "media_index.transformers_backend._require_torch_and_transformers",
+        lambda: (fake_torch, SimpleNamespace()),
+    )
+    proc = _FakeQwen3VLVideoProcessor()
+    backend = TransformersLayoutBackend(
+        model_id="Qwen/Qwen3-VL-Embedding-2B",
+        dim=8,
+        allow_gpu=False,
+        model_factory=lambda _dev, _dt: _FakeQwen3VLModel(),
+        processor_factory=lambda: proc,
+    )
+    assert backend.supports_native_video
+    frames = [Image.new("RGB", (64, 48), (200, 10, 10)) for _ in range(16)]
+    vec = backend.encode_video_frames(frames, duration_sec=60.0, device="cpu")
+
+    (call,) = proc.calls
+    assert call["do_sample_frames"] is False
+    assert call["videos"][0].shape == (16, 48, 64, 3)
+    meta = call["video_metadata"][0]
+    assert meta["total_num_frames"] == 16
+    assert meta["frames_indices"] == list(range(16))
+    assert meta["fps"] == pytest.approx(16 / 60.0)
+    assert vec.shape == (8,)
+    assert float(np.linalg.norm(vec)) == pytest.approx(1.0)
+    assert int(np.argmax(vec)) == 0  # the red cue survives last-token pooling
+
+
+def test_siglip_has_no_native_video(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_torch = _make_fake_torch(cuda_available=False)
+    monkeypatch.setattr(
+        "media_index.transformers_backend._require_torch_and_transformers",
+        lambda: (fake_torch, SimpleNamespace()),
+    )
+    backend = TransformersLayoutBackend(
+        model_id=DEFAULT_LAYOUT_MODEL_ID,
+        family="siglip",
+        dim=16,
+        allow_gpu=False,
+        model_factory=lambda dev, _dt: _FakeSiglipModel(16, str(dev)),
+        processor_factory=_FakeSiglipProcessor,
+    )
+    assert not backend.supports_native_video
+    with pytest.raises(ProtocolError) as exc_info:
+        backend.encode_video_frames([Image.new("RGB", (8, 8))], duration_sec=1.0)
+    assert exc_info.value.code == "unsupported_modality"

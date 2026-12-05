@@ -34,6 +34,7 @@ from media_index.multivector import (
     normalized_maxsim,
     verify_right_padding_equivalence,
 )
+from media_index.protocol import DeviceUsed, PoolMode
 from media_index.store import MediaIndexStore
 
 # Import eval harness directly via sys.path so tests stay self-contained.
@@ -485,3 +486,81 @@ def test_create_backend_omnievie_kinds_construct_without_loading() -> None:
     hybrid = create_backend("omnievie-hybrid", allow_gpu=False)
     assert isinstance(hybrid, HybridLayoutRetrievalBackend)
     assert isinstance(hybrid.retrieval_backend, OmniEVIE4BBackend)
+
+
+class _NativeVideoStub(StubImageBackend):
+    """Single-vector stub that embeds a whole frame sequence as one video input."""
+
+    supports_native_video = True
+
+    def __init__(self) -> None:
+        super().__init__(dim=64, model_id="native-video-stub")
+        self.video_inputs: list[tuple[int, float]] = []
+        self.frame_image_calls = 0
+
+    def encode_image_bytes(
+        self,
+        items: Sequence[tuple[str, bytes]],
+        *,
+        pool: PoolMode = "mean",
+        device: DeviceUsed = "cpu",
+    ) -> tuple[dict[str, np.ndarray], dict[str, str]]:
+        if any("#vseg=" in key for key, _ in items):
+            self.frame_image_calls += 1
+        return super().encode_image_bytes(items, pool=pool, device=device)
+
+    def encode_video_frames(
+        self, frames: Sequence[object], *, duration_sec: float, device: str = "cpu"
+    ) -> np.ndarray:
+        self.video_inputs.append((len(frames), duration_sec))
+        vec = np.zeros(64, dtype=np.float32)
+        vec[7] = 1.0
+        return vec
+
+
+@pytest.mark.asyncio
+async def test_indexer_embeds_video_segments_natively_when_supported(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg required")
+    root = tmp_path / "media"
+    root.mkdir()
+    clip = root / "clip.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x00ff00:s=64x48:d=2",
+            "-pix_fmt",
+            "yuv420p",
+            str(clip),
+        ],
+        check=True,
+    )
+    store = MediaIndexStore(tmp_path / "index.db")
+    backend = _NativeVideoStub()
+    gpu = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: False,
+        supports_gpu=False,
+    )
+    indexer = MediaIndexer(store=store, backend=backend, gpu=gpu)
+    try:
+        res = await indexer.index_folders([str(root)])
+        assert res["indexed"] == 1, res
+        rows = store.load_unit_vectors(layout_space_id=backend.layout_space_id("mean"))
+        vseg = [r for r in rows if "#vseg=" in r.unit_id]
+        assert len(vseg) == len(backend.video_inputs) == 1
+        n_frames, duration = backend.video_inputs[0]
+        assert n_frames > 1 and 1.5 < duration <= 60.0
+        assert backend.frame_image_calls == 0  # no per-frame mean pooling
+        assert vseg[0].vector is not None and int(np.argmax(vseg[0].vector)) == 7
+    finally:
+        store.close()

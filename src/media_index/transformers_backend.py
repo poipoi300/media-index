@@ -30,7 +30,9 @@ DtypeName = Literal["float32", "bfloat16", "float16"]
 
 QWEN3_VL_IMAGE_FACTOR = 32
 QWEN3_VL_MIN_PIXELS = 4 * QWEN3_VL_IMAGE_FACTOR * QWEN3_VL_IMAGE_FACTOR
-QWEN3_VL_MAX_PIXELS = 1024 * QWEN3_VL_IMAGE_FACTOR * QWEN3_VL_IMAGE_FACTOR
+# The shipped Qwen3-VL-Embedding-2B processor budget (``max_pixels`` 1310720), which the
+# ``media-index#2`` bakeoff measured.
+QWEN3_VL_MAX_PIXELS = 1280 * QWEN3_VL_IMAGE_FACTOR * QWEN3_VL_IMAGE_FACTOR
 QWEN3_VL_DEFAULT_INSTRUCTION = "Represent the user's input."
 SIGLIP_MAX_TEXT_LENGTH = 64
 
@@ -713,6 +715,68 @@ class TransformersLayoutBackend:
                     )
                 batches.append(mat)
         return np.concatenate(batches, axis=0).astype(np.float32, copy=False)
+
+    @property
+    def supports_native_video(self) -> bool:
+        """Whether :meth:`encode_video_frames` embeds a frame sequence as one video input."""
+        return self._family == "qwen3_vl"
+
+    def encode_video_frames(
+        self,
+        frames: Sequence[Image.Image],
+        *,
+        duration_sec: float,
+        device: DeviceUsed = "cpu",
+    ) -> np.ndarray:
+        """Embed pre-sampled, evenly spaced frames as one Qwen3-VL video input.
+
+        Every frame is kept (``do_sample_frames=False``) and the real timing goes into the
+        video metadata, so the prompt carries correct timestamps; without it the processor
+        assumes 24 fps and drops frames.
+        """
+        self._validate_pool_and_device("mean", device)
+        if not self.supports_native_video:
+            raise ProtocolError(
+                "unsupported_modality",
+                f"Layout backend {self._model_id!r} has no native video input.",
+            )
+        if not frames:
+            raise ValueError("encode_video_frames needs at least one frame")
+        processor = self._get_processor()
+        rgb = [f.convert("RGB") for f in frames]
+        size = rgb[0].size
+        array = np.stack([np.asarray(f if f.size == size else f.resize(size)) for f in rgb])
+        n = len(rgb)
+        metadata = {
+            "fps": n / max(duration_sec, 1e-3),
+            "total_num_frames": n,
+            "duration": duration_sec,
+            "frames_indices": list(range(n)),
+        }
+        conversation = [
+            {"role": "system", "content": [{"type": "text", "text": QWEN3_VL_DEFAULT_INSTRUCTION}]},
+            {"role": "user", "content": [{"type": "video"}]},
+        ]
+        with self._proc_lock:
+            prompt = processor.apply_chat_template(
+                [conversation], add_generation_prompt=True, tokenize=False
+            )
+            raw: dict[str, Any] = processor(
+                text=prompt,
+                videos=[array],
+                video_metadata=[metadata],
+                do_sample_frames=False,
+                padding=True,
+                return_tensors="pt",
+            )
+        with self._use_model(device) as (model, target_device):
+            inputs = self._move_inputs(raw, target_device)
+            with self._torch.inference_mode():
+                outputs = model(**inputs)
+                feats = self._pool_last_token(outputs.last_hidden_state, inputs["attention_mask"])
+                arr = feats.detach().to(device="cpu", dtype=self._torch.float32).numpy()
+        out: np.ndarray = _l2_normalize_rows(arr)[0]
+        return out
 
     def score_texts_against_vectors(
         self,
