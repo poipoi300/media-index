@@ -64,6 +64,7 @@ PER_EMOTION = {"crema-d": 40, "ravdess": 24}
 CLOTHO_CLIPS = 300
 CLOTHO_CAPTIONS = 5
 CLOTHO_CSV = PUBLIC / "clotho-csv" / "clotho_captions_validation.csv"
+CLOTHO_SHARDS = ("test-00000-of-00005.parquet", "test-00001-of-00005.parquet")
 ASR_UTTERANCES = 200
 N_BOOT = 10_000
 
@@ -185,7 +186,8 @@ def _clotho(rng: random.Random) -> list[dict[str, Any]]:
 
     out_dir = ROOT / "clotho"
     out_dir.mkdir(parents=True, exist_ok=True)
-    df = pl.read_parquet(PUBLIC / "clotho" / "data" / "*.parquet")
+    # Exactly these shards: a glob would let any extra cached shard change the seeded sample.
+    df = pl.concat([pl.read_parquet(PUBLIC / "clotho" / "data" / name) for name in CLOTHO_SHARDS])
     rows = sorted(df.iter_rows(named=True), key=lambda r: r["index"])
     official = official_clotho_captions()
     picked = rng.sample(rows, CLOTHO_CLIPS)

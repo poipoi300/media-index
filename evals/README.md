@@ -196,9 +196,11 @@ builds public stand-ins (seed `20261204`):
 ```sh
 P=~/.cache/media-index/evals/public
 hf download --repo-type dataset myleslinder/crema-d data/crema_d.tar.gz --local-dir $P/crema-d
-curl -sSfL -o ravdess.zip \
+curl -sSfL -o $P/crema-d/VideoDemographics.csv \
+  https://raw.githubusercontent.com/CheyneyComputerScience/CREMA-D/master/VideoDemographics.csv
+mkdir -p $P/ravdess-audio/speech && curl -sSfL -o $P/ravdess-audio/ravdess.zip \
   "https://zenodo.org/records/1188976/files/Audio_Speech_Actors_01-24.zip?download=1"
-unzip -q ravdess.zip -d $P/ravdess-audio/speech
+unzip -q $P/ravdess-audio/ravdess.zip -d $P/ravdess-audio/speech
 hf download --repo-type dataset mteb/Clotho \
   data/test-00000-of-00005.parquet data/test-00001-of-00005.parquet --local-dir $P/clotho
 mkdir -p $P/clotho-csv && curl -sSfL -o $P/clotho-csv/clotho_captions_validation.csv \
