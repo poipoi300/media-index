@@ -415,3 +415,80 @@ def test_legacy_database_gains_pipeline_signature_columns(tmp_path: Path) -> Non
         assert again is not None and again.pipeline_sig == "audio-v1;asr=none"
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_audio_change_under_one_layout_restales_the_others(tmp_path: Path) -> None:
+    """Units and FTS rows are shared by path, so re-describing a file under one layout makes
+    the other layouts' records stale too."""
+    root = tmp_path / "media"
+    root.mkdir()
+    t = np.arange(16000 * 2) / 16000
+    _write_wav(root / "note.wav", (0.2 * np.sin(2 * np.pi * 440 * t)).astype(np.float32))
+    store = MediaIndexStore(tmp_path / "index.db")
+    a, b = StubImageBackend(dim=32, model_id="layout-a"), StubImageBackend(dim=32, model_id="b")
+
+    def _indexer(backend: StubImageBackend, options: AudioPipelineOptions) -> MediaIndexer:
+        gpu = GpuResourceManager(
+            peak_vram_mib=0,
+            unload_callback=backend.unload_gpu,
+            is_gpu_resident=lambda: False,
+            supports_gpu=False,
+        )
+        return MediaIndexer(store=store, backend=backend, gpu=gpu, audio_options=options)
+
+    asr = AudioPipelineOptions(asr=_RecordingAsr())
+    try:
+        assert (await _indexer(a, asr).index_folders([str(root)]))["indexed"] == 1
+        plain = AudioPipelineOptions()
+        assert (await _indexer(b, plain).index_folders([str(root)]))["indexed"] == 1
+        assert (await _indexer(a, asr).index_folders([str(root)]))["indexed"] == 1
+        hits = await _indexer(a, asr).search(query="hello", mode="fts")
+        assert hits["hits"] and hits["hits"][0]["path"] == str(root / "note.wav")
+    finally:
+        store.close()
+
+
+class _SlotProbeCaptioner:
+    """Records how many GPU inference slots are held while it captions."""
+
+    def __init__(self, gpu: GpuResourceManager) -> None:
+        self.gpu = gpu
+        self.held: list[int] = []
+
+    def caption(
+        self, samples_16k: np.ndarray, sample_rate: int, features: DeterministicAudioFeatures
+    ) -> str:
+        self.held.append(self.gpu._active_gpu_rpcs)
+        return "a calm voice"
+
+
+class _PlentyOfVram:
+    def driver_vram_free_bytes(self) -> int:
+        return 64 * 1024**3
+
+
+@pytest.mark.asyncio
+async def test_cpu_audio_description_runs_outside_the_gpu_slot(tmp_path: Path) -> None:
+    root = tmp_path / "media"
+    root.mkdir()
+    t = np.arange(16000 * 2) / 16000
+    _write_wav(root / "note.wav", (0.2 * np.sin(2 * np.pi * 440 * t)).astype(np.float32))
+    store = MediaIndexStore(tmp_path / "index.db")
+    backend = StubImageBackend(dim=32, peak_vram_mib=1024, simulate_gpu=True)
+    gpu = GpuResourceManager(
+        peak_vram_mib=backend.peak_vram_mib,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: backend.gpu_resident,
+        supports_gpu=True,
+        vram_probe=_PlentyOfVram(),
+    )
+    cap = _SlotProbeCaptioner(gpu)
+    indexer = MediaIndexer(
+        store=store, backend=backend, gpu=gpu, audio_options=AudioPipelineOptions(captioner=cap)
+    )
+    try:
+        assert (await indexer.index_folders([str(root)], device="gpu"))["indexed"] == 1
+        assert cap.held and max(cap.held) == 0
+    finally:
+        store.close()

@@ -846,6 +846,16 @@ class MediaIndexStore:
                         pipeline_sig,
                     ),
                 )
+                if pipeline_sig:
+                    # Units and FTS rows are shared by path across layouts, so another
+                    # layout's record for an older audio pipeline no longer matches them.
+                    self._conn.execute(
+                        """
+                        UPDATE file_vectors SET pipeline_sig = 'stale'
+                        WHERE path = ? AND layout_space_id != ? AND pipeline_sig != ?
+                        """,
+                        (path, layout_space_id, pipeline_sig),
+                    )
                 self._conn.execute("DELETE FROM fts_files WHERE path = ?", (path,))
                 self._conn.execute(
                     "INSERT INTO fts_files (path, filename, stem) VALUES (?, ?, ?)",

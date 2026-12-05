@@ -18,6 +18,7 @@ from PIL import Image
 
 from media_index.audio import (
     AudioPipelineOptions,
+    AudioWindowUnit,
     audio_pipeline_signature,
     extract_audio_units,
     extract_video_segments,
@@ -466,8 +467,12 @@ class MediaIndexer:
         use_pool: PoolMode,
         device_used: DeviceUsed,
         deepseek_ocr: bool,
+        audio_units: Sequence[AudioWindowUnit] | None = None,
     ) -> tuple[np.ndarray, list[UnitRecord]]:
-        """Extract multimodal units and embed them into layout + unit retrieval vectors."""
+        """Extract multimodal units and embed them into layout + unit retrieval vectors.
+
+        ``audio_units`` are the audio/video windows already described outside the GPU slot.
+        """
         path_str = str(path)
         encode_mv_fn = getattr(self.backend, "encode_text_multi_vector", None)
 
@@ -545,9 +550,10 @@ class MediaIndexer:
             return file_vec, unit_records
 
         if kind == "audio":
-            audio_units = await _run_in_thread_shielded(
-                extract_audio_units, path, options=self.audio_options
-            )
+            if audio_units is None:
+                audio_units = await _run_in_thread_shielded(
+                    extract_audio_units, path, options=self.audio_options
+                )
             if not audio_units:
                 fallback_mat = await _run_in_thread_shielded(
                     self.backend.encode_texts, [path.name], pool=use_pool, device=device_used
@@ -595,9 +601,10 @@ class MediaIndexer:
         if kind == "video":
             segments = await _run_in_thread_shielded(extract_video_segments, path)
             encode_video_mv_fn = getattr(self.backend, "encode_video_multi_vector", None)
-            audio_units = await _run_in_thread_shielded(
-                extract_audio_units, path, options=self.audio_options
-            )
+            if audio_units is None:
+                audio_units = await _run_in_thread_shielded(
+                    extract_audio_units, path, options=self.audio_options
+                )
             unit_records = []
             pooled_inputs: list[np.ndarray] = []
             next_idx = 0
@@ -1009,6 +1016,15 @@ class MediaIndexer:
                             paused_mid_run = True
                             break
                         try:
+                            # ASR and captioning run on CPU; finish them before taking the
+                            # GPU slot so a yield lease is not blocked by CPU work.
+                            pre_audio = (
+                                await _run_in_thread_shielded(
+                                    extract_audio_units, file_path, options=self.audio_options
+                                )
+                                if kind in ("audio", "video")
+                                else None
+                            )
                             async with self.gpu.inference_slot(effective_req) as device_used:
                                 file_vec, unit_records = await self._build_non_image_units(
                                     path=file_path,
@@ -1018,6 +1034,7 @@ class MediaIndexer:
                                     use_pool=use_pool,
                                     device_used=device_used,
                                     deepseek_ocr=use_deepseek,
+                                    audio_units=pre_audio,
                                 )
                         except Exception as exc:
                             err_msg = str(exc)

@@ -286,7 +286,12 @@ class TransformersLayoutBackend:
         self._preprocess_version = (
             preprocess_version
             if preprocess_version is not None
-            else (spec.preprocess_version if spec is not None else "v1")
+            else (
+                spec.preprocess_version
+                if spec is not None
+                # Qwen3-VL v2: shipped 1.31 MP image budget and native video segments.
+                else ("v2" if resolved_family == "qwen3_vl" else "v1")
+            )
         )
         self._dim = resolved_dim
         self._gpu_dtype_name: DtypeName = (

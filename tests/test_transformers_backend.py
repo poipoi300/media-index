@@ -1291,3 +1291,27 @@ def test_qwen3_vl_native_video_pairs_a_lone_frame(monkeypatch: pytest.MonkeyPatc
     (call,) = proc.calls
     assert call["videos"][0].shape[0] == 2
     assert call["video_metadata"][0]["frames_indices"] == [0, 1]
+
+
+def test_qwen3_vl_family_defaults_to_v2_preprocessing_for_local_snapshots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_torch = _make_fake_torch(cuda_available=False)
+    monkeypatch.setattr(
+        "media_index.transformers_backend._require_torch_and_transformers",
+        lambda: (fake_torch, SimpleNamespace()),
+    )
+
+    def make(**kwargs: Any) -> TransformersLayoutBackend:
+        return TransformersLayoutBackend(
+            model_id="/models/qwen3-vl-embedding-2b",
+            family="qwen3_vl",
+            dim=8,
+            allow_gpu=False,
+            model_factory=lambda _dev, _dt: _FakeQwen3VLModel(),
+            processor_factory=_FakeQwen3VLVideoProcessor,
+            **kwargs,
+        )
+
+    assert make().preprocess_version == "v2"
+    assert make(preprocess_version="v1").preprocess_version == "v1"
