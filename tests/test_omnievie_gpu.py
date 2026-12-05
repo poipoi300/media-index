@@ -31,6 +31,10 @@ sys.modules.setdefault("fla", None)  # type: ignore[arg-type]
 
 torch = pytest.importorskip("torch")
 omnievie = pytest.importorskip("omnievie")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evals"))
+from image_layout_eval import (  # type: ignore[import-not-found]  # noqa: E402
+    IMAGENETTE_SYNSET_METADATA,
+)
 from packaging.version import Version  # noqa: E402
 from PIL import Image  # noqa: E402
 
@@ -41,9 +45,6 @@ from media_index.multivector import (  # noqa: E402
     record_from_unit_vectors,
 )
 from media_index.omnievie_backend import OmniEVIE4BBackend  # noqa: E402
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evals"))
-from image_layout_eval import IMAGENETTE_SYNSET_METADATA  # noqa: E402
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA unavailable", allow_module_level=True)
@@ -71,9 +72,9 @@ def _backend_with(model: Any, *, max_batch_size: int) -> OmniEVIE4BBackend:
 
 @pytest.fixture(scope="module")
 def fp32_model() -> Iterator[Any]:
-    from omnievie.backbone import OmniEVIEBackbone
-    from omnievie.processing import OmniEVIEProcessor
-    from transformers.models.qwen3_5 import Qwen3_5Config
+    from omnievie.backbone import OmniEVIEBackbone  # type: ignore[import-not-found]
+    from omnievie.processing import OmniEVIEProcessor  # type: ignore[import-not-found]
+    from transformers.models.qwen3_5 import Qwen3_5Config  # type: ignore[import-not-found]
 
     config = Qwen3_5Config.from_pretrained(MODEL_ID)
     backbone = OmniEVIEBackbone.from_pretrained(
@@ -97,7 +98,7 @@ def test_rtx5090_runtime_stack() -> None:
     assert Version(md.version("transformers")) >= Version("5.13.1")
     assert Version(md.version("sentence-transformers")) >= Version("6.3.0")
     # flash-attn kernels really execute on this GPU (not just import).
-    from flash_attn import flash_attn_func
+    from flash_attn import flash_attn_func  # type: ignore[import-not-found]
 
     q = torch.randn(1, 64, 4, 64, device="cuda", dtype=torch.bfloat16)
     out = flash_attn_func(q, q, q, causal=False)
@@ -117,7 +118,7 @@ def test_right_padded_text_batches_match_batch_size_one_fp32(fp32_model: Any) ->
 def test_padding_check_detects_leaking_pads_fp32(fp32_model: Any) -> None:
     """Negative control: with the attention mask dropped, pads reach the bidirectional
     full-attention layers and the same comparison must fail by orders of magnitude."""
-    from omnievie import prompts
+    from omnievie import prompts  # type: ignore[import-not-found]
 
     suffix = prompts.AUG_TOKEN * prompts.AUG_COUNT
     full = [t + suffix for t in TEXTS]
@@ -182,7 +183,7 @@ def test_bf16_batched_records_rank_like_batch_size_one() -> None:
 
 
 def test_gated_index_ranks_like_official_three_stage_index() -> None:
-    from omnievie.index import ThreeStageIndex
+    from omnievie.index import ThreeStageIndex  # type: ignore[import-not-found]
 
     rng = np.random.default_rng(7)
     official = ThreeStageIndex()

@@ -137,7 +137,7 @@ def pca_3d_project(vectors: np.ndarray) -> np.ndarray:
     if k < 3:
         pad = np.zeros((proj.shape[0], 3 - k), dtype=np.float64)
         proj = np.concatenate([proj, pad], axis=1)
-    return proj
+    return np.asarray(proj, dtype=np.float64)
 
 
 def knn_correct_3d(coords_3d: np.ndarray, labels: Sequence[str], *, k: int = 5) -> np.ndarray:
