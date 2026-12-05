@@ -22,7 +22,7 @@ from media_index.multivector import (
     muvera_fde,
     normalized_maxsim,
 )
-from media_index.protocol import DeviceUsed, PoolMode, make_layout_space_id
+from media_index.protocol import DeviceUsed, PoolMode
 
 QueryTarget = Literal["general", "video"]
 LayoutProjectionMode = Literal["mu_avg", "mean_2048d", "muvera_fde"]
@@ -90,7 +90,7 @@ MODEL_CANDIDATES: tuple[ModelCandidateSpec, ...] = (
         model_id="Qwen/Qwen3-VL-Embedding-2B",
         license="Apache-2.0",
         representation="single_vector",
-        dim=1536,
+        dim=2048,
         supports_native_audio=False,
         supports_localization=False,
         estimated_vram_mib=5120,
@@ -414,212 +414,10 @@ class MultiVectorStubBackend(StubImageBackend):
         return self.encode_texts(texts, pool=pool, device=device)
 
 
-class OmniEVIE4BBackend:
-    """Production runtime adapter for ``tencent/OmniEVIE-4B`` via sentence-transformers/torch.
-
-    Lazy-loads weights on first inference call so importing or initializing under CPU-only
-    or broken-CUDA conditions never crashes until GPU weights are actually requested.
-    """
-
-    VIDEO_QUERY_PREFIX = "Retrieve relevant video segment: "
-
-    def __init__(
-        self,
-        *,
-        model_id: str = "tencent/OmniEVIE-4B",
-        max_centroids: int = DEFAULT_MAX_CENTROIDS,
-        peak_vram_mib: int = 10240,
-        noise_floor: float = 0.15,
-        allow_gpu: bool = True,
-        batch_size: int = 8,
-    ) -> None:
-        self._model_id = model_id
-        self._max_centroids = max_centroids
-        self._peak_vram_mib = peak_vram_mib
-        self._noise_floor = noise_floor
-        self._allow_gpu = allow_gpu
-        self._batch_size = max(1, int(batch_size))
-        self._dim = DEFAULT_MV_DIM
-        self._representation = "multi_vector_int8"
-        self._preprocess_version = "omnievie-v1"
-        self._model: Any = None
-        self._device_loaded: DeviceUsed | None = None
-
-    @property
-    def model_id(self) -> str:
-        return self._model_id
-
-    @property
-    def representation(self) -> str:
-        return self._representation
-
-    @property
-    def preprocess_version(self) -> str:
-        return self._preprocess_version
-
-    @property
-    def dim(self) -> int:
-        return self._dim
-
-    @property
-    def peak_vram_mib(self) -> int:
-        return self._peak_vram_mib
-
-    @property
-    def supports_gpu(self) -> bool:
-        if not self._allow_gpu:
-            return False
-        return bool(check_rtx5090_runtime()["cuda_available"])
-
-    @property
-    def gpu_resident(self) -> bool:
-        return self._model is not None and self._device_loaded == "gpu"
-
-    def layout_space_id(self, pool: PoolMode = "mean") -> str:
-        return make_layout_space_id(
-            self._model_id, self._representation, self._preprocess_version, pool
-        )
-
-    def _ensure_loaded(self, device: DeviceUsed) -> Any:
-        if self._model is not None and self._device_loaded == device:
-            return self._model
-        runtime = check_rtx5090_runtime()
-        if not runtime["torch_installed"]:
-            raise RuntimeError("PyTorch is required to load tencent/OmniEVIE-4B")
-        if device == "gpu" and not runtime["cuda_available"]:
-            raise RuntimeError(
-                f"CUDA unavailable for OmniEVIE-4B (cuda_error={runtime['cuda_error']!r})"
-            )
-        if not runtime["sentence_transformers_installed"]:
-            raise RuntimeError(
-                "sentence-transformers>=6.3.0 is required for OmniEVIE-4B MultiVectorEncoder"
-            )
-        import torch
-        from sentence_transformers import SentenceTransformer  # type: ignore[import-not-found]
-
-        target_device = "cuda" if device == "gpu" else "cpu"
-        kwargs: dict[str, Any] = {"trust_remote_code": True}
-        if device == "gpu":
-            kwargs["model_kwargs"] = {
-                "torch_dtype": torch.bfloat16,
-                "attn_implementation": (
-                    "flash_attention_2" if runtime["flash_attn_installed"] else "sdpa"
-                ),
-            }
-        self._model = SentenceTransformer(self._model_id, device=target_device, **kwargs)
-        self._device_loaded = device
-        return self._model
-
-    def unload_gpu(self) -> None:
-        if self._model is not None and self._device_loaded == "gpu":
-            self._model = None
-            self._device_loaded = None
-            try:
-                import torch
-
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except Exception:
-                pass
-
-    def encode_query_tokens(
-        self,
-        query: str,
-        *,
-        target: QueryTarget = "general",
-        device: DeviceUsed = "cpu",
-    ) -> np.ndarray:
-        model = self._ensure_loaded(device)
-        text = f"{self.VIDEO_QUERY_PREFIX}{query}" if target == "video" else query
-        raw = model.encode([text], convert_to_numpy=True)[0]
-        arr = np.asarray(raw, dtype=np.float32)
-        if arr.ndim == 1:
-            arr = arr[None, :]
-        return l2_normalize_rows(arr[:, : self._dim])
-
-    def encode_text_multi_vector(
-        self,
-        text: str,
-        *,
-        device: DeviceUsed = "cpu",
-    ) -> MultiVectorRecord:
-        model = self._ensure_loaded(device)
-        raw = model.encode([text], convert_to_numpy=True)[0]
-        arr = np.asarray(raw, dtype=np.float32)
-        if arr.ndim == 1:
-            arr = arr[None, :]
-        return compress_token_vectors(arr, max_k=self._max_centroids, target_dim=self._dim)
-
-    def encode_texts(
-        self,
-        texts: Sequence[str],
-        *,
-        pool: PoolMode = "mean",
-        device: DeviceUsed = "cpu",
-    ) -> np.ndarray:
-        _ = pool
-        if not texts:
-            return np.zeros((0, self._dim), dtype=np.float32)
-        rows = [self.encode_text_multi_vector(t, device=device).mean_f32 for t in texts]
-        return np.stack(rows, axis=0)
-
-    def encode_image_bytes(
-        self,
-        items: Sequence[tuple[str, bytes]],
-        *,
-        pool: PoolMode = "mean",
-        device: DeviceUsed = "cpu",
-    ) -> tuple[dict[str, np.ndarray], dict[str, str]]:
-        import io
-
-        from PIL import Image
-
-        _ = pool
-        model = self._ensure_loaded(device)
-        vectors: dict[str, np.ndarray] = {}
-        errors: dict[str, str] = {}
-        decoded: list[tuple[str, Image.Image]] = []
-        for key, raw in items:
-            try:
-                img = Image.open(io.BytesIO(raw)).convert("RGB")
-                decoded.append((key, img))
-            except Exception as exc:
-                errors[key] = str(exc)
-
-        # Bucket identical-resolution images for bit-exact batch_size > 1 forward passes.
-        batches = bucket_by_token_length(
-            decoded,
-            lambda pair: pair[1].width * 100000 + pair[1].height,
-            max_batch_size=self._batch_size,
-        )
-        for batch in batches:
-            imgs = [img for _, img in batch]
-            embs = model.encode(imgs, batch_size=len(imgs), convert_to_numpy=True)
-            for (key, img), raw_emb in zip(batch, embs, strict=True):
-                arr = np.asarray(raw_emb, dtype=np.float32)
-                rec = compress_token_vectors(arr, max_k=self._max_centroids, target_dim=self._dim)
-                vectors[key] = rec.mean_f32
-                img.close()
-        return vectors, errors
-
-    def score_texts_against_vectors(
-        self,
-        vectors_by_path: Mapping[str, np.ndarray],
-        texts: Sequence[str],
-        *,
-        pool: PoolMode = "mean",
-        device: DeviceUsed = "cpu",
-    ) -> tuple[str, dict[str, list[float]]]:
-        q_vecs = self.encode_texts(texts, pool=pool, device=device)
-        scores: dict[str, list[float]] = {}
-        for path, vec in vectors_by_path.items():
-            if not texts:
-                scores[path] = []
-                continue
-            dots = q_vecs @ np.asarray(vec, dtype=np.float32)
-            normed = np.clip((dots + 1.0) * 0.5, 0.0, 1.0)
-            scores[path] = [round(float(x), 6) for x in normed.tolist()]
-        return "maxsim", scores
+@dataclass(frozen=True, slots=True)
+class _UniformQuery:
+    vectors: np.ndarray
+    weights: np.ndarray
 
 
 class HybridLayoutRetrievalBackend:
@@ -662,7 +460,8 @@ class HybridLayoutRetrievalBackend:
 
     @property
     def peak_vram_mib(self) -> int:
-        return max(self.retrieval_backend.peak_vram_mib, self.layout_backend.peak_vram_mib)
+        # Both models stay resident once loaded, so the budget is their sum.
+        return self.retrieval_backend.peak_vram_mib + self.layout_backend.peak_vram_mib
 
     @property
     def supports_gpu(self) -> bool:
@@ -718,6 +517,34 @@ class HybridLayoutRetrievalBackend:
             res: np.ndarray = fn(query, target=target, device=device)
             return res
         return self.retrieval_backend.encode_texts([query], device=device)
+
+    def encode_images_multi_vector(
+        self, images: Sequence[Any], *, device: DeviceUsed = "cpu"
+    ) -> list[MultiVectorRecord | None]:
+        """Visual records from the retrieval backend, or ``None`` per image without one."""
+        fn = getattr(self.retrieval_backend, "encode_images_multi_vector", None)
+        if not callable(fn):
+            return [None] * len(images)
+        return list(fn(images, device=device))
+
+    def encode_video_multi_vector(
+        self, segments: Sequence[Sequence[Any]], *, device: DeviceUsed = "cpu"
+    ) -> MultiVectorRecord | None:
+        fn = getattr(self.retrieval_backend, "encode_video_multi_vector", None)
+        if not callable(fn):
+            return None
+        res: MultiVectorRecord = fn(segments, device=device)
+        return res
+
+    def encode_query_with_weights(
+        self, query: str, *, target: QueryTarget = "general", device: DeviceUsed = "cpu"
+    ) -> Any:
+        """Gate-weighted query tokens; uniform weights when the retrieval backend has no gate."""
+        fn = getattr(self.retrieval_backend, "encode_query_with_weights", None)
+        if callable(fn):
+            return fn(query, target=target, device=device)
+        tokens = np.atleast_2d(self.encode_query_tokens(query, target=target, device=device))
+        return _UniformQuery(tokens, np.ones(tokens.shape[0], dtype=np.float32))
 
     def score_texts_against_vectors(
         self,

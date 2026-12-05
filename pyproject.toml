@@ -19,6 +19,14 @@ gpu = [
 eval = [
     "scipy>=1.14",
 ]
+# OmniEVIE-4B multi-vector backend (`--backend omnievie`). flash-attn must come from the wheel
+# matching your torch/CUDA build (see evals/README.md "GPU environment").
+omnievie = [
+    "media-index[gpu]",
+    "omnievie @ git+https://github.com/Tencent/OmniEVIE@af998169e5c5edd50ab1f2b6aa21d2c47e21654a",
+    "sentence-transformers>=6.3",
+    "faster-whisper>=1.2",
+]
 
 [project.scripts]
 media-index = "media_index.cli:main"
@@ -26,6 +34,10 @@ media-index = "media_index.cli:main"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+# The omnievie extra pins Tencent/OmniEVIE by commit (it is not published on PyPI).
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/media_index"]

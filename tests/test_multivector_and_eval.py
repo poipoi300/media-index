@@ -352,3 +352,26 @@ def test_knn_correct_3d_matches_purity() -> None:
     assert correct.dtype == bool and correct.shape == (40,)
     assert not correct[3]
     assert knn_cluster_purity_3d(coords, labels, k=5) == pytest.approx(correct.mean())
+
+
+def test_hybrid_vram_budget_counts_both_resident_models() -> None:
+    backend = HybridLayoutRetrievalBackend(
+        retrieval_backend=MultiVectorStubBackend(dim=64, peak_vram_mib=12288, simulate_gpu=True),
+        layout_backend=StubImageBackend(
+            dim=64, model_id="layout-stub", peak_vram_mib=3840, simulate_gpu=True
+        ),
+    )
+    assert backend.peak_vram_mib == 12288 + 3840
+
+
+def test_create_backend_omnievie_kinds_construct_without_loading() -> None:
+    from media_index.backend import create_backend
+    from media_index.omnievie_backend import OmniEVIE4BBackend
+
+    solo = create_backend("omnievie", allow_gpu=False)
+    assert isinstance(solo, OmniEVIE4BBackend)
+    assert not solo.gpu_resident
+    pytest.importorskip("torch")  # the layout half is the transformers backend
+    hybrid = create_backend("omnievie-hybrid", allow_gpu=False)
+    assert isinstance(hybrid, HybridLayoutRetrievalBackend)
+    assert isinstance(hybrid.retrieval_backend, OmniEVIE4BBackend)

@@ -193,6 +193,56 @@ def compress_token_vectors(
     )
 
 
+def record_from_unit_vectors(vectors: np.ndarray) -> MultiVectorRecord:
+    """Pack already-pooled ``(K <= 128, d)`` vectors into a record without re-clustering.
+
+    Matches the official OmniEVIE index: int8 codes are ``round(v * 127)``, sign bits are
+    ``code > 0``, and ``mu_avg`` is the normalized mean of the unit rows.
+    """
+    arr = np.asarray(vectors, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        raise ValueError(f"Expected non-empty 2D vector matrix, got shape {arr.shape}")
+    if arr.shape[0] > DEFAULT_MAX_CENTROIDS:
+        raise ValueError(f"{arr.shape[0]} vectors exceed the {DEFAULT_MAX_CENTROIDS} budget")
+    unit = l2_normalize_rows(arr)
+    codes = np.clip(np.rint(unit * 127.0), -127, 127).astype(np.int8)
+    return MultiVectorRecord(
+        mean_f32=l2_normalize_rows(unit.mean(axis=0)),
+        signs_packed=np.packbits((codes > 0).astype(np.uint8), axis=1),
+        centroids_i8=codes,
+    )
+
+
+# Official OmniEVIE stage-3 noise floor: boosted = s + beta * relu(s - theta).
+OMNIEVIE_NOISE_THETA = 0.38
+OMNIEVIE_NOISE_BETA = 2.5
+
+
+def gated_noise_floor_maxsim(
+    query_tokens: np.ndarray,
+    query_weights: np.ndarray,
+    doc_centroids: np.ndarray,
+    *,
+    theta: float = OMNIEVIE_NOISE_THETA,
+    beta: float = OMNIEVIE_NOISE_BETA,
+) -> float:
+    """Query-gate-weighted noise-floor MaxSim scaled into ``[0, 1]``.
+
+    The official score is ``sum_l w_l * boost(max_k <q_l, d_k>)``. Dividing by its maximum
+    ``sum_l w_l * (1 + beta * (1 - theta))`` is a per-query constant, so rankings are the
+    same as the official index while scores stay comparable across queries.
+    """
+    q = l2_normalize_rows(np.atleast_2d(np.asarray(query_tokens, dtype=np.float32)))
+    d = np.atleast_2d(np.asarray(doc_centroids, dtype=np.float32))
+    w = np.asarray(query_weights, dtype=np.float32)
+    if q.shape[0] == 0 or d.shape[0] == 0 or w.shape[0] != q.shape[0]:
+        return 0.0
+    best = (q @ d.T).max(axis=1)
+    boosted = best + beta * np.maximum(best - theta, 0.0)
+    scale = float(w.sum()) * (1.0 + beta * (1.0 - theta))
+    return float(np.clip(float(w @ boosted) / max(scale, 1e-12), 0.0, 1.0))
+
+
 def normalized_maxsim(
     query_tokens: np.ndarray,
     doc_centroids: np.ndarray,
@@ -288,8 +338,13 @@ class ThreeStageMultiVectorIndex:
         rerank_k: int = 50,
         noise_floor: float = 0.0,
         allowed_ids: set[str] | None = None,
+        query_weights: np.ndarray | None = None,
     ) -> list[tuple[str, float]]:
-        """Run Stage 1 (mean) -> Stage 2 (1-bit Hamming) -> Stage 3 (int8 MaxSim)."""
+        """Run Stage 1 (mean) -> Stage 2 (1-bit Hamming) -> Stage 3 (int8 MaxSim).
+
+        With ``query_weights`` (OmniEVIE query gate), stage 3 uses the official gated
+        noise-floor MaxSim instead of the plain ``noise_floor`` MaxSim.
+        """
         if not self._records:
             return []
         q = np.asarray(query_tokens, dtype=np.float32)
@@ -337,7 +392,11 @@ class ThreeStageMultiVectorIndex:
         results: list[tuple[str, float]] = []
         for pos in stage2_pos:
             rec = self._records[pos]
-            score = normalized_maxsim(qn, rec.dequantized_centroids(), noise_floor=noise_floor)
+            score = (
+                gated_noise_floor_maxsim(qn, query_weights, rec.dequantized_centroids())
+                if query_weights is not None
+                else normalized_maxsim(qn, rec.dequantized_centroids(), noise_floor=noise_floor)
+            )
             results.append((self._unit_ids[pos], score))
 
         results.sort(key=lambda item: (-item[1], item[0]))

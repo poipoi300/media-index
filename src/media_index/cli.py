@@ -31,7 +31,14 @@ def _resolve_backend_kind(cli_value: str | None) -> BackendKind:
         return "transformers"
     if cleaned == "stub":
         return "stub"
-    raise ValueError(f"Invalid backend {raw!r}: expected 'transformers' or 'stub'.")
+    if cleaned == "omnievie":
+        return "omnievie"
+    if cleaned == "omnievie-hybrid":
+        return "omnievie-hybrid"
+    raise ValueError(
+        f"Invalid backend {raw!r}: expected 'transformers', 'stub', 'omnievie' or "
+        "'omnievie-hybrid'."
+    )
 
 
 def _resolve_model_id(cli_value: str | None) -> str | None:
@@ -115,7 +122,7 @@ def _non_negative_int(value: str) -> int:
 def _add_backend_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--backend",
-        choices=("transformers", "stub"),
+        choices=("transformers", "stub", "omnievie", "omnievie-hybrid"),
         default=None,
         help="Embedding backend (default: MEDIA_INDEX_BACKEND or 'transformers')",
     )
