@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import itertools
 import json
 import random
 import re
@@ -61,6 +62,7 @@ MOSS_SRC = Path.home() / ".cache" / "media-index" / "src" / "MOSS-Audio"
 SEED = 20261204
 PER_EMOTION = {"crema-d": 40, "ravdess": 24}
 CLOTHO_CLIPS = 300
+CLOTHO_CAPTIONS = 5
 ASR_UTTERANCES = 200
 N_BOOT = 10_000
 
@@ -160,8 +162,30 @@ def _ravdess(rng: random.Random) -> list[dict[str, Any]]:
     return _balanced(sorted(unique.values(), key=lambda r: r["id"]), PER_EMOTION["ravdess"], rng)
 
 
-def _split_captions(text: str) -> list[str]:
+def _split_captions_v1(text: str) -> list[str]:
+    """The original splitter. It merges captions that lack final punctuation; it is kept only
+    so the dataset's random stream (and the LibriSpeech sample after it) stays unchanged."""
     return [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z])", text) if s.strip()]
+
+
+def split_clotho_captions(text: str) -> list[str] | None:
+    """Clotho's five reference captions, or ``None`` when the joined text is ambiguous.
+
+    Captions are joined by whitespace; most end in punctuation, some start lowercase, and some
+    lack a final period. Breaks after ``.!?`` are certain. If that leaves fewer than five,
+    breaks before a capital letter after a lowercase word are added only when exactly the
+    missing number exists.
+    """
+    text = text.strip()
+    hard = [m.end() for m in re.finditer(r"(?<=[.!?])\s+", text)]
+    if len(hard) != CLOTHO_CAPTIONS - 1:
+        soft = [m.end() for m in re.finditer(r"(?<=[a-z,])\s+(?=[A-Z])", text)]
+        if len(hard) + len(soft) != CLOTHO_CAPTIONS - 1:
+            return None
+        hard = sorted(hard + soft)
+    bounds = [0, *hard, len(text)]
+    parts = [text[a:b].strip() for a, b in itertools.pairwise(bounds)]
+    return parts if all(parts) else None
 
 
 def _clotho(rng: random.Random) -> list[dict[str, Any]]:
@@ -178,14 +202,19 @@ def _clotho(rng: random.Random) -> list[dict[str, Any]]:
         dest = out_dir / f"{cid}.wav"
         if not dest.exists():
             dest.write_bytes(r["audio"]["bytes"])
-        captions = _split_captions(r["text"])
+        rng.choice(_split_captions_v1(r["text"]))  # keeps the v1 random stream
+        captions = split_clotho_captions(r["text"])
         out.append(
             {
                 "id": f"clotho:{cid}",
                 "path": str(dest),
                 "dataset": "clotho",
-                "query": rng.choice(captions),
-                "num_captions": len(captions),
+                # One held-out reference caption; clips whose captions cannot be split
+                # reliably stay in the corpus but get no query.
+                "query": random.Random(f"{SEED}:clotho:{cid}").choice(captions)
+                if captions
+                else None,
+                "num_captions": len(captions) if captions else None,
                 "duration_sec": float(r["audio_len"]),
             }
         )
@@ -493,11 +522,11 @@ def run_asr(model_size: str, device: str, compute_type: str) -> None:
 # --------------------------------------------------------------------------- Clotho retrieval
 
 
-def _ranks(scores: np.ndarray) -> list[int]:
-    """1-based rank of the diagonal (query i's own clip) in each row, ties counted against."""
+def _ranks(scores: np.ndarray, targets: list[int]) -> list[int]:
+    """1-based rank of each query's own clip (``targets[i]``) in row i, ties counted against."""
     return [
-        int((row > row[i]).sum() + (row[np.arange(row.size) != i] == row[i]).sum()) + 1
-        for i, row in enumerate(scores)
+        int((row > row[t]).sum() + (row[np.arange(row.size) != t] == row[t]).sum()) + 1
+        for t, row in zip(targets, scores, strict=True)
     ]
 
 
@@ -512,7 +541,8 @@ def retrieval(gdn_kernel: str = "torch") -> None:
 
     data = load_dataset()
     clips = data["clotho"]
-    queries = [c["query"] for c in clips]
+    targets = [i for i, c in enumerate(clips) if c["query"]]
+    queries = [clips[i]["query"] for i in targets]
     wavs = [decode(c["path"]) for c in clips]
     feats = [compute_deterministic_features(w, 16000) for w in wavs]
     out_path = RUNS / "clotho-retrieval.json"
@@ -545,7 +575,7 @@ def retrieval(gdn_kernel: str = "torch") -> None:
                         for q in encoded
                     ]
                 )
-                results[system] = {"ranks": _ranks(scores)}
+                results[system] = {"ranks": _ranks(scores, targets)}
                 out_path.write_text(json.dumps(results), encoding="utf-8")
         finally:
             backend.unload_gpu()
@@ -557,7 +587,7 @@ def retrieval(gdn_kernel: str = "torch") -> None:
             for start in range(0, len(wavs), 4):
                 docs += enc.encode_chunk("audio_native", wavs[start : start + 4])
             q = np.stack(enc.encode_queries(queries))
-            results["ovis-native-audio"] = {"ranks": _ranks(q @ np.stack(docs).T)}
+            results["ovis-native-audio"] = {"ranks": _ranks(q @ np.stack(docs).T, targets)}
             out_path.write_text(json.dumps(results), encoding="utf-8")
         finally:
             enc.unload()
@@ -587,7 +617,7 @@ def attribute_scores(name: str, data: dict[str, Any]) -> dict[str, Any] | None:
         return None
     rows = {r["id"]: r for r in map(json.loads, path.read_text().splitlines())}
     out: dict[str, Any] = {}
-    per_clip: dict[str, list[float]] = {}
+    preds: dict[str, dict[str, tuple[np.ndarray, np.ndarray]]] = {}
     for ds in ("crema-d", "ravdess"):
         clips = [c for c in data["attributes"] if c["dataset"] == ds]
         if not all(c["id"] in rows for c in clips):
@@ -613,10 +643,10 @@ def attribute_scores(name: str, data: dict[str, Any]) -> dict[str, Any] | None:
                 f"{t}->{p}" for t, p in zip(e_true, e_pred, strict=True) if t != p
             ).most_common(6),
         }
-        per_clip[ds] = [
-            0.5 * ((g == gt) + (e == et))
-            for g, gt, e, et in zip(g_pred, g_true, e_pred, e_true, strict=True)
-        ]
+        preds[ds] = {
+            "gender": (np.array(g_true), np.array([p or "" for p in g_pred])),
+            "emotion": (np.array(e_true), np.array([p or "" for p in e_pred])),
+        }
     out["primary"] = float(
         np.mean(
             [
@@ -625,16 +655,48 @@ def attribute_scores(name: str, data: dict[str, Any]) -> dict[str, Any] | None:
             ]
         )
     )
-    out["_per_clip"] = per_clip
+    out["_preds"] = preds
     return out
 
 
-def paired_bootstrap(a: np.ndarray, b: np.ndarray, *, seed: int = 0) -> dict[str, float]:
+def _boot_balanced_accuracy(
+    truth: np.ndarray, pred: np.ndarray, labels: Iterable[str], idx: np.ndarray
+) -> np.ndarray:
+    """Balanced accuracy for each row of resampled clip indices ``idx`` (labels a resample
+    misses are skipped, as :func:`balanced_accuracy` skips labels absent from the data)."""
+    t, correct = truth[idx], (pred == truth)[idx]
+    recalls = []
+    for label in labels:
+        m = t == label
+        n = m.sum(axis=1)
+        recalls.append(np.where(n > 0, (correct & m).sum(axis=1) / np.maximum(n, 1), np.nan))
+    return np.asarray(np.nanmean(np.stack(recalls), axis=0))
+
+
+def _boot_primary(preds: dict[str, Any], idx: dict[str, np.ndarray]) -> np.ndarray:
+    per_ds = []
+    for ds, ix in idx.items():
+        g_true, g_pred = preds[ds]["gender"]
+        e_true, e_pred = preds[ds]["emotion"]
+        g = _boot_balanced_accuracy(g_true, g_pred, ("female", "male"), ix)
+        e = _boot_balanced_accuracy(e_true, e_pred, DATASET_EMOTIONS[ds], ix)
+        per_ds.append(0.5 * (g + e))
+    return np.asarray(np.mean(per_ds, axis=0))
+
+
+def paired_bootstrap_primary(
+    a: dict[str, Any], b: dict[str, Any], *, seed: int = 0
+) -> dict[str, float]:
+    """Paired bootstrap of the primary-score difference, resampling clips within each dataset
+    so the two datasets keep equal weight, as in the primary score itself."""
     rng = np.random.default_rng(seed)
-    d = a - b
-    boots = d[rng.integers(0, d.size, size=(N_BOOT, d.size))].mean(axis=1)
+    idx = {
+        ds: rng.integers(0, a["_preds"][ds]["gender"][0].size, size=(N_BOOT, n))
+        for ds, n in ((ds, a["_preds"][ds]["gender"][0].size) for ds in ("crema-d", "ravdess"))
+    }
+    boots = _boot_primary(a["_preds"], idx) - _boot_primary(b["_preds"], idx)
     return {
-        "diff": float(d.mean()),
+        "diff": a["primary"] - b["primary"],
         "ci_low": float(np.quantile(boots, 0.025)),
         "ci_high": float(np.quantile(boots, 0.975)),
     }
@@ -668,11 +730,9 @@ def report(out: Path) -> None:
     ref = rep["captioners"].get("moss-4b")
     for name, s in rep["captioners"].items():
         if ref is not None and name != "moss-4b":
-            a = np.concatenate([s["_per_clip"][ds] for ds in ("crema-d", "ravdess")])
-            b = np.concatenate([ref["_per_clip"][ds] for ds in ("crema-d", "ravdess")])
-            s["vs_moss_4b"] = paired_bootstrap(a, b)
+            s["vs_moss_4b"] = paired_bootstrap_primary(s, ref)
     for s in rep["captioners"].values():
-        s.pop("_per_clip")
+        s.pop("_preds")
     clotho_path = RUNS / "clotho-retrieval.json"
     if clotho_path.exists():
         for system, r in json.loads(clotho_path.read_text()).items():
@@ -739,7 +799,9 @@ def render_markdown(rep: dict[str, Any], data: dict[str, Any]) -> str:
         lines += [
             "",
             "## Clotho text -> audio retrieval "
-            f"({len(data['clotho'])} clips, one held-out reference caption per clip)",
+            f"({len(data['clotho'])} clips; {sum(1 for c in data['clotho'] if c['query'])} "
+            "queries, each one held-out reference caption of its clip; clips whose five captions "
+            "cannot be split reliably stay in the corpus without a query)",
             "",
             "| System | MRR | R@1 | R@10 |",
             "|---|---:|---:|---:|",

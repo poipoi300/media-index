@@ -126,10 +126,14 @@ Reports: [`results/bakeoff_public_v1.md`](results/bakeoff_public_v1.md),
   against OmniEVIE excludes 0, and it fits the 16 GiB budget. WeMM's CI includes 0, and it
   would also be over budget. Known gaps over 0.05 MRR against OmniEVIE: photos (0.821 vs
   0.962) and pages (0.700 vs 0.879). Qwen3-VL is far ahead on video (0.773 vs 0.251).
+  The margin is thin: one-sided p ≈ 0.01 for the CI, which would not survive a correction
+  for three challengers, and it depends on the corpus mix (1000 photos to 300 clips).
 - **Why OmniEVIE lost.** In one mixed corpus its video-target scores sit below its photo
   scores, so photos fill 695 of the 1000 top-10 slots for video queries. Ranked within each
   kind (post hoc, not part of the rule) it scores 0.890 macro MRR against Qwen3-VL's 0.828,
-  so per-modality score calibration could change the result.
+  so per-modality score calibration could change the result (`#10`). Qwen3-VL has the same
+  bias the other way: videos fill 639 of the 1000 top-10 slots for photo queries, and its
+  photo and page MRR rise to 0.925 and 0.784 within kind.
 - **Localization.** OmniEVIE's page boxes did not work on ViDoRe V3: 81% of queries get no
   box at the official 5% area cap, mean IoU 0.019. That advantage from `#2`'s prior decision
   does not hold here.
@@ -156,9 +160,13 @@ Reports: [`results/bakeoff_public_v1.md`](results/bakeoff_public_v1.md),
 Production serves the winner through `TransformersLayoutBackend`:
 `media-index --backend transformers --model Qwen/Qwen3-VL-Embedding-2B` (or
 `MEDIA_INDEX_MODEL`). It uses the shipped 1.31 MP image budget and embeds each 60 s video
-segment as one native video input. `tests/test_qwen3_vl_gpu.py` checks its vectors against
-the bakeoff's sentence-transformers encoder (cosine ≥ 0.99 on photos, pages, texts, queries
-and video). The default backend is unchanged.
+segment as one native video input. `tests/test_qwen3_vl_gpu.py` checks the encoder against
+the bakeoff's sentence-transformers encoder on the same inputs (cosine ≥ 0.99 on photos,
+pages, texts, queries and video). Frame sampling differs: production takes 4 evenly spaced
+frames per 60 s segment, the bakeoff took OmniEVIE's 16-per-minute keyframes, so production
+video retrieval is not measured here. The default backend is unchanged. OmniEVIE stays a
+library backend (not a CLI option) until it handles GPU yield leases and its storage key
+covers hybrid configurations.
 
 ## `media-index#3` Live GPU Audio Bakeoff (pre-registered 2026-12-04)
 
@@ -205,34 +213,49 @@ Report: [`results/audio_bakeoff_v1.md`](results/audio_bakeoff_v1.md).
 
 | Captioner | Primary | Δ vs MOSS-4B [95% CI] | Peak VRAM | RTF (Clotho) | Clotho MRR |
 |---|---:|---:|---:|---:|---:|
-| ParaSpeechCLAP-Combined | **0.627** | +0.034 [+0.002, +0.064] | 3.0 GiB | 0.002 | 0.024 |
-| Qwen3-Omni-30B-A3B-Captioner (AWQ) | 0.603 | +0.010 [−0.009, +0.030] | over budget | 0.013 (batch 16) | **0.305** |
-| MOSS-Audio-8B-Instruct | 0.602 | +0.007 [−0.008, +0.023] | 17.2 GiB | 0.152 | 0.202 |
-| MOSS-Audio-4B-Instruct | 0.593 | — | 10.0 GiB | 0.095 | 0.187 |
-| Deterministic acoustic caption | 0.000 | −0.590 | — | — | 0.027 |
+| ParaSpeechCLAP-Combined | **0.627** | +0.034 [+0.011, +0.057] | 3.0 GiB | 0.002 | 0.027 |
+| Qwen3-Omni-30B-A3B-Captioner (AWQ) | 0.603 | +0.009 [−0.009, +0.029] | over budget | 0.013 (batch 16) | **0.303** |
+| MOSS-Audio-8B-Instruct | 0.602 | +0.009 [−0.007, +0.025] | 17.2 GiB | 0.152 | 0.202 |
+| MOSS-Audio-4B-Instruct | 0.593 | — | 10.0 GiB | 0.095 | 0.169 |
+| Deterministic acoustic caption | 0.000 | −0.593 | — | — | 0.020 |
+
+CIs are paired bootstraps of the primary score, resampling clips within each dataset so
+both datasets keep equal weight. Chance on the primary score is about 0.32 (gender 0.5,
+emotion 1/6 and 1/8); the deterministic caption names neither, so it scores 0. Peak VRAM is
+`torch.cuda.max_memory_allocated` (vLLM: device memory in use), which leaves out the CUDA
+context. Clotho MRR uses 290 of the 300 clips as queries: the other 10 have captions that
+cannot be split back into five reliably, and stay in the corpus.
 
 - **Default captioner (rule 2): ParaSpeechCLAP.** It has the highest primary score among the
   models within 16 GiB and RTF 0.25, and it is not tied with MOSS-4B (gap 0.034, CI excludes
   0). MOSS-8B (17.2 GiB) and Qwen3-Omni are over budget: the AWQ checkpoint is 20 GB on disk
   and vLLM held 28 GiB of the card. Production: `--audio-captioner paraspeechclap`
   (`MEDIA_INDEX_AUDIO_CAPTIONER`), vendored model code, checked against the recorded run by
-  `tests/test_audio_captioner_gpu.py`. The default stays the CPU deterministic caption.
+  `tests/test_audio_captioner_gpu.py`. The daemon runs it on CPU, because audio models are
+  outside the GPU admission budget and yield leases. The default stays the deterministic
+  caption.
 - **What the score hides.** Gender is near perfect for every model (0.95–1.00), so the
   primary score is driven by emotion, which stays close to chance for all of them
   (ParaSpeechCLAP 0.221 on CREMA-D and 0.339 on RAVDESS, against 0.167 and 0.125 chance).
-  ParaSpeechCLAP only tags voices: on Clotho sounds it is no better than the deterministic
-  caption (MRR 0.024 vs 0.027), while Qwen3-Omni (0.305) and MOSS (0.19–0.20) do describe
-  sounds. No in-budget model covers both voices and sounds well.
-- **Native audio (rule 3).** Ovis-Omni-Embedding-3B on raw Clotho audio reaches MRR 0.138,
-  below the best text pipeline (0.305), so no native-audio follow-up is triggered. Its
+  Part of ParaSpeechCLAP's edge is that it always names an emotion, while free-text
+  captions name one in 80–93% of clips and a caption without one scores as wrong. On the
+  clips where MOSS-8B names an emotion its accuracy matches ParaSpeechCLAP's. Scoring
+  abstentions at chance would cut the gap to MOSS-4B to 0.023, just over the 0.02 tie bar.
+  ParaSpeechCLAP only tags voices: on Clotho sounds it is barely above the deterministic
+  caption (MRR 0.027 vs 0.020), while Qwen3-Omni (0.303) and MOSS (0.17–0.20) do describe
+  sounds. No in-budget model covers both voices and sounds well (`#16`).
+- **Native audio (rule 3).** Ovis-Omni-Embedding-3B on raw Clotho audio reaches MRR 0.218,
+  below the best text pipeline (0.303), so no native-audio follow-up is triggered. Its
   near-chance #2 results suggest the reconstructed prompt is at fault (`#12`).
 - **ASR (rule 4): `small` on CPU int8 stays.** WER 3.40% vs 9.63% for `large-v3` on CUDA
   fp16. large-v3 fell into repetition loops on 10 of 200 utterances (the hypothesis repeats
   the sentence or adds unrelated text); without them it is still 4.2%. large-v3 is 3.5×
-  faster (RTF 0.045 vs 0.158). All word timestamps were monotonic and in range. Production:
-  `--asr small` (`MEDIA_INDEX_ASR`); CUDA ASR needs CUDA 12 cuBLAS and cuDNN 9 on
-  `LD_LIBRARY_PATH` (`pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"`), because
-  ctranslate2 4.9 loads `libcublas.so.12`, which the CUDA 13 torch build does not ship.
+  faster (RTF 0.045 vs 0.158). All word timestamps were monotonic and in range. WER uses a
+  simple lowercase normalizer, not Whisper's English normalizer, so British spellings and
+  digits count as errors for both models. Production: `--asr small` (`MEDIA_INDEX_ASR`),
+  on CPU. The bakeoff's CUDA run needed CUDA 12 cuBLAS and cuDNN 9 on `LD_LIBRARY_PATH`
+  (`pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"`), because ctranslate2 4.9
+  loads `libcublas.so.12`, which the CUDA 13 torch build does not ship.
 - Clotho MRR embeds each window document with OmniEVIE-4B, as pre-registered, although
   `#2` selected Qwen3-VL-Embedding-2B.
 

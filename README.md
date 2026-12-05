@@ -46,13 +46,13 @@ uv run media-index daemon --backend stub
 # media-index#2 bakeoff winner (search + layout, native video segments)
 uv run media-index daemon --model Qwen/Qwen3-VL-Embedding-2B
 
-# media-index#3 audio: transcripts and the in-budget voice captioner (off by default,
-# because GPU audio models sit outside the embedding backend's VRAM admission budget)
+# media-index#3 audio, on CPU and off by default: transcripts and the voice captioner
+uv sync --extra audio --group dev
 uv run media-index daemon --asr small --audio-captioner paraspeechclap
 ```
 
-The same options read `MEDIA_INDEX_BACKEND`, `MEDIA_INDEX_MODEL`, `MEDIA_INDEX_ASR`,
-`MEDIA_INDEX_AUDIO_CAPTIONER` and `MEDIA_INDEX_AUDIO_DEVICE`. Bakeoff results and the
+The same options read `MEDIA_INDEX_BACKEND`, `MEDIA_INDEX_MODEL`, `MEDIA_INDEX_ASR` and
+`MEDIA_INDEX_AUDIO_CAPTIONER`. Bakeoff results and the
 decision rules behind them are in [evals/README.md](evals/README.md).
 
 ## Verification

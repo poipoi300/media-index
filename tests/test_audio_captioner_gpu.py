@@ -46,3 +46,16 @@ def test_production_captioner_matches_recorded_bakeoff_run() -> None:
         caption = cap.caption(wav, 16000, compute_deterministic_features(wav, 16000))
         assert caption == recorded[c["id"]]["caption"], c["id"]
     assert worst < 1e-4, worst
+
+
+def test_cpu_captioner_matches_recorded_gpu_run() -> None:
+    """The daemon runs the captioner on CPU (fp32); its scores must match the GPU bakeoff."""
+    recorded = {r["id"]: r for r in map(json.loads, RECORDED.read_text().splitlines())}
+    data = load_dataset()
+    clips = [c for c in data["attributes"] if c["id"] in recorded][::54]
+    assert len(clips) >= 8
+    cap = ParaSpeechClapCaptioner(device="cpu")
+    for c in clips:
+        scores = cap.scores(decode(c["path"]))
+        ref = recorded[c["id"]]["scores"]
+        assert max(abs(scores[k] - ref[k]) for k in ref) < 1e-3, c["id"]
