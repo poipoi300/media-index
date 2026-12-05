@@ -199,6 +199,43 @@ Captioners:
    default, compared on WER, RTF, and the share of word timestamps that are monotonic and
    in range. The GPU default switches only if it is better on WER.
 
+### Result (2026-12-05)
+
+Report: [`results/audio_bakeoff_v1.md`](results/audio_bakeoff_v1.md).
+
+| Captioner | Primary | Δ vs MOSS-4B [95% CI] | Peak VRAM | RTF (Clotho) | Clotho MRR |
+|---|---:|---:|---:|---:|---:|
+| ParaSpeechCLAP-Combined | **0.627** | +0.034 [+0.002, +0.064] | 3.0 GiB | 0.002 | 0.024 |
+| Qwen3-Omni-30B-A3B-Captioner (AWQ) | 0.603 | +0.010 [−0.009, +0.030] | over budget | 0.013 (batch 16) | **0.305** |
+| MOSS-Audio-8B-Instruct | 0.602 | +0.007 [−0.008, +0.023] | 17.2 GiB | 0.152 | 0.202 |
+| MOSS-Audio-4B-Instruct | 0.593 | — | 10.0 GiB | 0.095 | 0.187 |
+| Deterministic acoustic caption | 0.000 | −0.590 | — | — | 0.027 |
+
+- **Default captioner (rule 2): ParaSpeechCLAP.** It has the highest primary score among the
+  models within 16 GiB and RTF 0.25, and it is not tied with MOSS-4B (gap 0.034, CI excludes
+  0). MOSS-8B (17.2 GiB) and Qwen3-Omni are over budget: the AWQ checkpoint is 20 GB on disk
+  and vLLM held 28 GiB of the card. Production: `--audio-captioner paraspeechclap`
+  (`MEDIA_INDEX_AUDIO_CAPTIONER`), vendored model code, checked against the recorded run by
+  `tests/test_audio_captioner_gpu.py`. The default stays the CPU deterministic caption.
+- **What the score hides.** Gender is near perfect for every model (0.95–1.00), so the
+  primary score is driven by emotion, which stays close to chance for all of them
+  (ParaSpeechCLAP 0.221 on CREMA-D and 0.339 on RAVDESS, against 0.167 and 0.125 chance).
+  ParaSpeechCLAP only tags voices: on Clotho sounds it is no better than the deterministic
+  caption (MRR 0.024 vs 0.027), while Qwen3-Omni (0.305) and MOSS (0.19–0.20) do describe
+  sounds. No in-budget model covers both voices and sounds well.
+- **Native audio (rule 3).** Ovis-Omni-Embedding-3B on raw Clotho audio reaches MRR 0.138,
+  below the best text pipeline (0.305), so no native-audio follow-up is triggered. Its
+  near-chance #2 results suggest the reconstructed prompt is at fault (`#12`).
+- **ASR (rule 4): `small` on CPU int8 stays.** WER 3.40% vs 9.63% for `large-v3` on CUDA
+  fp16. large-v3 fell into repetition loops on 10 of 200 utterances (the hypothesis repeats
+  the sentence or adds unrelated text); without them it is still 4.2%. large-v3 is 3.5×
+  faster (RTF 0.045 vs 0.158). All word timestamps were monotonic and in range. Production:
+  `--asr small` (`MEDIA_INDEX_ASR`); CUDA ASR needs CUDA 12 cuBLAS and cuDNN 9 on
+  `LD_LIBRARY_PATH` (`pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"`), because
+  ctranslate2 4.9 loads `libcublas.so.12`, which the CUDA 13 torch build does not ship.
+- Clotho MRR embeds each window document with OmniEVIE-4B, as pre-registered, although
+  `#2` selected Qwen3-VL-Embedding-2B.
+
 ## Extending for `media-index#2` (Full 4-Modality Bakeoff)
 
 `#2` plugs multi-vector and 4-modality encoders (`tencent/OmniEVIE-4B` in 64D

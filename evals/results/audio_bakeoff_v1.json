@@ -1,0 +1,484 @@
+{
+ "dataset": "audio-bakeoff-v1",
+ "seed": 20261204,
+ "captioners": {
+  "deterministic": {
+   "crema-d": {
+    "clips": 240,
+    "gender_balanced_acc": 0.0,
+    "emotion_balanced_acc": 0.0,
+    "gender_coverage": 0.0,
+    "emotion_coverage": 0.0,
+    "age_mention": 0.0,
+    "accent_mention": 0.0,
+    "emotion_confusion": [
+     [
+      "anger->None",
+      40
+     ],
+     [
+      "disgust->None",
+      40
+     ],
+     [
+      "fear->None",
+      40
+     ],
+     [
+      "happy->None",
+      40
+     ],
+     [
+      "neutral->None",
+      40
+     ],
+     [
+      "sad->None",
+      40
+     ]
+    ]
+   },
+   "ravdess": {
+    "clips": 192,
+    "gender_balanced_acc": 0.0,
+    "emotion_balanced_acc": 0.0,
+    "gender_coverage": 0.0,
+    "emotion_coverage": 0.0,
+    "age_mention": 0.0,
+    "accent_mention": 0.0,
+    "emotion_confusion": [
+     [
+      "anger->None",
+      24
+     ],
+     [
+      "calm->None",
+      24
+     ],
+     [
+      "disgust->None",
+      24
+     ],
+     [
+      "fear->None",
+      24
+     ],
+     [
+      "happy->None",
+      24
+     ],
+     [
+      "neutral->None",
+      24
+     ]
+    ]
+   },
+   "primary": 0.0,
+   "rtf": {
+    "crema-d": 0.00019096598296508072,
+    "ravdess": 0.00027214512331123753,
+    "clotho": 0.0002763970589599192
+   },
+   "peak_vram_mib": 0.0,
+   "errors": 0,
+   "vs_moss_4b": {
+    "diff": -0.5902777777777778,
+    "ci_low": -0.6111111111111112,
+    "ci_high": -0.5694444444444444
+   }
+  },
+  "moss-4b": {
+   "crema-d": {
+    "clips": 240,
+    "gender_balanced_acc": 0.9541666666666666,
+    "emotion_balanced_acc": 0.17916666666666667,
+    "gender_coverage": 1.0,
+    "emotion_coverage": 0.8333333333333334,
+    "age_mention": 0.9583333333333334,
+    "accent_mention": 0.6041666666666666,
+    "emotion_confusion": [
+     [
+      "sad->neutral",
+      35
+     ],
+     [
+      "disgust->neutral",
+      34
+     ],
+     [
+      "fear->neutral",
+      29
+     ],
+     [
+      "happy->neutral",
+      27
+     ],
+     [
+      "anger->neutral",
+      23
+     ],
+     [
+      "anger->None",
+      14
+     ]
+    ]
+   },
+   "ravdess": {
+    "clips": 192,
+    "gender_balanced_acc": 1.0,
+    "emotion_balanced_acc": 0.23958333333333334,
+    "gender_coverage": 1.0,
+    "emotion_coverage": 0.859375,
+    "age_mention": 1.0,
+    "accent_mention": 0.5729166666666666,
+    "emotion_confusion": [
+     [
+      "disgust->neutral",
+      19
+     ],
+     [
+      "happy->neutral",
+      16
+     ],
+     [
+      "sad->neutral",
+      15
+     ],
+     [
+      "anger->neutral",
+      13
+     ],
+     [
+      "calm->neutral",
+      13
+     ],
+     [
+      "surprise->neutral",
+      13
+     ]
+    ]
+   },
+   "primary": 0.5932291666666667,
+   "rtf": {
+    "crema-d": 0.5514109461656732,
+    "ravdess": 0.3011016836838912,
+    "clotho": 0.09543304076465911
+   },
+   "peak_vram_mib": 10259.9,
+   "errors": 0
+  },
+  "moss-8b": {
+   "crema-d": {
+    "clips": 240,
+    "gender_balanced_acc": 0.9458333333333333,
+    "emotion_balanced_acc": 0.1708333333333333,
+    "gender_coverage": 0.9875,
+    "emotion_coverage": 0.8041666666666667,
+    "age_mention": 0.5875,
+    "accent_mention": 0.24166666666666667,
+    "emotion_confusion": [
+     [
+      "disgust->neutral",
+      33
+     ],
+     [
+      "sad->neutral",
+      32
+     ],
+     [
+      "happy->neutral",
+      30
+     ],
+     [
+      "fear->neutral",
+      27
+     ],
+     [
+      "anger->neutral",
+      19
+     ],
+     [
+      "anger->None",
+      14
+     ]
+    ]
+   },
+   "ravdess": {
+    "clips": 192,
+    "gender_balanced_acc": 1.0,
+    "emotion_balanced_acc": 0.29166666666666663,
+    "gender_coverage": 1.0,
+    "emotion_coverage": 0.8802083333333334,
+    "age_mention": 0.9010416666666666,
+    "accent_mention": 0.125,
+    "emotion_confusion": [
+     [
+      "disgust->neutral",
+      17
+     ],
+     [
+      "sad->neutral",
+      13
+     ],
+     [
+      "anger->neutral",
+      12
+     ],
+     [
+      "happy->neutral",
+      12
+     ],
+     [
+      "anger->None",
+      10
+     ],
+     [
+      "surprise->neutral",
+      10
+     ]
+    ]
+   },
+   "primary": 0.6020833333333333,
+   "rtf": {
+    "crema-d": 0.6347378542091275,
+    "ravdess": 0.4164267831865598,
+    "clotho": 0.15226667236504876
+   },
+   "peak_vram_mib": 17565.8,
+   "errors": 0,
+   "vs_moss_4b": {
+    "diff": 0.006944444444444444,
+    "ci_low": -0.008101851851851851,
+    "ci_high": 0.023148148148148147
+   }
+  },
+  "paraspeechclap": {
+   "crema-d": {
+    "clips": 240,
+    "gender_balanced_acc": 0.9708333333333333,
+    "emotion_balanced_acc": 0.22083333333333333,
+    "gender_coverage": 1.0,
+    "emotion_coverage": 1.0,
+    "age_mention": 0.0,
+    "accent_mention": 0.0,
+    "emotion_confusion": [
+     [
+      "fear->sad",
+      31
+     ],
+     [
+      "neutral->sad",
+      31
+     ],
+     [
+      "disgust->sad",
+      22
+     ],
+     [
+      "anger->fear",
+      21
+     ],
+     [
+      "happy->disgust",
+      16
+     ],
+     [
+      "happy->sad",
+      15
+     ]
+    ]
+   },
+   "ravdess": {
+    "clips": 192,
+    "gender_balanced_acc": 0.9791666666666667,
+    "emotion_balanced_acc": 0.33854166666666663,
+    "gender_coverage": 1.0,
+    "emotion_coverage": 1.0,
+    "age_mention": 0.0,
+    "accent_mention": 0.0,
+    "emotion_confusion": [
+     [
+      "anger->disgust",
+      13
+     ],
+     [
+      "surprise->fear",
+      10
+     ],
+     [
+      "surprise->disgust",
+      9
+     ],
+     [
+      "happy->disgust",
+      8
+     ],
+     [
+      "disgust->fear",
+      7
+     ],
+     [
+      "anger->fear",
+      6
+     ]
+    ]
+   },
+   "primary": 0.6273437500000001,
+   "rtf": {
+    "crema-d": 0.006855120743266127,
+    "ravdess": 0.003214355738445881,
+    "clotho": 0.001874324113263473
+   },
+   "peak_vram_mib": 3036.3,
+   "errors": 0,
+   "vs_moss_4b": {
+    "diff": 0.03356481481481482,
+    "ci_low": 0.0023148148148148147,
+    "ci_high": 0.06365740740740741
+   }
+  },
+  "qwen3-omni-captioner": {
+   "crema-d": {
+    "clips": 240,
+    "gender_balanced_acc": 0.9750000000000001,
+    "emotion_balanced_acc": 0.19583333333333333,
+    "gender_coverage": 0.9958333333333333,
+    "emotion_coverage": 0.9125,
+    "age_mention": 0.6041666666666666,
+    "accent_mention": 0.8208333333333333,
+    "emotion_confusion": [
+     [
+      "sad->neutral",
+      40
+     ],
+     [
+      "disgust->neutral",
+      33
+     ],
+     [
+      "happy->neutral",
+      33
+     ],
+     [
+      "anger->neutral",
+      30
+     ],
+     [
+      "fear->neutral",
+      29
+     ],
+     [
+      "disgust->None",
+      7
+     ]
+    ]
+   },
+   "ravdess": {
+    "clips": 192,
+    "gender_balanced_acc": 0.9947916666666667,
+    "emotion_balanced_acc": 0.24479166666666669,
+    "gender_coverage": 1.0,
+    "emotion_coverage": 0.9427083333333334,
+    "age_mention": 0.2916666666666667,
+    "accent_mention": 0.6614583333333334,
+    "emotion_confusion": [
+     [
+      "surprise->calm",
+      13
+     ],
+     [
+      "anger->neutral",
+      12
+     ],
+     [
+      "calm->neutral",
+      11
+     ],
+     [
+      "disgust->calm",
+      11
+     ],
+     [
+      "surprise->neutral",
+      11
+     ],
+     [
+      "neutral->calm",
+      10
+     ]
+    ]
+   },
+   "primary": 0.6026041666666667,
+   "rtf": {
+    "clotho": 0.013311431139456117,
+    "crema-d": 0.09355392784288546,
+    "ravdess": 0.0637664745608127
+   },
+   "peak_vram_mib": 28667,
+   "errors": 0,
+   "vs_moss_4b": {
+    "diff": 0.010416666666666666,
+    "ci_low": -0.009259259259259259,
+    "ci_high": 0.03009259259259259
+   }
+  }
+ },
+ "clotho": {
+  "omnievie+deterministic": {
+   "mrr": 0.027450978716964183,
+   "r1": 0.0033333333333333335,
+   "r10": 0.05333333333333334,
+   "queries": 300
+  },
+  "omnievie+moss-4b": {
+   "mrr": 0.18698523044236195,
+   "r1": 0.09333333333333334,
+   "r10": 0.35,
+   "queries": 300
+  },
+  "omnievie+moss-8b": {
+   "mrr": 0.20177995358078316,
+   "r1": 0.1,
+   "r10": 0.42,
+   "queries": 300
+  },
+  "omnievie+paraspeechclap": {
+   "mrr": 0.02409685625178877,
+   "r1": 0.006666666666666667,
+   "r10": 0.043333333333333335,
+   "queries": 300
+  },
+  "omnievie+qwen3-omni-captioner": {
+   "mrr": 0.3053051989506269,
+   "r1": 0.18333333333333332,
+   "r10": 0.5733333333333334,
+   "queries": 300
+  },
+  "ovis-native-audio": {
+   "mrr": 0.13774343173291548,
+   "r1": 0.07666666666666666,
+   "r10": 0.23666666666666666,
+   "queries": 300
+  }
+ },
+ "asr": {
+  "asr-large-v3-cuda-float16": {
+   "utterances": 200,
+   "wer": 0.09633251833740832,
+   "rtf": 0.04540600512681243,
+   "timestamps_monotonic": 1.0,
+   "timestamps_in_range": 1.0,
+   "language_en": 1.0,
+   "load_seconds": 1.87
+  },
+  "asr-small-cpu-int8": {
+   "utterances": 200,
+   "wer": 0.03398533007334963,
+   "rtf": 0.15824323876771035,
+   "timestamps_monotonic": 1.0,
+   "timestamps_in_range": 1.0,
+   "language_en": 1.0,
+   "load_seconds": 21.91
+  }
+ }
+}

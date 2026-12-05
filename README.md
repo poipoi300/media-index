@@ -42,7 +42,18 @@ uv run media-index status
 uv run media-index daemon --model google/siglip2-base-patch16-224 --peak-vram-mib 2048
 uv run media-index daemon --cpu-only
 uv run media-index daemon --backend stub
+
+# media-index#2 bakeoff winner (search + layout, native video segments)
+uv run media-index daemon --model Qwen/Qwen3-VL-Embedding-2B
+
+# media-index#3 audio: transcripts and the in-budget voice captioner (off by default,
+# because GPU audio models sit outside the embedding backend's VRAM admission budget)
+uv run media-index daemon --asr small --audio-captioner paraspeechclap
 ```
+
+The same options read `MEDIA_INDEX_BACKEND`, `MEDIA_INDEX_MODEL`, `MEDIA_INDEX_ASR`,
+`MEDIA_INDEX_AUDIO_CAPTIONER` and `MEDIA_INDEX_AUDIO_DEVICE`. Bakeoff results and the
+decision rules behind them are in [evals/README.md](evals/README.md).
 
 ## Verification
 
@@ -54,4 +65,9 @@ uv run mypy src tests
 
 # Optional live CUDA/CPU winning-model integration test (in a CUDA torch+transformers venv):
 MEDIA_INDEX_RUN_LIVE_GPU_TESTS=1 PYTHONPATH=src python -m pytest tests/test_transformers_backend.py -q
+
+# Real-weight RTX 5090 tests (OmniEVIE batching, Qwen3-VL and ParaSpeechCLAP against the
+# bakeoff runs); see evals/README.md for the GPU environment
+MEDIA_INDEX_GPU_TESTS=1 HF_HUB_OFFLINE=1 PYTHONPATH=src python -m pytest -q \
+  tests/test_omnievie_gpu.py tests/test_qwen3_vl_gpu.py tests/test_audio_captioner_gpu.py
 ```
