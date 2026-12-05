@@ -18,10 +18,12 @@ gpu = [
     "transformers>=5.0",
     "accelerate>=1.0",
 ]
-# Audio transcripts (`--asr`) and the ParaSpeechCLAP captioner (`--audio-captioner`), on CPU.
+# Audio transcripts (`--asr`) and the ParaSpeechCLAP captioner (`--audio-captioner`).
 audio = [
     "media-index[gpu]",
     "faster-whisper>=1.2",
+    # ctranslate2 (faster-whisper's engine) links CUDA 12 cuBLAS; torch ships CUDA 13.
+    "nvidia-cublas-cu12>=12.4; sys_platform == 'linux'",
 ]
 eval = [
     "scipy>=1.14",

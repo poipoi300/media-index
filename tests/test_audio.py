@@ -78,7 +78,9 @@ def test_word_timestamps_drive_exact_speaking_rate_pauses_and_separate_fields(
     _write_wav(wav_path, audio, sample_rate=sr)
 
     class StubAsr:
-        def transcribe(self, samples_16k: np.ndarray, sample_rate: int = 16000) -> AsrResult:
+        def transcribe(
+            self, samples_16k: np.ndarray, sample_rate: int = 16000, *, device: str = "cpu"
+        ) -> AsrResult:
             _ = (samples_16k, sample_rate)
             return AsrResult(
                 text="deploy pipeline now wait confirmed",
@@ -99,6 +101,8 @@ def test_word_timestamps_drive_exact_speaking_rate_pauses_and_separate_fields(
             samples_16k: np.ndarray,
             sample_rate: int,
             features: DeterministicAudioFeatures,
+            *,
+            device: str = "cpu",
         ) -> str:
             _ = (samples_16k, sample_rate, features)
             return "Woman, calm, slight Irish accent. Rain in the background."
@@ -203,3 +207,47 @@ def test_whisper_adapter_loads_one_model_under_concurrent_first_use(
     for t in threads:
         t.join()
     assert len(built) == 1
+
+
+def test_gpu_unload_does_not_wait_on_cpu_model_locks() -> None:
+    """A yield lease evicts from the event loop; a CPU load or score must not block it."""
+    import threading
+
+    from media_index.audio import FasterWhisperAsrBackend
+    from media_index.audio_captioners import ParaSpeechClapCaptioner
+
+    asr = FasterWhisperAsrBackend("small")
+    cap = ParaSpeechClapCaptioner()
+    asr._models["gpu"] = object()
+    with asr._load_locks["cpu"], cap._locks["cpu"]:
+        done = threading.Event()
+
+        def unload() -> None:
+            asr.unload_gpu()
+            cap.unload_gpu()
+            done.set()
+
+        threading.Thread(target=unload, daemon=True).start()
+        assert done.wait(2.0)
+    assert not asr.gpu_resident
+
+
+def test_cublas_preload_explains_a_missing_wheel(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ctypes
+    import importlib.util
+    import sys
+    import types
+
+    from media_index import audio
+
+    def no_lib(*_a: object, **_k: object) -> None:
+        raise OSError("not found")
+
+    def no_namespace(name: str) -> None:
+        raise ModuleNotFoundError(name)
+
+    monkeypatch.setitem(sys.modules, "torch", types.ModuleType("torch"))
+    monkeypatch.setattr(ctypes, "CDLL", no_lib)
+    monkeypatch.setattr(importlib.util, "find_spec", no_namespace)
+    with pytest.raises(RuntimeError, match="nvidia-cublas-cu12"):
+        audio._load_cuda12_cublas()

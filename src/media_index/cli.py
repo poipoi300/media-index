@@ -11,15 +11,18 @@ import sys
 from pathlib import Path
 
 from media_index.audio import (
+    DEFAULT_ASR_MODEL,
     AsrBackend,
     AudioCaptioner,
     AudioPipelineOptions,
     FasterWhisperAsrBackend,
+    GpuAudioModel,
 )
 from media_index.backend import (
-    DEFAULT_LAYOUT_MODEL_ID,
+    DEFAULT_EMBEDDING_MODEL_ID,
     BackendKind,
     create_backend,
+    transformers_available,
 )
 from media_index.client import MediaIndexClient
 from media_index.gpu_manager import GpuResourceManager
@@ -46,30 +49,46 @@ def _resolve_model_id(cli_value: str | None) -> str | None:
     return cleaned or None
 
 
-def _resolve_asr(cli_value: str | None) -> AsrBackend | None:
-    """faster-whisper ASR from ``--asr``/``MEDIA_INDEX_ASR`` (a model size, or ``none``).
+def _faster_whisper_available() -> bool:
+    """Whether faster-whisper and its CTranslate2 engine import (not just whether installed)."""
+    try:
+        from faster_whisper import WhisperModel  # type: ignore[import-not-found]  # noqa: F401
+    except (ImportError, OSError):
+        return False
+    return True
 
-    Runs on CPU (int8): audio models are not part of the GPU admission budget, yield leases
-    or eviction, so they must not hold the GPU.
+
+def _resolve_asr(cli_value: str | None) -> AsrBackend | None:
+    """faster-whisper ASR from ``--asr``/``MEDIA_INDEX_ASR``: a model size, or ``none``.
+
+    Defaults to ``small`` (the ``media-index#3`` pick) when faster-whisper is installed. It runs
+    on the device the GPU slot grants, budgeted and evicted with the embedding backend.
     """
     raw = cli_value if cli_value is not None else os.environ.get("MEDIA_INDEX_ASR", "")
     model = raw.strip()
-    if not model or model.lower() == "none":
+    if not model:
+        if not _faster_whisper_available():
+            return None
+        model = DEFAULT_ASR_MODEL
+    if model.lower() == "none":
         return None
-    return FasterWhisperAsrBackend(model, device="cpu", compute_type="int8")
+    return FasterWhisperAsrBackend(model)
 
 
 def _resolve_captioner(cli_value: str | None) -> AudioCaptioner | None:
-    """``--audio-captioner``/``MEDIA_INDEX_AUDIO_CAPTIONER``: ``deterministic`` (default)
-    or ``paraspeechclap``, the ``media-index#3`` bakeoff's in-budget winner."""
+    """``--audio-captioner``/``MEDIA_INDEX_AUDIO_CAPTIONER``: ``paraspeechclap`` (the
+    ``media-index#3`` pick, default when torch and transformers are installed) or
+    ``deterministic``."""
     raw = cli_value if cli_value is not None else os.environ.get("MEDIA_INDEX_AUDIO_CAPTIONER", "")
     name = raw.strip().lower()
-    if not name or name == "deterministic":
+    if not name:
+        name = "paraspeechclap" if transformers_available() else "deterministic"
+    if name == "deterministic":
         return None
     if name == "paraspeechclap":
         from media_index.audio_captioners import ParaSpeechClapCaptioner
 
-        return ParaSpeechClapCaptioner(device="cpu")
+        return ParaSpeechClapCaptioner()
     raise ValueError(
         f"Invalid audio captioner {raw!r}: expected 'deterministic' or 'paraspeechclap'."
     )
@@ -111,11 +130,31 @@ def _build_runtime(
         allow_gpu=allow_gpu,
     )
     store = MediaIndexStore(db_path)
+    # Audio models share the GPU slot, so their memory counts toward admission and a yield
+    # lease or eviction unloads them with the embedding backend.
+    audio_gpu: list[GpuAudioModel] = []
+    for model in (asr, captioner):
+        if isinstance(model, GpuAudioModel):
+            audio_gpu.append(model)
+
+    def unload_all() -> None:
+        backend.unload_gpu()
+        for audio_model in audio_gpu:
+            audio_model.unload_gpu()
+
+    def unloaded_vram_mib(with_audio: bool) -> int:
+        need = 0 if backend.gpu_resident else backend.peak_vram_mib
+        if with_audio:
+            need += sum(m.peak_vram_mib for m in audio_gpu if not m.gpu_resident)
+        return need
+
     gpu = GpuResourceManager(
-        peak_vram_mib=backend.peak_vram_mib,
-        unload_callback=backend.unload_gpu,
-        is_gpu_resident=lambda: backend.gpu_resident,
+        peak_vram_mib=backend.peak_vram_mib
+        + (sum(m.peak_vram_mib for m in audio_gpu) if backend.supports_gpu else 0),
+        unload_callback=unload_all,
+        is_gpu_resident=lambda: backend.gpu_resident or any(m.gpu_resident for m in audio_gpu),
         supports_gpu=backend.supports_gpu,
+        unloaded_vram_mib=unloaded_vram_mib,
     )
     indexer = MediaIndexer(
         store=store,
@@ -164,7 +203,8 @@ def _add_backend_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model",
         default=None,
-        help=f"Hugging Face model ID for transformers backend (default: {DEFAULT_LAYOUT_MODEL_ID})",
+        help="Hugging Face model ID for the transformers backend "
+        f"(default: {DEFAULT_EMBEDDING_MODEL_ID})",
     )
     parser.add_argument(
         "--peak-vram-mib",
@@ -180,14 +220,15 @@ def _add_backend_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--asr",
         default=None,
-        help="faster-whisper model for audio transcripts on CPU, e.g. 'small' "
-        "(default: MEDIA_INDEX_ASR or 'none')",
+        help="faster-whisper model for audio transcripts, or 'none' "
+        f"(default: MEDIA_INDEX_ASR, else '{DEFAULT_ASR_MODEL}' when faster-whisper is installed)",
     )
     parser.add_argument(
         "--audio-captioner",
         choices=("deterministic", "paraspeechclap"),
         default=None,
-        help="Audio window captioner (default: MEDIA_INDEX_AUDIO_CAPTIONER or 'deterministic')",
+        help="Audio window captioner (default: MEDIA_INDEX_AUDIO_CAPTIONER, else "
+        "'paraspeechclap' when torch and transformers are installed)",
     )
 
 

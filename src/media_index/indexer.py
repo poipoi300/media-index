@@ -18,7 +18,6 @@ from PIL import Image
 
 from media_index.audio import (
     AudioPipelineOptions,
-    AudioWindowUnit,
     audio_pipeline_signature,
     extract_audio_units,
     extract_video_segments,
@@ -272,6 +271,15 @@ def discover_images(root: Path, excludes: Sequence[str] = ()) -> tuple[list[Path
     return [abs_path for abs_path, _, _, _ in entries], scan_complete
 
 
+def _is_transient_device_error(exc: BaseException) -> bool:
+    """GPU admission denials and CUDA out-of-memory (torch or CTranslate2) errors."""
+    if isinstance(exc, ProtocolError):
+        return exc.code in ("insufficient_vram", "gpu_unavailable")
+    return type(exc).__name__ == "OutOfMemoryError" or (
+        isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+    )
+
+
 class MediaIndexer:
     """Coordinates incremental multimodal indexing, ad-hoc embedding, and hybrid search."""
 
@@ -474,11 +482,10 @@ class MediaIndexer:
         use_pool: PoolMode,
         device_used: DeviceUsed,
         deepseek_ocr: bool,
-        audio_units: Sequence[AudioWindowUnit] | None = None,
     ) -> tuple[np.ndarray, list[UnitRecord]]:
         """Extract multimodal units and embed them into layout + unit retrieval vectors.
 
-        ``audio_units`` are the audio/video windows already described outside the GPU slot.
+        Runs inside the GPU slot: ASR and the captioner use the granted ``device_used`` too.
         """
         path_str = str(path)
         encode_mv_fn = getattr(self.backend, "encode_text_multi_vector", None)
@@ -557,10 +564,9 @@ class MediaIndexer:
             return file_vec, unit_records
 
         if kind == "audio":
-            if audio_units is None:
-                audio_units = await _run_in_thread_shielded(
-                    extract_audio_units, path, options=self.audio_options
-                )
+            audio_units = await _run_in_thread_shielded(
+                extract_audio_units, path, options=self.audio_options, device=device_used
+            )
             if not audio_units:
                 fallback_mat = await _run_in_thread_shielded(
                     self.backend.encode_texts, [path.name], pool=use_pool, device=device_used
@@ -608,10 +614,9 @@ class MediaIndexer:
         if kind == "video":
             segments = await _run_in_thread_shielded(extract_video_segments, path)
             encode_video_mv_fn = getattr(self.backend, "encode_video_multi_vector", None)
-            if audio_units is None:
-                audio_units = await _run_in_thread_shielded(
-                    extract_audio_units, path, options=self.audio_options
-                )
+            audio_units = await _run_in_thread_shielded(
+                extract_audio_units, path, options=self.audio_options, device=device_used
+            )
             unit_records = []
             pooled_inputs: list[np.ndarray] = []
             next_idx = 0
@@ -1023,16 +1028,9 @@ class MediaIndexer:
                             paused_mid_run = True
                             break
                         try:
-                            # ASR and captioning run on CPU; finish them before taking the
-                            # GPU slot so a yield lease is not blocked by CPU work.
-                            pre_audio = (
-                                await _run_in_thread_shielded(
-                                    extract_audio_units, file_path, options=self.audio_options
-                                )
-                                if kind in ("audio", "video")
-                                else None
-                            )
-                            async with self.gpu.inference_slot(effective_req) as device_used:
+                            async with self.gpu.inference_slot(
+                                effective_req, with_audio=kind in ("audio", "video")
+                            ) as device_used:
                                 file_vec, unit_records = await self._build_non_image_units(
                                     path=file_path,
                                     root_str=root_str,
@@ -1041,17 +1039,20 @@ class MediaIndexer:
                                     use_pool=use_pool,
                                     device_used=device_used,
                                     deepseek_ocr=use_deepseek,
-                                    audio_units=pre_audio,
                                 )
                         except Exception as exc:
                             if isinstance(exc, ProtocolError) and exc.code == "gpu_yield_blocked":
-                                # A yield lease arrived while CPU audio work ran: pause and
-                                # requeue this file instead of recording a failure.
+                                # A yield lease arrived mid-chunk: pause and requeue this file
+                                # instead of recording a failure.
                                 self._state.state = "paused"
                                 paused_mid_run = True
                                 break
                             err_msg = str(exc)
                             errors[path_str] = err_msg
+                            committed_in_chunk += 1
+                            if _is_transient_device_error(exc):
+                                # VRAM is transient, not a property of the file: retry next run.
+                                continue
                             self.store.record_file_failure(
                                 path=path_str,
                                 root_path=root_str,
@@ -1061,7 +1062,6 @@ class MediaIndexer:
                                 error=err_msg,
                                 pipeline_sig=self._pipeline_sig(kind),
                             )
-                            committed_in_chunk += 1
                             continue
 
                         wrote = self._commit_indexed_file(

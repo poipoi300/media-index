@@ -276,3 +276,43 @@ async def test_cancelled_worker_still_holds_gpu_slot_until_thread_exits() -> Non
         await task
     assert finished.is_set()
     assert (await mgr.status_dict())["active_gpu_rpcs"] == 0
+
+
+async def test_admission_budgets_the_models_a_slot_still_has_to_load() -> None:
+    """Embedding model resident, audio models not: an audio slot must cover their budget."""
+    probe = FakeVramProbe(free_mib=3000)
+    mgr = GpuResourceManager(
+        peak_vram_mib=7168 + 4864,
+        unload_callback=lambda: None,
+        is_gpu_resident=lambda: True,
+        vram_probe=probe,
+        unloaded_vram_mib=lambda with_audio: 4864 if with_audio else 0,
+    )
+    async with mgr.inference_slot("auto") as dev:
+        assert dev == "gpu"
+    async with mgr.inference_slot("auto", with_audio=True) as dev:
+        assert dev == "cpu"
+    probe.free_mib = 4864 + 2048
+    async with mgr.inference_slot("auto", with_audio=True) as dev:
+        assert dev == "gpu"
+
+
+async def test_admission_reads_residency_before_sampling_free_vram() -> None:
+    """A concurrent load finishing between the two reads must not drop its budget."""
+    state = {"resident": False}
+
+    class LoadFinishesDuringProbe:
+        def driver_vram_free_bytes(self) -> int:
+            free = 3000 * 1024 * 1024  # sampled before the other slot's model landed
+            state["resident"] = True
+            return free
+
+    mgr = GpuResourceManager(
+        peak_vram_mib=7168,
+        unload_callback=lambda: None,
+        is_gpu_resident=lambda: state["resident"],
+        vram_probe=LoadFinishesDuringProbe(),
+        unloaded_vram_mib=lambda _audio: 0 if state["resident"] else 7168,
+    )
+    async with mgr.inference_slot("auto") as dev:
+        assert dev == "cpu"

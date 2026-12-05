@@ -1,4 +1,4 @@
-"""``--asr`` and ``--audio-captioner`` wiring of the #3 audio pipeline (CPU only)."""
+"""``--asr`` and ``--audio-captioner`` wiring of the #3 audio pipeline."""
 
 from __future__ import annotations
 
@@ -6,8 +6,10 @@ from pathlib import Path
 
 import pytest
 
+from media_index import cli
 from media_index.audio import FasterWhisperAsrBackend
 from media_index.audio_captioners import ParaSpeechClapCaptioner
+from media_index.backend import StubImageBackend
 from media_index.cli import _build_runtime, _resolve_asr, _resolve_captioner, main
 
 
@@ -17,22 +19,59 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(var, raising=False)
 
 
-def test_audio_models_are_off_by_default() -> None:
-    assert _resolve_asr(None) is None
+def test_audio_defaults_are_the_bakeoff_picks_when_installed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cli, "_faster_whisper_available", lambda: True)
+    monkeypatch.setattr(cli, "transformers_available", lambda: True)
+    asr = _resolve_asr(None)
+    assert isinstance(asr, FasterWhisperAsrBackend) and asr.model_size == "small"
+    assert isinstance(_resolve_captioner(None), ParaSpeechClapCaptioner)
     assert _resolve_asr("none") is None
-    assert _resolve_captioner(None) is None
     assert _resolve_captioner("deterministic") is None
 
 
-def test_audio_models_run_on_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
-    asr = _resolve_asr("small")
+def test_audio_defaults_fall_back_without_the_audio_extra(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cli, "_faster_whisper_available", lambda: False)
+    monkeypatch.setattr(cli, "transformers_available", lambda: False)
+    assert _resolve_asr(None) is None
+    assert _resolve_captioner(None) is None
+
+
+def test_audio_model_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    asr = _resolve_asr("large-v3")
     assert isinstance(asr, FasterWhisperAsrBackend)
-    assert (asr.model_size, asr.device, asr.compute_type) == ("small", "cpu", "int8")
+    assert (asr.model_size, asr.cpu_compute_type, asr.gpu_compute_type) == (
+        "large-v3",
+        "int8",
+        "float16",
+    )
     monkeypatch.setenv("MEDIA_INDEX_AUDIO_CAPTIONER", "paraspeechclap")
-    cap = _resolve_captioner(None)
-    assert isinstance(cap, ParaSpeechClapCaptioner) and cap.device == "cpu"
+    assert isinstance(_resolve_captioner(None), ParaSpeechClapCaptioner)
     with pytest.raises(ValueError, match="expected 'deterministic' or 'paraspeechclap'"):
         _resolve_captioner("moss")
+
+
+def test_gpu_budget_and_eviction_cover_the_audio_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = StubImageBackend(dim=16, peak_vram_mib=1000, simulate_gpu=True)
+    monkeypatch.setattr(cli, "create_backend", lambda *a, **k: backend)
+    asr = FasterWhisperAsrBackend("small")
+    cap = ParaSpeechClapCaptioner()
+    asr._models["gpu"] = object()
+    store, indexer = _build_runtime(tmp_path / "index.db", asr=asr, captioner=cap)
+    try:
+        gpu = indexer.gpu
+        assert gpu._peak_vram_mib == 1000 + asr.peak_vram_mib + cap.peak_vram_mib
+        assert gpu._is_gpu_resident is not None and gpu._is_gpu_resident()
+        assert gpu._unload_callback is not None
+        gpu._unload_callback()
+        assert not asr.gpu_resident and not gpu._is_gpu_resident()
+    finally:
+        store.close()
 
 
 def test_runtime_passes_audio_models_to_the_indexer(tmp_path: Path) -> None:

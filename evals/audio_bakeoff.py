@@ -55,6 +55,8 @@ from audio_lexicon import (  # noqa: E402
     mentions,
 )
 
+from media_index.protocol import DeviceUsed  # noqa: E402
+
 PUBLIC = Path.home() / ".cache" / "media-index" / "evals" / "public"
 ROOT = Path.home() / ".cache" / "media-index" / "evals" / "audio-bakeoff-v1"
 RUNS = Path.home() / ".cache" / "media-index" / "evals" / "runs" / "audio-bakeoff-v1"
@@ -359,13 +361,13 @@ class ClapTagger:
     def load(self) -> None:
         from media_index.audio_captioners import ParaSpeechClapCaptioner
 
-        self.cap = ParaSpeechClapCaptioner(device="cuda")
-        self.cap._ensure_loaded()
+        self.cap = ParaSpeechClapCaptioner()
+        self.cap.warm("gpu")
 
     def caption(self, wav: np.ndarray) -> dict[str, Any]:
         from media_index.audio_captioners import best_label, render_clap_caption
 
-        scores = self.cap.scores(wav)
+        scores = self.cap.scores(wav, device="gpu")
         return {
             "caption": render_clap_caption(scores),
             "scores": scores,
@@ -465,22 +467,77 @@ def word_errors(ref: list[str], hyp: list[str]) -> int:
     return prev[-1]
 
 
+class _ProcessVramPeak:
+    """Peak GPU memory of this process (nvidia-smi, CUDA context included), sampled every
+    ``interval`` seconds on a background thread."""
+
+    def __init__(self, interval: float = 0.05) -> None:
+        import os
+        import subprocess
+        import threading
+
+        self.peak_mib = 0
+        self.interval = interval
+        self._stop = threading.Event()
+        pid = str(os.getpid())
+
+        def sample() -> None:
+            while not self._stop.wait(self.interval):
+                out = subprocess.run(
+                    [
+                        "nvidia-smi",
+                        "--query-compute-apps=pid,used_memory",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                ).stdout
+                for line in out.splitlines():
+                    p, _, mib = line.partition(", ")
+                    if p.strip() == pid:
+                        self.peak_mib = max(self.peak_mib, int(mib))
+
+        self._thread = threading.Thread(target=sample, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> int:
+        self._stop.set()
+        self._thread.join()
+        return self.peak_mib
+
+
+# Pre-registered rule-4 configurations; any other ASR run is reported as post hoc.
+ASR_PREREGISTERED = ("asr-large-v3-cuda-float16", "asr-small-cpu-int8")
+ASR_BASELINE = "asr-small-cpu-int8"
+
+
 def run_asr(model_size: str, device: str, compute_type: str) -> None:
     from media_index.audio import FasterWhisperAsrBackend, compute_deterministic_features
 
     data = load_dataset()
     name = f"asr-{model_size}-{device}-{compute_type}"
     sink = JsonlSink(RUNS / f"{name}.jsonl")
-    backend = FasterWhisperAsrBackend(model_size, device=device, compute_type=compute_type)
+    slot: DeviceUsed = "gpu" if device == "cuda" else "cpu"
+    backend = FasterWhisperAsrBackend(
+        model_size, cpu_compute_type=compute_type, gpu_compute_type=compute_type
+    )
+    meta_path = RUNS / f"{name}.meta.json"
+    if all(utt["id"] in sink.done for utt in data["asr"]):
+        sink.close()
+        kept = "keeping" if meta_path.exists() else "no metadata saved for"
+        print(f"[{name}] complete; {kept} {meta_path.name}")
+        return
+    peak = _ProcessVramPeak() if slot == "gpu" else None
     t0 = time.perf_counter()
-    backend._ensure_loaded()
+    backend._ensure_loaded(slot)
     load_s = time.perf_counter() - t0
     for utt in data["asr"]:
         if utt["id"] in sink.done:
             continue
         wav = decode(utt["path"])
         t = time.perf_counter()
-        res = backend.transcribe(wav)
+        res = backend.transcribe(wav, device=slot)
         dt = time.perf_counter() - t
         feats = compute_deterministic_features(wav, 16000, asr_result=res)
         starts = [w.start_sec for w in res.words]
@@ -498,12 +555,21 @@ def run_asr(model_size: str, device: str, compute_type: str) -> None:
                 "words": len(res.words),
                 "timestamps_monotonic": starts == sorted(starts),
                 "timestamps_in_range": ok_ts,
+                # Running process peak, saved with each row so an interrupted run keeps it.
+                "peak_process_vram_mib": peak.peak_mib if peak is not None else None,
                 "pauses": list(feats.pauses_sec),
                 "wpm": feats.speaking_rate_wpm,
             }
         )
     sink.close()
-    (RUNS / f"{name}.meta.json").write_text(json.dumps({"load_seconds": round(load_s, 2)}))
+    meta: dict[str, Any] = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+    meta["load_seconds"] = round(load_s, 2)
+    if peak is not None:
+        meta["peak_process_vram_mib"] = asr_peak_vram_mib(
+            list(sink.done.values()), {"peak_process_vram_mib": peak.stop(), **meta}
+        )
+        meta["vram_sample_interval_s"] = peak.interval
+    meta_path.write_text(json.dumps(meta))
     rows = list(sink.done.values())
     print(
         f"[{name}] WER {sum(r['errors'] for r in rows) / sum(r['ref_words'] for r in rows):.4f}"
@@ -706,6 +772,35 @@ def paired_bootstrap_primary(
     }
 
 
+def asr_peak_vram_mib(rows: list[dict[str, Any]], meta: dict[str, Any]) -> int | None:
+    """Highest process VRAM peak across a run's resumed segments: the per-row running peaks
+    plus the one saved in its metadata (runs recorded before rows carried it)."""
+    peaks = [r["peak_process_vram_mib"] for r in rows if r.get("peak_process_vram_mib")]
+    if meta.get("peak_process_vram_mib"):
+        peaks.append(meta["peak_process_vram_mib"])
+    return max(peaks) if peaks else None
+
+
+def paired_bootstrap_wer(
+    a: list[dict[str, Any]], b: list[dict[str, Any]], *, seed: int = 0
+) -> dict[str, float]:
+    """Paired bootstrap of the corpus WER difference ``a - b``, resampling utterances."""
+    by_id = {r["id"]: r for r in b}
+    pairs = [(r, by_id[r["id"]]) for r in a if r["id"] in by_id]
+    ea, eb, n = (
+        np.array([x["errors"] for x, _ in pairs]),
+        np.array([y["errors"] for _, y in pairs]),
+        np.array([x["ref_words"] for x, _ in pairs]),
+    )
+    idx = np.random.default_rng(seed).integers(0, len(pairs), size=(N_BOOT, len(pairs)))
+    boots = (ea[idx].sum(1) - eb[idx].sum(1)) / n[idx].sum(1)
+    return {
+        "diff": float((ea.sum() - eb.sum()) / n.sum()),
+        "ci_low": float(np.quantile(boots, 0.025)),
+        "ci_high": float(np.quantile(boots, 0.975)),
+    }
+
+
 def report(out: Path) -> None:
     data = load_dataset()
     rep: dict[str, Any] = {
@@ -750,19 +845,32 @@ def report(out: Path) -> None:
                 "r10": float(np.mean(ranks <= 10)),
                 "queries": len(ranks),
             }
-    for path in sorted(RUNS.glob("asr-*.jsonl")):
-        rows = [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+    asr_rows = {
+        path.stem: [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+        for path in sorted(RUNS.glob("asr-*.jsonl"))
+    }
+    for stem, rows in asr_rows.items():
         if not rows:  # a run that failed before its first utterance
             continue
-        meta_path = path.with_suffix(".meta.json")
-        rep["asr"][path.stem] = {
+        meta_path = RUNS / f"{stem}.meta.json"
+        meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+        rep["asr"][stem] = {
+            "preregistered": stem in ASR_PREREGISTERED,
+            "rtf_after_first": sum(r["seconds"] for r in rows[1:])
+            / sum(r["audio_seconds"] for r in rows[1:])
+            if len(rows) > 1
+            else None,
+            "wer_vs_baseline": paired_bootstrap_wer(rows, asr_rows[ASR_BASELINE], seed=SEED)
+            if stem != ASR_BASELINE and asr_rows.get(ASR_BASELINE)
+            else None,
             "utterances": len(rows),
             "wer": sum(r["errors"] for r in rows) / sum(r["ref_words"] for r in rows),
             "rtf": sum(r["seconds"] for r in rows) / sum(r["audio_seconds"] for r in rows),
             "timestamps_monotonic": float(np.mean([r["timestamps_monotonic"] for r in rows])),
             "timestamps_in_range": float(np.mean([r["timestamps_in_range"] for r in rows])),
             "language_en": float(np.mean([r["language"] == "en" for r in rows])),
-            **(json.loads(meta_path.read_text()) if meta_path.exists() else {}),
+            **meta,
+            "peak_process_vram_mib": asr_peak_vram_mib(rows, meta),
         }
     out.parent.mkdir(parents=True, exist_ok=True)
     out.with_suffix(".json").write_text(json.dumps(rep, indent=1), encoding="utf-8")
@@ -819,15 +927,27 @@ def render_markdown(rep: dict[str, Any], data: dict[str, Any]) -> str:
             "",
             f"## ASR: LibriSpeech test-clean ({len(data['asr'])} utterances)",
             "",
-            "| Configuration | WER | RTF | Timestamps monotonic / in range | Load s |",
-            "|---|---:|---:|---:|---:|",
+            f"| Configuration | WER | ΔWER vs `{ASR_BASELINE}` [95% CI] | RTF (incl. / excl. "
+            "first utterance) | Timestamps monotonic / in range | Load s | Peak process VRAM MiB |",
+            "|---|---:|---:|---:|---:|---:|---:|",
         ]
         for name, s in rep["asr"].items():
+            d = s.get("wer_vs_baseline")
+            delta = f"{d['diff']:+.4f} [{d['ci_low']:+.4f}, {d['ci_high']:+.4f}]" if d else "—"
+            peak = s.get("peak_process_vram_mib")
+            after = "—" if s["rtf_after_first"] is None else f"{s['rtf_after_first']:.4f}"
             lines.append(
-                f"| `{name}` | **{s['wer']:.4f}** | {s['rtf']:.4f} | "
+                f"| `{name}`{'' if s.get('preregistered', True) else ' †'} | **{s['wer']:.4f}** "
+                f"| {delta} | {s['rtf']:.4f} / {after} | "
                 f"{s['timestamps_monotonic']:.2f} / {s['timestamps_in_range']:.2f} | "
-                f"{s.get('load_seconds', float('nan')):.1f} |"
+                f"{s.get('load_seconds', float('nan')):.1f} | {peak if peak else '—'} |"
             )
+        if not all(s.get("preregistered", True) for s in rep["asr"].values()):
+            lines += [
+                "",
+                "† Added after the rule-4 decision (post hoc), when audio moved onto the GPU "
+                "slot. Peak VRAM is the process total from nvidia-smi, CUDA context included.",
+            ]
     return "\n".join(lines) + "\n"
 
 
@@ -841,7 +961,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     asr = sub.add_parser("asr")
     asr.add_argument("--model", default="large-v3")
-    asr.add_argument("--device", default="cuda")
+    asr.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     asr.add_argument("--compute-type", default="float16")
     ret = sub.add_parser("retrieval")
     ret.add_argument("--gdn-kernel", choices=("torch", "fla"), default="torch")

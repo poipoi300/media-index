@@ -3,6 +3,9 @@ and native 60 s video segment frame sampling."""
 
 from __future__ import annotations
 
+import ctypes
+import gc
+import importlib.util
 import itertools
 import json
 import math
@@ -12,9 +15,11 @@ import threading
 import wave
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
+
+from media_index.protocol import DeviceUsed
 
 AUDIO_EXTENSIONS: frozenset[str] = frozenset(
     {".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wma"}
@@ -160,9 +165,14 @@ class VideoVisualSegment:
 
 
 class AsrBackend(Protocol):
-    """Pluggable Whisper-class ASR backend with word timestamps and language detection."""
+    """Pluggable Whisper-class ASR backend with word timestamps and language detection.
 
-    def transcribe(self, samples_16k: np.ndarray, sample_rate: int = 16000) -> AsrResult: ...
+    ``device`` is the device the indexer's GPU slot granted for this file.
+    """
+
+    def transcribe(
+        self, samples_16k: np.ndarray, sample_rate: int = 16000, *, device: DeviceUsed = "cpu"
+    ) -> AsrResult: ...
 
 
 class AudioCaptioner(Protocol):
@@ -173,48 +183,130 @@ class AudioCaptioner(Protocol):
         samples_16k: np.ndarray,
         sample_rate: int,
         features: DeterministicAudioFeatures,
+        *,
+        device: DeviceUsed = "cpu",
     ) -> str: ...
+
+
+@runtime_checkable
+class GpuAudioModel(Protocol):
+    """An audio model that can hold GPU memory, so the GPU manager can budget and evict it."""
+
+    @property
+    def peak_vram_mib(self) -> int: ...
+
+    @property
+    def gpu_resident(self) -> bool: ...
+
+    def unload_gpu(self) -> None: ...
 
 
 class NullAsrBackend:
     """No-op ASR backend used when no Whisper runtime is installed or configured."""
 
-    def transcribe(self, samples_16k: np.ndarray, sample_rate: int = 16000) -> AsrResult:
-        _ = (samples_16k, sample_rate)
+    def transcribe(
+        self, samples_16k: np.ndarray, sample_rate: int = 16000, *, device: DeviceUsed = "cpu"
+    ) -> AsrResult:
+        _ = (samples_16k, sample_rate, device)
         return AsrResult(text="", language=None, words=())
 
 
+# The media-index#3 pick: lower WER than large-v3 on LibriSpeech test-clean.
+DEFAULT_ASR_MODEL = "small"
+
+# Peak process memory (nvidia-smi every 50 ms, CUDA context included) of faster-whisper fp16
+# over the #3 LibriSpeech run on the RTX 5090: small peaked at 1312 MiB, about 620 MiB of it
+# the CUDA context the daemon already pays for with torch; the budget adds ~15%. Other sizes
+# are unmeasured and get a conservative budget.
+WHISPER_PEAK_VRAM_MIB = {"small": 1536}
+_DEFAULT_WHISPER_PEAK_VRAM_MIB = 6144
+
+
+def _load_cuda12_cublas() -> None:
+    """ctranslate2 4.x loads CUDA 12 cuBLAS by soname, which CUDA 13 torch builds do not ship.
+
+    Load it process-wide from the system or from the ``nvidia-cublas-cu12`` wheel (the
+    ``audio`` extra) before the first CUDA model. cuDNN 9 is the one torch already loaded.
+    """
+    import torch  # type: ignore[import-not-found]  # noqa: F401  (loads cuDNN 9)
+
+    names = ("libcublasLt.so.12", "libcublas.so.12")
+    try:
+        for name in names:
+            ctypes.CDLL(name, mode=ctypes.RTLD_GLOBAL)
+        return
+    except OSError:
+        pass
+    try:
+        spec = importlib.util.find_spec("nvidia.cublas")
+    except ModuleNotFoundError:  # no ``nvidia`` namespace package at all
+        spec = None
+    if spec is None or not spec.submodule_search_locations:
+        raise RuntimeError(
+            "CUDA ASR needs CUDA 12 cuBLAS: install media-index[audio] (nvidia-cublas-cu12)"
+        )
+    lib = Path(next(iter(spec.submodule_search_locations))) / "lib"
+    for name in names:
+        ctypes.CDLL(str(lib / name), mode=ctypes.RTLD_GLOBAL)
+
+
 class FasterWhisperAsrBackend:
-    """Whisper ASR adapter backed by ``faster-whisper`` when installed."""
+    """Whisper ASR adapter backed by ``faster-whisper``: int8 on CPU, fp16 on the GPU."""
 
     def __init__(
         self,
         model_size: str = "small",
         *,
-        device: str = "cpu",
-        compute_type: str = "int8",
+        cpu_compute_type: str = "int8",
+        gpu_compute_type: str = "float16",
     ) -> None:
         self.model_size = model_size
-        self.device = device
-        self.compute_type = compute_type
-        self._model: Any = None
-        self._load_lock = threading.Lock()
+        self.cpu_compute_type = cpu_compute_type
+        self.gpu_compute_type = gpu_compute_type
+        self._models: dict[DeviceUsed, Any] = {}
+        # One lock per device: concurrent requests must not load two copies, and GPU eviction
+        # must not wait on a CPU load.
+        self._load_locks: dict[DeviceUsed, threading.Lock] = {
+            "cpu": threading.Lock(),
+            "gpu": threading.Lock(),
+        }
 
-    def _ensure_loaded(self) -> Any:
-        with self._load_lock:  # concurrent index requests must not load two models
-            if self._model is None:
+    @property
+    def peak_vram_mib(self) -> int:
+        return WHISPER_PEAK_VRAM_MIB.get(self.model_size, _DEFAULT_WHISPER_PEAK_VRAM_MIB)
+
+    @property
+    def gpu_resident(self) -> bool:
+        return "gpu" in self._models
+
+    def unload_gpu(self) -> None:
+        with self._load_locks["gpu"]:
+            if self._models.pop("gpu", None) is not None:
+                gc.collect()
+
+    def _ensure_loaded(self, device: DeviceUsed = "cpu") -> Any:
+        with self._load_locks[device]:
+            if device not in self._models:
                 from faster_whisper import WhisperModel  # type: ignore[import-not-found]
 
-                self._model = WhisperModel(
-                    self.model_size, device=self.device, compute_type=self.compute_type
+                if device == "gpu":
+                    _load_cuda12_cublas()
+                self._models[device] = WhisperModel(
+                    self.model_size,
+                    device="cuda" if device == "gpu" else "cpu",
+                    compute_type=self.gpu_compute_type
+                    if device == "gpu"
+                    else self.cpu_compute_type,
                 )
-        return self._model
+            return self._models[device]
 
-    def transcribe(self, samples_16k: np.ndarray, sample_rate: int = 16000) -> AsrResult:
+    def transcribe(
+        self, samples_16k: np.ndarray, sample_rate: int = 16000, *, device: DeviceUsed = "cpu"
+    ) -> AsrResult:
         _ = sample_rate
         if samples_16k.size == 0:
             return AsrResult(text="", language=None, words=())
-        model = self._ensure_loaded()
+        model = self._ensure_loaded(device)
         segments, info = model.transcribe(
             samples_16k.astype(np.float32, copy=False),
             word_timestamps=True,
@@ -257,8 +349,10 @@ class DeterministicAcousticCaptioner:
         samples_16k: np.ndarray,
         sample_rate: int,
         features: DeterministicAudioFeatures,
+        *,
+        device: DeviceUsed = "cpu",
     ) -> str:
-        _ = (samples_16k, sample_rate)
+        _ = (samples_16k, sample_rate, device)
         if features.loudness_label == "silent" or features.peak_dbfs <= -55.0:
             return "Mostly silent audio."
         parts: list[str] = []
@@ -304,7 +398,7 @@ def audio_pipeline_signature(options: AudioPipelineOptions) -> str:
             [type(asr).__name__]
             + [
                 str(getattr(asr, attr))
-                for attr in ("model_size", "device", "compute_type")
+                for attr in ("model_size", "cpu_compute_type", "gpu_compute_type")
                 if hasattr(asr, attr)
             ]
         )
@@ -685,6 +779,7 @@ def process_audio_samples(
     *,
     sample_rate: int = TARGET_SAMPLE_RATE,
     options: AudioPipelineOptions | None = None,
+    device: DeviceUsed = "cpu",
 ) -> list[AudioWindowUnit]:
     """Run the 4-stage overlapping 30 s audio pipeline over decoded mono samples."""
     opts = options or AudioPipelineOptions()
@@ -699,14 +794,14 @@ def process_audio_samples(
     )
     units: list[AudioWindowUnit] = []
     for idx, (start_sec, end_sec, chunk) in enumerate(windows):
-        asr_res = asr.transcribe(chunk, sample_rate=sample_rate)
+        asr_res = asr.transcribe(chunk, sample_rate=sample_rate, device=device)
         features = compute_deterministic_features(
             chunk,
             sample_rate=sample_rate,
             asr_result=asr_res,
             min_pause_sec=opts.min_pause_sec,
         )
-        caption = captioner.caption(chunk, sample_rate, features)
+        caption = captioner.caption(chunk, sample_rate, features, device=device)
         document = format_audio_window_document(
             transcript=asr_res.text,
             features=features,
@@ -732,13 +827,15 @@ def extract_audio_units(
     path: Path,
     *,
     options: AudioPipelineOptions | None = None,
+    device: DeviceUsed = "cpu",
 ) -> list[AudioWindowUnit]:
-    """Decode an audio file or video soundtrack and produce overlapping 30 s units."""
+    """Decode an audio file or video soundtrack and produce overlapping 30 s units on
+    ``device`` (the GPU slot's grant)."""
     opts = options or AudioPipelineOptions()
     samples, sr = decode_audio_mono_16k(path, target_rate=opts.sample_rate)
     if samples.size == 0:
         return []
-    return process_audio_samples(samples, sample_rate=sr, options=opts)
+    return process_audio_samples(samples, sample_rate=sr, options=opts, device=device)
 
 
 def probe_media_duration_seconds(path: Path, *, timeout_s: float = 10.0) -> float | None:

@@ -11,15 +11,20 @@ them needs to run anything in the background.
 ## Protocol & Architecture
 
 - Socket protocol contract: [docs/socket-protocol-v1.md](docs/socket-protocol-v1.md)
-- Default image-layout backend: `google/siglip2-so400m-patch14-384` (`1152D`,
-  matched `bfloat16` GPU/CPU, calibrated `peak_vram_mib = 3840 MiB`, verified
-  `device: "cpu" | "gpu" | "auto"` path with GPU/CPU min cosine `>= 0.999`
-  across 10 classes; provisional validation winner under the `+2.00 pp` rule
-  pending a larger paired confirmation in `poipoi300/media-index#2`;
-  `google/siglip2-base-patch16-224` is available via `--model` for lighter
-  `2048 MiB` VRAM and `20.5 ms` warm CPU batch-1 fallback).
-  See [evals/results/image_layout_eval_v1.md](evals/results/image_layout_eval_v1.md)
-  for the full RTX 5090 PCA clustering and latency evaluation.
+- Default embedding backend: `Qwen/Qwen3-VL-Embedding-2B` (images, document pages,
+  native video segments and text in one space; `peak_vram_mib = 7168 MiB`). It won the
+  `poipoi300/media-index#2` bakeoff on macro MRR and passes the layout PCA gate; see
+  [evals/results/bakeoff_public_v1.md](evals/results/bakeoff_public_v1.md) and
+  [evals/results/pca_gate_v1.md](evals/results/pca_gate_v1.md).
+  `google/siglip2-so400m-patch14-384` (`3840 MiB`) and `google/siglip2-base-patch16-224`
+  (`2048 MiB`) remain available via `--model` for a lighter image-only layout; their
+  evaluation is in [evals/results/image_layout_eval_v1.md](evals/results/image_layout_eval_v1.md).
+- Default audio models (`poipoi300/media-index#3`): the ParaSpeechCLAP voice captioner
+  when torch and transformers are installed (the `gpu` extra), and Whisper `small`
+  transcripts when faster-whisper imports (the `audio` extra). They run on the device the GPU
+  slot grants; admission reserves VRAM for whichever models a slot still has to load, and
+  eviction or a yield lease unloads them with the embedding model. See
+  [evals/results/audio_bakeoff_v1.md](evals/results/audio_bakeoff_v1.md).
 - Planned clients:
   - **[Strata](https://github.com/lgse/strata)**: a "Contents" mode in Ctrl+K.
   - **[Mixed Media Spatial Renderer](https://github.com/poipoi300/Mixed-Media-Spatial-Renderer)**:
@@ -39,16 +44,13 @@ uv run media-index index /path/to/images --steps 1 --batch-size 32
 uv run media-index status
 
 # Override model, VRAM budget, or force CPU-only / deterministic stub backend
-uv run media-index daemon --model google/siglip2-base-patch16-224 --peak-vram-mib 2048
+uv run media-index daemon --model google/siglip2-so400m-patch14-384 --peak-vram-mib 3840
 uv run media-index daemon --cpu-only
 uv run media-index daemon --backend stub
 
-# media-index#2 bakeoff winner (search + layout, native video segments)
-uv run media-index daemon --model Qwen/Qwen3-VL-Embedding-2B
-
-# media-index#3 audio, on CPU and off by default: transcripts and the voice captioner
+# Whisper transcripts (the audio extra); voice captions come with the gpu extra; opt out per model
 uv sync --extra audio --group dev
-uv run media-index daemon --asr small --audio-captioner paraspeechclap
+uv run media-index daemon --asr none --audio-captioner deterministic
 ```
 
 The same options read `MEDIA_INDEX_BACKEND`, `MEDIA_INDEX_MODEL`, `MEDIA_INDEX_ASR` and

@@ -52,5 +52,39 @@ def test_captioner_validates_rate_and_skips_tiny_windows() -> None:
     assert cap.caption(wav, 16000, feats) == ""
     with pytest.raises(ValueError, match="16000 Hz"):
         cap.caption(np.zeros(16000, dtype=np.float32), 8000, feats)
-    with pytest.raises(ValueError, match="'cpu' or 'cuda'"):
-        ParaSpeechClapCaptioner(device="mps")
+
+
+def test_unload_flushes_cuda_cache_after_a_failed_gpu_load(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    flushed: list[bool] = []
+    fake_torch = SimpleNamespace(cuda=SimpleNamespace(empty_cache=lambda: flushed.append(True)))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    cap = ParaSpeechClapCaptioner()
+
+    def failing_load(device: str) -> None:
+        raise RuntimeError("CUDA out of memory while moving weights")
+
+    monkeypatch.setattr(cap, "_load", failing_load)
+    with pytest.raises(RuntimeError):
+        cap.scores(np.zeros(16000, dtype=np.float32), device="gpu")
+    assert not cap.gpu_resident
+    cap.unload_gpu()
+    assert flushed == [True]
+
+
+def test_unload_flushes_only_once_per_gpu_load(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    flushed: list[bool] = []
+    fake_torch = SimpleNamespace(cuda=SimpleNamespace(empty_cache=lambda: flushed.append(True)))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    cap = ParaSpeechClapCaptioner()
+    cap._gpu_attempted = True
+    cap.unload_gpu()
+    cap.unload_gpu()
+    assert flushed == [True]

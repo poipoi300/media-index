@@ -8,6 +8,7 @@ three voice-style tags as one sentence. It describes voices only, never non-spee
 
 from __future__ import annotations
 
+import gc
 import threading
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -15,6 +16,7 @@ from typing import Any
 import numpy as np
 
 from media_index.audio import TARGET_SAMPLE_RATE, DeterministicAudioFeatures
+from media_index.protocol import DeviceUsed
 
 CLAP_SPEECH_MODEL = "microsoft/wavlm-large"
 CLAP_TEXT_MODEL = "ibm-granite/granite-embedding-278m-multilingual"
@@ -90,23 +92,59 @@ def render_clap_caption(scores: Mapping[str, float]) -> str:
     )
 
 
+# fp32 model on the RTX 5090: 3062 MiB of process memory above the CUDA context (nvidia-smi;
+# allocator reserved 3046 MiB, max allocated 3036 MiB in the #3 run), plus a 15% margin.
+CLAP_PEAK_VRAM_MIB = 3584
+
+
+class _ClapState:
+    def __init__(self, model: Any, fe: Any, keys: list[str], text_emb: Any) -> None:
+        self.model, self.fe, self.keys, self.text_emb = model, fe, keys, text_emb
+
+
 class ParaSpeechClapCaptioner:
-    """ParaSpeechCLAP-Combined zero-shot voice tags as a caption (fp32, lazy-loaded)."""
+    """ParaSpeechCLAP-Combined zero-shot voice tags as a caption (fp32, one lazy model per
+    device; the GPU copy is budgeted and evicted by the GPU manager)."""
 
-    def __init__(self, *, device: str = "cpu") -> None:
-        if device not in ("cpu", "cuda"):
-            raise ValueError(f"device must be 'cpu' or 'cuda', got {device!r}")
-        self.device = device
-        self._lock = threading.Lock()
-        self._model: Any = None
-        self._fe: Any = None
-        self._keys: list[str] = []
-        self._text_emb: Any = None
+    peak_vram_mib = CLAP_PEAK_VRAM_MIB
 
-    def _ensure_loaded(self) -> None:
-        if self._model is not None:
-            return
-        import torch  # type: ignore[import-not-found]
+    def __init__(self) -> None:
+        # One lock per device, so GPU eviction never waits on CPU loading or scoring.
+        self._locks: dict[DeviceUsed, threading.Lock] = {
+            "cpu": threading.Lock(),
+            "gpu": threading.Lock(),
+        }
+        self._states: dict[DeviceUsed, _ClapState] = {}
+        self._gpu_attempted = False  # a failed GPU load can leave allocator blocks behind
+
+    @property
+    def gpu_resident(self) -> bool:
+        return "gpu" in self._states
+
+    def unload_gpu(self) -> None:
+        with self._locks["gpu"]:
+            self._states.pop("gpu", None)
+            if self._gpu_attempted:
+                import torch  # type: ignore[import-not-found]
+
+                gc.collect()
+                torch.cuda.empty_cache()
+                self._gpu_attempted = False
+
+    def _state(self, device: DeviceUsed) -> _ClapState:
+        """The loaded model for ``device``; call with that device's lock held."""
+        st = self._states.get(device)
+        if st is None:
+            self._gpu_attempted |= device == "gpu"
+            st = self._states[device] = self._load(device)
+        return st
+
+    def warm(self, device: DeviceUsed) -> None:
+        with self._locks[device]:
+            self._state(device)
+
+    def _load(self, device: DeviceUsed) -> _ClapState:
+        import torch
         from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
         from transformers import (  # type: ignore[import-not-found]
             AutoTokenizer,
@@ -115,6 +153,7 @@ class ParaSpeechClapCaptioner:
 
         from media_index.vendor.paraspeechclap import CLAP
 
+        target = "cuda" if device == "gpu" else "cpu"
         model = CLAP(speech_name=CLAP_SPEECH_MODEL, text_name=CLAP_TEXT_MODEL, embedding_dim=768)
         model = model.float()
         state = torch.load(
@@ -128,44 +167,45 @@ class ParaSpeechClapCaptioner:
             raise RuntimeError(
                 f"ParaSpeechCLAP checkpoint missing {len(missing)} keys: {missing[:5]}"
             )
-        model.to(self.device).eval()
+        model.to(target).eval()
         prompts = clap_prompts()
         tok = AutoTokenizer.from_pretrained(CLAP_TEXT_MODEL)
         with torch.inference_mode():
             t = tok(
                 list(prompts.values()), padding="longest", truncation=True, return_tensors="pt"
-            ).to(self.device)
-            self._text_emb = model.get_text_embedding(t, normalize=True)
-        self._fe = Wav2Vec2FeatureExtractor.from_pretrained(CLAP_SPEECH_MODEL)
-        self._keys = list(prompts)
-        self._model = model
+            ).to(target)
+            text_emb = model.get_text_embedding(t, normalize=True)
+        fe = Wav2Vec2FeatureExtractor.from_pretrained(CLAP_SPEECH_MODEL)
+        return _ClapState(model, fe, list(prompts), text_emb)
 
-    def scores(self, samples_16k: np.ndarray) -> dict[str, float]:
+    def scores(self, samples_16k: np.ndarray, *, device: DeviceUsed = "cpu") -> dict[str, float]:
         """Cosine similarity of the clip to every prompt in :func:`clap_prompts`."""
         import torch
 
-        with self._lock:
-            self._ensure_loaded()
-            x = self._fe(
+        with self._locks[device]:
+            st = self._state(device)
+            x = st.fe(
                 samples_16k,
                 sampling_rate=TARGET_SAMPLE_RATE,
                 return_tensors="pt",
                 padding="do_not_pad",
-            ).input_values.to(self.device)
+            ).input_values.to("cuda" if device == "gpu" else "cpu")
             with torch.inference_mode():
-                a = self._model.get_audio_embedding(x, normalize=True)
-                sims = (a @ self._text_emb.T).squeeze(0).tolist()
-        return dict(zip(self._keys, sims, strict=True))
+                a = st.model.get_audio_embedding(x, normalize=True)
+                sims = (a @ st.text_emb.T).squeeze(0).tolist()
+        return dict(zip(st.keys, sims, strict=True))
 
     def caption(
         self,
         samples_16k: np.ndarray,
         sample_rate: int,
         features: DeterministicAudioFeatures,
+        *,
+        device: DeviceUsed = "cpu",
     ) -> str:
         del features  # pauses, rate and loudness come from the deterministic stage
         if sample_rate != TARGET_SAMPLE_RATE:
             raise ValueError(f"expected {TARGET_SAMPLE_RATE} Hz samples, got {sample_rate}")
         if samples_16k.size < TARGET_SAMPLE_RATE // 10:
             return ""
-        return render_clap_caption(self.scores(samples_16k))
+        return render_clap_caption(self.scores(samples_16k, device=device))

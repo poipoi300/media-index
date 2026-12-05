@@ -23,6 +23,9 @@ from media_index.transformers_backend import (
 
 BackendKind = Literal["transformers", "stub"]
 
+# The media-index#2 bakeoff winner: search and Spatial Renderer layout from one model.
+DEFAULT_EMBEDDING_MODEL_ID = "Qwen/Qwen3-VL-Embedding-2B"
+
 
 class EmbeddingBackend(Protocol):
     """Contract shared by deterministic test backends and real VLM encoders."""
@@ -283,7 +286,7 @@ def create_backend(
         )
     if kind == "transformers":
         return TransformersLayoutBackend(
-            model_id=model_id or DEFAULT_LAYOUT_MODEL_ID,
+            model_id=model_id or DEFAULT_EMBEDDING_MODEL_ID,
             peak_vram_mib=peak_vram_mib,
             gpu_dtype=gpu_dtype,
             cpu_dtype=cpu_dtype,
@@ -296,6 +299,7 @@ def create_backend(
 
 
 __all__ = [
+    "DEFAULT_EMBEDDING_MODEL_ID",
     "DEFAULT_LAYOUT_MODEL_ID",
     "BackendKind",
     "EmbeddingBackend",

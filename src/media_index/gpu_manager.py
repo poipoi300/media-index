@@ -115,8 +115,13 @@ class GpuResourceManager:
         vram_probe: VramProbe | None = None,
         headroom_mib: int = DEFAULT_HEADROOM_MIB,
         clock: Callable[[], float] | None = None,
+        unloaded_vram_mib: Callable[[bool], int] | None = None,
     ) -> None:
+        """``unloaded_vram_mib(with_audio)``, when given, is the budget of the models a slot
+        would still have to load (the audio models only when ``with_audio``); admission then
+        needs that much free VRAM plus the headroom instead of the resident/cold rule."""
         self._peak_vram_mib = max(0, int(peak_vram_mib))
+        self._unloaded_vram_mib = unloaded_vram_mib
         self._headroom_mib = max(0, int(headroom_mib))
         self._unload_callback = unload_callback
         self._is_gpu_resident = is_gpu_resident
@@ -149,15 +154,13 @@ class GpuResourceManager:
         for lid in expired:
             del self._leases[lid]
 
-    def _has_vram_headroom(self, free_bytes: int | None) -> bool:
-        if free_bytes is None:
-            return False
-        required_bytes = (self._peak_vram_mib + self._headroom_mib) * 1024 * 1024
-        return free_bytes >= required_bytes
-
     @asynccontextmanager
-    async def inference_slot(self, requested: DeviceRequest) -> AsyncIterator[DeviceUsed]:
-        """Choose CPU vs GPU with NVML self-admission and automatic refcounting."""
+    async def inference_slot(
+        self, requested: DeviceRequest, *, with_audio: bool = False
+    ) -> AsyncIterator[DeviceUsed]:
+        """Choose CPU vs GPU with NVML self-admission and automatic refcounting.
+
+        ``with_audio`` marks a slot that may also load the audio models."""
         chosen: DeviceUsed = "cpu"
         counted_gpu = False
         async with self._lock:
@@ -182,12 +185,16 @@ class GpuResourceManager:
                     )
                 chosen = "cpu"
             else:
-                free_bytes = self._vram_probe.driver_vram_free_bytes()
-                if self._is_gpu_resident():
-                    margin_bytes = self._headroom_mib * 1024 * 1024
-                    admitted = free_bytes is not None and free_bytes >= margin_bytes
+                # Read residency before sampling free VRAM: a model that finishes loading in
+                # between is then either still budgeted or already reflected in the sample.
+                if self._unloaded_vram_mib is not None:
+                    need_mib = self._unloaded_vram_mib(with_audio) + self._headroom_mib
+                elif self._is_gpu_resident():
+                    need_mib = self._headroom_mib
                 else:
-                    admitted = self._has_vram_headroom(free_bytes)
+                    need_mib = self._peak_vram_mib + self._headroom_mib
+                free_bytes = self._vram_probe.driver_vram_free_bytes()
+                admitted = free_bytes is not None and free_bytes >= need_mib * 1024 * 1024
 
                 if admitted:
                     chosen = "gpu"
@@ -198,8 +205,8 @@ class GpuResourceManager:
                     raise ProtocolError(
                         "insufficient_vram",
                         f"Insufficient driver-free VRAM for GPU inference "
-                        f"(free={free_bytes}, need_peak={self._peak_vram_mib} MiB "
-                        f"+ {self._headroom_mib} MiB margin).",
+                        f"(free={free_bytes}, need={need_mib} MiB "
+                        f"including {self._headroom_mib} MiB margin).",
                     )
                 else:
                     chosen = "cpu"

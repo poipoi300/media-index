@@ -91,7 +91,9 @@ def _write_wav(path: Path, samples: np.ndarray, sr: int = 16000) -> None:
 
 
 class _DemoAsr:
-    def transcribe(self, samples_16k: np.ndarray, sample_rate: int = 16000) -> AsrResult:
+    def transcribe(
+        self, samples_16k: np.ndarray, sample_rate: int = 16000, *, device: str = "cpu"
+    ) -> AsrResult:
         _ = (samples_16k, sample_rate)
         return AsrResult(
             text="quantum lattice calibration complete",
@@ -112,6 +114,8 @@ class _DemoCaptioner:
         samples_16k: np.ndarray,
         sample_rate: int,
         features: DeterministicAudioFeatures,
+        *,
+        device: str = "cpu",
     ) -> str:
         _ = (samples_16k, sample_rate, features)
         return "Calm speaker with rain in the background."
@@ -351,7 +355,9 @@ class _RecordingAsr:
     def __init__(self) -> None:
         self.calls = 0
 
-    def transcribe(self, samples_16k: np.ndarray, sample_rate: int = 16000) -> AsrResult:
+    def transcribe(
+        self, samples_16k: np.ndarray, sample_rate: int = 16000, *, device: str = "cpu"
+    ) -> AsrResult:
         self.calls += 1
         return AsrResult(text="hello there", language="en", words=())
 
@@ -460,12 +466,17 @@ class _SlotProbeCaptioner:
 
     def __init__(self, gpu: GpuResourceManager) -> None:
         self.gpu = gpu
-        self.held: list[int] = []
+        self.held: list[tuple[str, int]] = []
 
     def caption(
-        self, samples_16k: np.ndarray, sample_rate: int, features: DeterministicAudioFeatures
+        self,
+        samples_16k: np.ndarray,
+        sample_rate: int,
+        features: DeterministicAudioFeatures,
+        *,
+        device: str = "cpu",
     ) -> str:
-        self.held.append(self.gpu._active_gpu_rpcs)
+        self.held.append((device, self.gpu._active_gpu_rpcs))
         return "a calm voice"
 
 
@@ -475,7 +486,10 @@ class _PlentyOfVram:
 
 
 @pytest.mark.asyncio
-async def test_cpu_audio_description_runs_outside_the_gpu_slot(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("requested", "expected"), [("gpu", ("gpu", 1)), ("cpu", ("cpu", 0))])
+async def test_audio_description_runs_on_the_slot_granted_device(
+    tmp_path: Path, requested: str, expected: tuple[str, int]
+) -> None:
     root = tmp_path / "media"
     root.mkdir()
     t = np.arange(16000 * 2) / 16000
@@ -494,8 +508,9 @@ async def test_cpu_audio_description_runs_outside_the_gpu_slot(tmp_path: Path) -
         store=store, backend=backend, gpu=gpu, audio_options=AudioPipelineOptions(captioner=cap)
     )
     try:
-        assert (await indexer.index_folders([str(root)], device="gpu"))["indexed"] == 1
-        assert cap.held and max(cap.held) == 0
+        result = await indexer.index_folders([str(root)], device=requested)  # type: ignore[arg-type]
+        assert result["indexed"] == 1
+        assert cap.held and set(cap.held) == {expected}
     finally:
         store.close()
 
@@ -508,11 +523,13 @@ class _LeaseArrivesGpu(GpuResourceManager):
         self.blocked_once = False
 
     @contextlib.asynccontextmanager
-    async def inference_slot(self, requested: DeviceRequest) -> AsyncIterator[DeviceUsed]:
+    async def inference_slot(
+        self, requested: DeviceRequest, *, with_audio: bool = False
+    ) -> AsyncIterator[DeviceUsed]:
         if not self.blocked_once:
             self.blocked_once = True
             raise ProtocolError("gpu_yield_blocked", "GPU is reserved by an active lease")
-        async with super().inference_slot(requested) as chosen:
+        async with super().inference_slot(requested, with_audio=with_audio) as chosen:
             yield chosen
 
 
@@ -540,5 +557,77 @@ async def test_lease_during_cpu_audio_work_pauses_instead_of_failing(tmp_path: P
         )
         second = await indexer.index_folders([str(root)], device="gpu")
         assert second["indexed"] == 1, second
+    finally:
+        store.close()
+
+
+class _NoVram:
+    def driver_vram_free_bytes(self) -> int:
+        return 0
+
+
+@pytest.mark.asyncio
+async def test_vram_denial_is_not_recorded_as_a_file_failure(tmp_path: Path) -> None:
+    root = tmp_path / "media"
+    root.mkdir()
+    t = np.arange(16000 * 2) / 16000
+    _write_wav(root / "note.wav", (0.2 * np.sin(2 * np.pi * 440 * t)).astype(np.float32))
+    store = MediaIndexStore(tmp_path / "index.db")
+    backend = StubImageBackend(dim=32, peak_vram_mib=1024, simulate_gpu=True)
+    gpu = GpuResourceManager(
+        peak_vram_mib=backend.peak_vram_mib,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: backend.gpu_resident,
+        supports_gpu=True,
+        vram_probe=_NoVram(),
+    )
+    indexer = MediaIndexer(store=store, backend=backend, gpu=gpu)
+    try:
+        denied = await indexer.index_folders([str(root)], device="gpu")
+        assert denied["indexed"] == 0 and "insufficient" in str(denied["errors"]).lower()
+        assert (await indexer.index_folders([str(root)], device="cpu"))["indexed"] == 1
+    finally:
+        store.close()
+
+
+class _GpuOomCaptioner:
+    def caption(
+        self,
+        samples_16k: np.ndarray,
+        sample_rate: int,
+        features: DeterministicAudioFeatures,
+        *,
+        device: str = "cpu",
+    ) -> str:
+        if device == "gpu":
+            raise RuntimeError("CUDA failed with error out of memory")
+        return "a calm voice"
+
+
+@pytest.mark.asyncio
+async def test_gpu_out_of_memory_is_not_recorded_as_a_file_failure(tmp_path: Path) -> None:
+    root = tmp_path / "media"
+    root.mkdir()
+    t = np.arange(16000 * 2) / 16000
+    _write_wav(root / "note.wav", (0.2 * np.sin(2 * np.pi * 440 * t)).astype(np.float32))
+    store = MediaIndexStore(tmp_path / "index.db")
+    backend = StubImageBackend(dim=32, peak_vram_mib=1024, simulate_gpu=True)
+    gpu = GpuResourceManager(
+        peak_vram_mib=backend.peak_vram_mib,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: backend.gpu_resident,
+        supports_gpu=True,
+        vram_probe=_PlentyOfVram(),
+    )
+    indexer = MediaIndexer(
+        store=store,
+        backend=backend,
+        gpu=gpu,
+        audio_options=AudioPipelineOptions(captioner=_GpuOomCaptioner()),
+    )
+    try:
+        oom = await indexer.index_folders([str(root)], device="gpu")
+        assert oom["indexed"] == 0 and "out of memory" in str(oom["errors"])
+        assert (await indexer.index_folders([str(root)], device="cpu"))["indexed"] == 1
     finally:
         store.close()
