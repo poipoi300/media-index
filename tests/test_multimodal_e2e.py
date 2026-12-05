@@ -338,3 +338,80 @@ async def test_mixed_folder_e2e_kill_resume_ocr_audio_video_and_hybrid_search(
         finally:
             await server2.stop()
             store2.close()
+
+
+class _RecordingAsr:
+    """ASR stub that records each window it transcribes."""
+
+    model_size = "stub"
+    device = "cpu"
+    compute_type = "int8"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def transcribe(self, samples_16k: np.ndarray, sample_rate: int = 16000) -> AsrResult:
+        self.calls += 1
+        return AsrResult(text="hello there", language="en", words=())
+
+
+@pytest.mark.asyncio
+async def test_enabling_asr_redescribes_unchanged_audio(tmp_path: Path) -> None:
+    root = tmp_path / "media"
+    root.mkdir()
+    t = np.arange(16000 * 2) / 16000
+    _write_wav(root / "note.wav", (0.2 * np.sin(2 * np.pi * 440 * t)).astype(np.float32))
+    store = MediaIndexStore(tmp_path / "index.db")
+    backend = StubImageBackend(dim=32)
+
+    def _indexer(options: AudioPipelineOptions) -> MediaIndexer:
+        gpu = GpuResourceManager(
+            peak_vram_mib=0,
+            unload_callback=backend.unload_gpu,
+            is_gpu_resident=lambda: False,
+            supports_gpu=False,
+        )
+        return MediaIndexer(store=store, backend=backend, gpu=gpu, audio_options=options)
+
+    try:
+        assert (await _indexer(AudioPipelineOptions()).index_folders([str(root)]))["indexed"] == 1
+        unchanged = await _indexer(AudioPipelineOptions()).index_folders([str(root)])
+        assert unchanged["indexed"] == 0
+        asr = _RecordingAsr()
+        res = await _indexer(AudioPipelineOptions(asr=asr)).index_folders([str(root)])
+        assert res["indexed"] == 1 and asr.calls >= 1
+        hits = await _indexer(AudioPipelineOptions(asr=asr)).search(query="hello", mode="fts")
+        assert hits["hits"] and hits["hits"][0]["path"] == str(root / "note.wav")
+    finally:
+        store.close()
+
+
+def test_legacy_database_gains_pipeline_signature_columns(tmp_path: Path) -> None:
+    import sqlite3
+
+    db = tmp_path / "legacy.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TABLE file_failures (path TEXT NOT NULL, root_path TEXT NOT NULL, "
+            "layout_space_id TEXT NOT NULL, source_size INTEGER NOT NULL, "
+            "source_mtime_ns INTEGER NOT NULL, error TEXT NOT NULL, failed_at REAL NOT NULL, "
+            "PRIMARY KEY (path, layout_space_id))"
+        )
+        conn.execute("INSERT INTO file_failures VALUES ('/a.wav', '/', 'L', 1, 2, 'boom', 0)")
+    store = MediaIndexStore(db)
+    try:
+        failed = store.get_file_failure("/a.wav", "L")
+        assert failed is not None and failed.pipeline_sig == ""
+        store.record_file_failure(
+            path="/a.wav",
+            root_path="/",
+            size=1,
+            mtime_ns=2,
+            layout_space_id="L",
+            error="boom",
+            pipeline_sig="audio-v1;asr=none",
+        )
+        again = store.get_file_failure("/a.wav", "L")
+        assert again is not None and again.pipeline_sig == "audio-v1;asr=none"
+    finally:
+        store.close()

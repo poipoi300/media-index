@@ -475,17 +475,34 @@ def test_hybrid_vram_budget_counts_both_resident_models() -> None:
     assert backend.peak_vram_mib == 12288 + 3840
 
 
-def test_create_backend_omnievie_kinds_construct_without_loading() -> None:
-    from media_index.backend import create_backend
-    from media_index.omnievie_backend import OmniEVIE4BBackend
+@pytest.mark.asyncio
+async def test_vseg_in_a_folder_name_does_not_route_photos_to_video_queries(
+    tmp_path: Path,
+) -> None:
+    from PIL import Image
 
-    solo = create_backend("omnievie", allow_gpu=False)
-    assert isinstance(solo, OmniEVIE4BBackend)
-    assert not solo.gpu_resident
-    pytest.importorskip("torch")  # the layout half is the transformers backend
-    hybrid = create_backend("omnievie-hybrid", allow_gpu=False)
-    assert isinstance(hybrid, HybridLayoutRetrievalBackend)
-    assert isinstance(hybrid.retrieval_backend, OmniEVIE4BBackend)
+    root = tmp_path / "trip#vseg=1"
+    root.mkdir()
+    Image.new("RGB", (64, 48), _VisualStub.COLOURS["red"]).save(root / "red.png")
+    store = MediaIndexStore(tmp_path / "index.db")
+    stub = _VisualStub()
+    backend = HybridLayoutRetrievalBackend(
+        retrieval_backend=stub, layout_backend=StubImageBackend(dim=64, model_id="layout-stub")
+    )
+    gpu = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: False,
+        supports_gpu=False,
+    )
+    indexer = MediaIndexer(store=store, backend=backend, gpu=gpu)
+    try:
+        assert (await indexer.index_folders([str(root)]))["indexed"] == 1
+        hits = (await indexer.search(query="red", mode="semantic"))["hits"]
+        assert hits[0]["path"] == str(root / "red.png")
+        assert stub.targets == ["general"]
+    finally:
+        store.close()
 
 
 class _NativeVideoStub(StubImageBackend):

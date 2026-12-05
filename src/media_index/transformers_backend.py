@@ -79,7 +79,8 @@ KNOWN_LAYOUT_MODELS: dict[str, LayoutModelSpec] = {
         peak_vram_mib=7168,
         gpu_dtype="bfloat16",
         cpu_dtype="bfloat16",
-        preprocess_version="v1",
+        # v2: shipped 1.31 MP image budget and native video segments.
+        preprocess_version="v2",
         batch_size=8,
     ),
 }
@@ -744,6 +745,9 @@ class TransformersLayoutBackend:
             raise ValueError("encode_video_frames needs at least one frame")
         processor = self._get_processor()
         rgb = [f.convert("RGB") for f in frames]
+        if len(rgb) == 1:
+            # The processor groups frames in temporal pairs and rejects a lone frame.
+            rgb = rgb * 2
         size = rgb[0].size
         array = np.stack([np.asarray(f if f.size == size else f.resize(size)) for f in rgb])
         n = len(rgb)

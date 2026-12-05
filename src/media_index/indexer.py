@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import os
+import re
 import stat
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
@@ -17,6 +18,7 @@ from PIL import Image
 
 from media_index.audio import (
     AudioPipelineOptions,
+    audio_pipeline_signature,
     extract_audio_units,
     extract_video_segments,
 )
@@ -50,6 +52,11 @@ ESTIMATED_SECONDS_BY_KIND: dict[str, float] = {
     "audio": 0.60,
     "video": 1.20,
 }
+
+
+# Visual video segment units end in ``#vseg=<n>``; matching the suffix keeps a ``#vseg=`` in
+# a folder or file name from routing photos, pages or soundtracks to the video query.
+_VISUAL_VIDEO_UNIT = re.compile(r"#vseg=\d+$")
 
 
 def _decode_rgb(raw: bytes) -> Image.Image | None:
@@ -779,10 +786,12 @@ class MediaIndexer:
                 for file_path, rel_path, kind, st_size, st_mtime_ns in discovered:
                     path_str = str(file_path)
                     existing = self.store.get_file_meta(path_str, layout_id)
+                    expected_sig = self._pipeline_sig(kind)
                     if (
                         existing is not None
                         and existing.size == st_size
                         and existing.mtime_ns == st_mtime_ns
+                        and existing.pipeline_sig == expected_sig
                     ):
                         skipped += 1
                         continue
@@ -791,6 +800,7 @@ class MediaIndexer:
                         failed is not None
                         and failed.size == st_size
                         and failed.mtime_ns == st_mtime_ns
+                        and failed.pipeline_sig == expected_sig
                     ):
                         skipped += 1
                         continue
@@ -850,6 +860,7 @@ class MediaIndexer:
                                 mtime_ns=st_mtime_ns,
                                 layout_space_id=layout_id,
                                 error=err_msg,
+                                pipeline_sig=self._pipeline_sig(kind),
                             )
                         read_failures += 1
                         continue
@@ -1018,6 +1029,7 @@ class MediaIndexer:
                                 mtime_ns=mtime_ns,
                                 layout_space_id=layout_id,
                                 error=err_msg,
+                                pipeline_sig=self._pipeline_sig(kind),
                             )
                             committed_in_chunk += 1
                             continue
@@ -1126,6 +1138,12 @@ class MediaIndexer:
                 misses.append((raw, path, raw_bytes, digest, size, mtime_ns))
         return hits, misses, errors
 
+    def _pipeline_sig(self, kind: str) -> str:
+        """Freshness signature beyond size and mtime: the audio pipeline for audio and video."""
+        if kind in ("audio", "video"):
+            return audio_pipeline_signature(self.audio_options)
+        return ""
+
     def _commit_indexed_file(
         self,
         *,
@@ -1210,6 +1228,7 @@ class MediaIndexer:
             model_id=self.backend.model_id,
             representation=self.backend.representation,
             validate_before_write=_validate_snapshot,
+            pipeline_sig=self._pipeline_sig(kind),
         )
 
     def _persist_one_file(
@@ -1476,7 +1495,9 @@ class MediaIndexer:
             # Native video segments are scored with the video-target query (OmniEVIE encodes
             # a different query prefix for video candidates); everything else uses the
             # general query.
-            is_visual_video = {row.unit_id: "#vseg=" in row.unit_id for row in mv_rows}
+            is_visual_video = {
+                row.unit_id: bool(_VISUAL_VIDEO_UNIT.search(row.unit_id)) for row in mv_rows
+            }
             targets = ["general"] + (["video"] if any(is_visual_video.values()) else [])
 
             async with self.gpu.inference_slot(device) as chosen:

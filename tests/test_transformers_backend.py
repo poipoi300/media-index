@@ -1271,3 +1271,23 @@ def test_siglip_has_no_native_video(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ProtocolError) as exc_info:
         backend.encode_video_frames([Image.new("RGB", (8, 8))], duration_sec=1.0)
     assert exc_info.value.code == "unsupported_modality"
+
+
+def test_qwen3_vl_native_video_pairs_a_lone_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_torch = _make_fake_torch(cuda_available=False)
+    monkeypatch.setattr(
+        "media_index.transformers_backend._require_torch_and_transformers",
+        lambda: (fake_torch, SimpleNamespace()),
+    )
+    proc = _FakeQwen3VLVideoProcessor()
+    backend = TransformersLayoutBackend(
+        model_id="Qwen/Qwen3-VL-Embedding-2B",
+        dim=8,
+        allow_gpu=False,
+        model_factory=lambda _dev, _dt: _FakeQwen3VLModel(),
+        processor_factory=lambda: proc,
+    )
+    backend.encode_video_frames([Image.new("RGB", (32, 32))], duration_sec=0.5)
+    (call,) = proc.calls
+    assert call["videos"][0].shape[0] == 2
+    assert call["video_metadata"][0]["frames_indices"] == [0, 1]

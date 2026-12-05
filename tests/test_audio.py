@@ -176,3 +176,30 @@ def test_real_ffmpeg_mp4_extracts_both_video_frames_and_soundtrack(tmp_path: Pat
     empty = compute_deterministic_features(np.zeros(0, dtype=np.float32))
     assert empty.loudness_label == "silent"
     assert empty.pauses_sec == ()
+
+
+def test_whisper_adapter_loads_one_model_under_concurrent_first_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from media_index.audio import FasterWhisperAsrBackend
+
+    built: list[object] = []
+
+    class _SlowWhisper:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            time.sleep(0.05)
+            built.append(self)
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=_SlowWhisper))
+    asr = FasterWhisperAsrBackend("small")
+    threads = [threading.Thread(target=asr._ensure_loaded) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(built) == 1

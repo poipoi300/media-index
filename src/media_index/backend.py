@@ -21,7 +21,7 @@ from media_index.transformers_backend import (
     transformers_available,
 )
 
-BackendKind = Literal["transformers", "stub", "omnievie", "omnievie-hybrid"]
+BackendKind = Literal["transformers", "stub"]
 
 
 class EmbeddingBackend(Protocol):
@@ -292,30 +292,6 @@ def create_backend(
             device_index=device_index,
             local_files_only=local_files_only,
         )
-    if kind in ("omnievie", "omnievie-hybrid"):
-        # Imported lazily: both modules import this one.
-        from media_index.omnievie_backend import DEFAULT_OMNIEVIE_MODEL_ID, OmniEVIE4BBackend
-
-        retrieval = OmniEVIE4BBackend(
-            model_id=model_id or DEFAULT_OMNIEVIE_MODEL_ID,
-            allow_gpu=allow_gpu,
-            **({"peak_vram_mib": peak_vram_mib} if peak_vram_mib is not None else {}),
-        )
-        if kind == "omnievie":
-            return retrieval
-        from media_index.multimodal_backends import HybridLayoutRetrievalBackend
-
-        # OmniEVIE for search and localization, a single-vector model for the PCA layout.
-        layout = TransformersLayoutBackend(
-            model_id=DEFAULT_LAYOUT_MODEL_ID,
-            gpu_dtype=gpu_dtype,
-            cpu_dtype=cpu_dtype,
-            batch_size=batch_size,
-            allow_gpu=allow_gpu,
-            device_index=device_index,
-            local_files_only=local_files_only,
-        )
-        return HybridLayoutRetrievalBackend(retrieval_backend=retrieval, layout_backend=layout)
     raise ValueError(f"Unsupported backend kind: {kind!r}")
 
 

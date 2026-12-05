@@ -8,6 +8,7 @@ import json
 import math
 import shutil
 import subprocess
+import threading
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -197,14 +198,16 @@ class FasterWhisperAsrBackend:
         self.device = device
         self.compute_type = compute_type
         self._model: Any = None
+        self._load_lock = threading.Lock()
 
     def _ensure_loaded(self) -> Any:
-        if self._model is None:
-            from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+        with self._load_lock:  # concurrent index requests must not load two models
+            if self._model is None:
+                from faster_whisper import WhisperModel  # type: ignore[import-not-found]
 
-            self._model = WhisperModel(
-                self.model_size, device=self.device, compute_type=self.compute_type
-            )
+                self._model = WhisperModel(
+                    self.model_size, device=self.device, compute_type=self.compute_type
+                )
         return self._model
 
     def transcribe(self, samples_16k: np.ndarray, sample_rate: int = 16000) -> AsrResult:
@@ -285,6 +288,33 @@ class AudioPipelineOptions:
     asr: AsrBackend | None = None
     captioner: AudioCaptioner | None = None
     captioner_vram_budget_mib: int = 0
+
+
+def audio_pipeline_signature(options: AudioPipelineOptions) -> str:
+    """Configuration that shapes audio window documents, for incremental freshness checks.
+
+    Enabling ASR or switching the captioner changes this, so unchanged audio and video files
+    are re-described instead of keeping their old documents.
+    """
+    asr = options.asr
+    asr_part = (
+        "none"
+        if asr is None
+        else ":".join(
+            [type(asr).__name__]
+            + [
+                str(getattr(asr, attr))
+                for attr in ("model_size", "device", "compute_type")
+                if hasattr(asr, attr)
+            ]
+        )
+    )
+    cap = options.captioner
+    cap_part = type(cap).__name__ if cap is not None else "DeterministicAcousticCaptioner"
+    return (
+        f"audio-v1;asr={asr_part};captioner={cap_part};"
+        f"window={options.window_sec}/{options.hop_sec};pause={options.min_pause_sec}"
+    )
 
 
 def _resample_linear(samples: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:

@@ -185,7 +185,8 @@ class OmniEVIE4BBackend:
         suffix = prompts.AUG_TOKEN * prompts.AUG_COUNT
         full = [(t if t and t.strip() else " ") + suffix for t in texts]
         tokenizer = model.processor.tokenizer
-        lengths = [len(ids) for ids in tokenizer(full)["input_ids"]]
+        with self._lock:  # the fast tokenizer's padding state is shared
+            lengths = [len(ids) for ids in tokenizer(full)["input_ids"]]
         out: list[np.ndarray | None] = [None] * len(full)
         for batch in _length_sorted_batches(
             lengths, max_batch_size=self._max_batch_size, max_batch_tokens=self._max_batch_tokens
@@ -261,7 +262,8 @@ class OmniEVIE4BBackend:
 
         windows_per_doc: list[list[str]] = []
         for text in texts:
-            chunks = media.chunk_text(text, model.tokenizer)
+            with self._lock:  # shares the tokenizer with the padded batches
+                chunks = media.chunk_text(text, model.tokenizer)
             windows_per_doc.append(
                 [
                     " ".join(chunks[i : i + TEXT_WINDOW_CHUNKS])

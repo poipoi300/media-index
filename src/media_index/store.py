@@ -129,6 +129,7 @@ class IndexedFileMeta:
     mtime_ns: int
     file_sha256: str
     layout_space_id: str
+    pipeline_sig: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +142,7 @@ class FailedFileMeta:
     mtime_ns: int
     layout_space_id: str
     error: str
+    pipeline_sig: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,6 +307,7 @@ class MediaIndexStore:
                         dim INTEGER NOT NULL,
                         vector_blob BLOB NOT NULL,
                         updated_at REAL NOT NULL,
+                        pipeline_sig TEXT NOT NULL DEFAULT '',
                         PRIMARY KEY (path, layout_space_id),
                         FOREIGN KEY (path) REFERENCES files(path) ON DELETE CASCADE
                     )
@@ -332,6 +335,7 @@ class MediaIndexStore:
                         source_mtime_ns INTEGER NOT NULL,
                         error TEXT NOT NULL,
                         failed_at REAL NOT NULL,
+                        pipeline_sig TEXT NOT NULL DEFAULT '',
                         PRIMARY KEY (path, layout_space_id)
                     )
                     """
@@ -404,6 +408,7 @@ class MediaIndexStore:
                 )
                 self._migrate_folders_columns()
                 self._migrate_files_casefold_columns()
+                self._migrate_pipeline_sig_columns()
                 self._conn.execute("CREATE INDEX IF NOT EXISTS idx_files_root ON files(root_path)")
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_files_name_cf ON files(filename_cf)"
@@ -449,6 +454,18 @@ class MediaIndexStore:
             self._conn.execute(
                 "ALTER TABLE folders ADD COLUMN deepseek_ocr INTEGER NOT NULL DEFAULT 0"
             )
+
+    def _migrate_pipeline_sig_columns(self) -> None:
+        """Add the pipeline signature to legacy freshness tables (empty: rebuilt on change)."""
+        for table in ("file_vectors", "file_failures"):
+            cols = {
+                str(row["name"])
+                for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if "pipeline_sig" not in cols:
+                self._conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN pipeline_sig TEXT NOT NULL DEFAULT ''"
+                )
 
     def _migrate_files_casefold_columns(self) -> None:
         """Add and backfill Unicode casefolded filename/stem columns on legacy databases."""
@@ -583,7 +600,8 @@ class MediaIndexStore:
         """Fetch per-layout incremental-indexing metadata for a path."""
         row = self._conn.execute(
             """
-            SELECT path, source_size, source_mtime_ns, source_sha256, layout_space_id
+            SELECT path, source_size, source_mtime_ns, source_sha256, layout_space_id,
+                pipeline_sig
             FROM file_vectors
             WHERE path = ? AND layout_space_id = ?
             """,
@@ -597,13 +615,15 @@ class MediaIndexStore:
             mtime_ns=int(row["source_mtime_ns"]),
             file_sha256=str(row["source_sha256"]),
             layout_space_id=str(row["layout_space_id"]),
+            pipeline_sig=str(row["pipeline_sig"]),
         )
 
     def get_file_failure(self, path: str, layout_space_id: str) -> FailedFileMeta | None:
         """Fetch a recorded indexing failure for a path and layout space."""
         row = self._conn.execute(
             """
-            SELECT path, root_path, source_size, source_mtime_ns, layout_space_id, error
+            SELECT path, root_path, source_size, source_mtime_ns, layout_space_id, error,
+                pipeline_sig
             FROM file_failures
             WHERE path = ? AND layout_space_id = ?
             """,
@@ -618,6 +638,7 @@ class MediaIndexStore:
             mtime_ns=int(row["source_mtime_ns"]),
             layout_space_id=str(row["layout_space_id"]),
             error=str(row["error"]),
+            pipeline_sig=str(row["pipeline_sig"]),
         )
 
     def record_file_failure(
@@ -629,6 +650,7 @@ class MediaIndexStore:
         mtime_ns: int,
         layout_space_id: str,
         error: str,
+        pipeline_sig: str = "",
     ) -> None:
         """Persist a per-snapshot indexing failure so incremental batches advance past it."""
         with self._conn:
@@ -636,17 +658,27 @@ class MediaIndexStore:
                 """
                 INSERT INTO file_failures (
                     path, root_path, layout_space_id, source_size, source_mtime_ns,
-                    error, failed_at
+                    error, failed_at, pipeline_sig
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(path, layout_space_id) DO UPDATE SET
                     root_path = excluded.root_path,
                     source_size = excluded.source_size,
                     source_mtime_ns = excluded.source_mtime_ns,
                     error = excluded.error,
-                    failed_at = excluded.failed_at
+                    failed_at = excluded.failed_at,
+                    pipeline_sig = excluded.pipeline_sig
                 """,
-                (path, root_path, layout_space_id, size, mtime_ns, error, time.time()),
+                (
+                    path,
+                    root_path,
+                    layout_space_id,
+                    size,
+                    mtime_ns,
+                    error,
+                    time.time(),
+                    pipeline_sig,
+                ),
             )
 
     def list_file_failures(self, layout_space_id: str | None = None) -> dict[str, str]:
@@ -715,6 +747,7 @@ class MediaIndexStore:
         model_id: str = "",
         representation: str = "single_vector",
         validate_before_write: Callable[[], bool] | None = None,
+        pipeline_sig: str = "",
     ) -> bool:
         """Atomically validate and persist one file record, its layout vector, units, and FTS5.
 
@@ -789,16 +822,17 @@ class MediaIndexStore:
                     """
                     INSERT INTO file_vectors (
                         path, layout_space_id, source_size, source_mtime_ns,
-                        source_sha256, dim, vector_blob, updated_at
+                        source_sha256, dim, vector_blob, updated_at, pipeline_sig
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(path, layout_space_id) DO UPDATE SET
                         source_size = excluded.source_size,
                         source_mtime_ns = excluded.source_mtime_ns,
                         source_sha256 = excluded.source_sha256,
                         dim = excluded.dim,
                         vector_blob = excluded.vector_blob,
-                        updated_at = excluded.updated_at
+                        updated_at = excluded.updated_at,
+                        pipeline_sig = excluded.pipeline_sig
                     """,
                     (
                         path,
@@ -809,6 +843,7 @@ class MediaIndexStore:
                         int(vec_f32.shape[0]),
                         blob,
                         now,
+                        pipeline_sig,
                     ),
                 )
                 self._conn.execute("DELETE FROM fts_files WHERE path = ?", (path,))
