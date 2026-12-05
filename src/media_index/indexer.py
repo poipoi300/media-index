@@ -35,7 +35,14 @@ from media_index.multivector import (
     ThreeStageMultiVectorIndex,
     l2_normalize_rows,
 )
-from media_index.protocol import DeviceRequest, DeviceUsed, PoolMode, SearchHit, SearchMode
+from media_index.protocol import (
+    DeviceRequest,
+    DeviceUsed,
+    PoolMode,
+    ProtocolError,
+    SearchHit,
+    SearchMode,
+)
 from media_index.store import (
     MediaIndexStore,
     UnitRecord,
@@ -1037,6 +1044,12 @@ class MediaIndexer:
                                     audio_units=pre_audio,
                                 )
                         except Exception as exc:
+                            if isinstance(exc, ProtocolError) and exc.code == "gpu_yield_blocked":
+                                # A yield lease arrived while CPU audio work ran: pause and
+                                # requeue this file instead of recording a failure.
+                                self._state.state = "paused"
+                                paused_mid_run = True
+                                break
                             err_msg = str(exc)
                             errors[path_str] = err_msg
                             self.store.record_file_failure(

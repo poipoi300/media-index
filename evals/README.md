@@ -191,6 +191,25 @@ builds public stand-ins (seed `20261204`):
 - 300 Clotho clips, for sound descriptions;
 - 200 LibriSpeech test-clean utterances, for ASR.
 
+`build` reads these from `~/.cache/media-index/evals/public/` (`P` below):
+
+```sh
+P=~/.cache/media-index/evals/public
+hf download --repo-type dataset myleslinder/crema-d data/crema_d.tar.gz --local-dir $P/crema-d
+curl -sSfL -o ravdess.zip \
+  "https://zenodo.org/records/1188976/files/Audio_Speech_Actors_01-24.zip?download=1"
+unzip -q ravdess.zip -d $P/ravdess-audio/speech
+hf download --repo-type dataset mteb/Clotho \
+  data/test-00000-of-00005.parquet data/test-00001-of-00005.parquet --local-dir $P/clotho
+mkdir -p $P/clotho-csv && curl -sSfL -o $P/clotho-csv/clotho_captions_validation.csv \
+  "https://zenodo.org/records/4783391/files/clotho_captions_validation.csv?download=1"
+hf download --repo-type dataset openslr/librispeech_asr all/test.clean/0000.parquet \
+  --local-dir $P/librispeech
+```
+
+The Clotho clips are drawn from the first two parquet shards (418 clips), and their
+captions come from the official v2.1 validation CSV (SHA-256 `fb036550…dfdbb88`).
+
 Captioners:
 
 - `MOSS-Audio-4B/8B-Instruct`, with the GitHub code at `66326e6` plus a 31-line

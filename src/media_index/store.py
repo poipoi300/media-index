@@ -848,14 +848,27 @@ class MediaIndexStore:
                 )
                 if pipeline_sig:
                     # Units and FTS rows are shared by path across layouts, so another
-                    # layout's record for an older audio pipeline no longer matches them.
-                    self._conn.execute(
-                        """
-                        UPDATE file_vectors SET pipeline_sig = 'stale'
-                        WHERE path = ? AND layout_space_id != ? AND pipeline_sig != ?
-                        """,
-                        (path, layout_space_id, pipeline_sig),
-                    )
+                    # layout's vectors for an older audio pipeline no longer match them. Drop
+                    # them: that layout re-indexes the file and serves nothing stale meanwhile.
+                    stale = [
+                        str(row["layout_space_id"])
+                        for row in self._conn.execute(
+                            """
+                            SELECT layout_space_id FROM file_vectors
+                            WHERE path = ? AND layout_space_id != ? AND pipeline_sig != ?
+                            """,
+                            (path, layout_space_id, pipeline_sig),
+                        ).fetchall()
+                    ]
+                    for other in stale:
+                        self._conn.execute(
+                            "DELETE FROM unit_vectors WHERE path = ? AND layout_space_id = ?",
+                            (path, other),
+                        )
+                        self._conn.execute(
+                            "DELETE FROM file_vectors WHERE path = ? AND layout_space_id = ?",
+                            (path, other),
+                        )
                 self._conn.execute("DELETE FROM fts_files WHERE path = ?", (path,))
                 self._conn.execute(
                     "INSERT INTO fts_files (path, filename, stem) VALUES (?, ?, ?)",

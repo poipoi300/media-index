@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
 import tempfile
 import wave
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -24,7 +25,7 @@ from media_index.backend import StubImageBackend
 from media_index.client import AsyncMediaIndexClient
 from media_index.gpu_manager import GpuResourceManager
 from media_index.indexer import MediaIndexer
-from media_index.protocol import DeviceUsed, PoolMode
+from media_index.protocol import DeviceRequest, DeviceUsed, PoolMode, ProtocolError
 from media_index.server import MediaIndexServer
 from media_index.store import MediaIndexStore
 
@@ -442,6 +443,11 @@ async def test_audio_change_under_one_layout_restales_the_others(tmp_path: Path)
         assert (await _indexer(a, asr).index_folders([str(root)]))["indexed"] == 1
         plain = AudioPipelineOptions()
         assert (await _indexer(b, plain).index_folders([str(root)]))["indexed"] == 1
+        # Layout A's vectors described the transcript that B's pass replaced: gone, not stale.
+        layout_a = a.layout_space_id("mean")
+        assert store.get_file_meta(str(root / "note.wav"), layout_a) is None
+        assert not store.load_unit_vectors(layout_space_id=layout_a)
+        assert not (await _indexer(a, asr).search(query="note", mode="semantic"))["hits"]
         assert (await _indexer(a, asr).index_folders([str(root)]))["indexed"] == 1
         hits = await _indexer(a, asr).search(query="hello", mode="fts")
         assert hits["hits"] and hits["hits"][0]["path"] == str(root / "note.wav")
@@ -490,5 +496,49 @@ async def test_cpu_audio_description_runs_outside_the_gpu_slot(tmp_path: Path) -
     try:
         assert (await indexer.index_folders([str(root)], device="gpu"))["indexed"] == 1
         assert cap.held and max(cap.held) == 0
+    finally:
+        store.close()
+
+
+class _LeaseArrivesGpu(GpuResourceManager):
+    """The first GPU slot request finds a yield lease, as if one arrived during CPU work."""
+
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self.blocked_once = False
+
+    @contextlib.asynccontextmanager
+    async def inference_slot(self, requested: DeviceRequest) -> AsyncIterator[DeviceUsed]:
+        if not self.blocked_once:
+            self.blocked_once = True
+            raise ProtocolError("gpu_yield_blocked", "GPU is reserved by an active lease")
+        async with super().inference_slot(requested) as chosen:
+            yield chosen
+
+
+@pytest.mark.asyncio
+async def test_lease_during_cpu_audio_work_pauses_instead_of_failing(tmp_path: Path) -> None:
+    root = tmp_path / "media"
+    root.mkdir()
+    t = np.arange(16000 * 2) / 16000
+    _write_wav(root / "note.wav", (0.2 * np.sin(2 * np.pi * 440 * t)).astype(np.float32))
+    store = MediaIndexStore(tmp_path / "index.db")
+    backend = StubImageBackend(dim=32, peak_vram_mib=1024, simulate_gpu=True)
+    gpu = _LeaseArrivesGpu(
+        peak_vram_mib=backend.peak_vram_mib,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: backend.gpu_resident,
+        supports_gpu=True,
+        vram_probe=_PlentyOfVram(),
+    )
+    indexer = MediaIndexer(store=store, backend=backend, gpu=gpu)
+    try:
+        first = await indexer.index_folders([str(root)], device="gpu")
+        assert first["indexed"] == 0 and not first.get("errors"), first
+        assert (
+            store.get_file_failure(str(root / "note.wav"), backend.layout_space_id("mean")) is None
+        )
+        second = await indexer.index_folders([str(root)], device="gpu")
+        assert second["indexed"] == 1, second
     finally:
         store.close()
