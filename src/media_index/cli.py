@@ -10,6 +10,7 @@ import signal
 import sys
 from pathlib import Path
 
+from media_index.audio import AsrBackend, AudioPipelineOptions, FasterWhisperAsrBackend
 from media_index.backend import (
     DEFAULT_LAYOUT_MODEL_ID,
     BackendKind,
@@ -47,6 +48,30 @@ def _resolve_model_id(cli_value: str | None) -> str | None:
     return cleaned or None
 
 
+def _resolve_asr(
+    cli_value: str | None, device_value: str | None, *, allow_gpu: bool
+) -> AsrBackend | None:
+    """faster-whisper ASR from ``--asr``/``MEDIA_INDEX_ASR`` (a model size, or ``none``).
+
+    Off by default: a GPU Whisper model is not counted in the embedding backend's VRAM
+    admission budget, so enabling it is the operator's call.
+    """
+    raw = cli_value if cli_value is not None else os.environ.get("MEDIA_INDEX_ASR", "")
+    model = raw.strip()
+    if not model or model.lower() == "none":
+        return None
+    dev_raw = (
+        device_value if device_value is not None else os.environ.get("MEDIA_INDEX_ASR_DEVICE", "")
+    )
+    device = dev_raw.strip().lower() or "cpu"
+    if device not in ("cpu", "cuda"):
+        raise ValueError(f"Invalid ASR device {dev_raw!r}: expected 'cpu' or 'cuda'.")
+    if device == "cuda" and not allow_gpu:
+        raise ValueError("ASR device 'cuda' conflicts with --cpu-only.")
+    compute_type = "float16" if device == "cuda" else "int8"
+    return FasterWhisperAsrBackend(model, device=device, compute_type=compute_type)
+
+
 def _resolve_peak_vram_mib(cli_value: int | None) -> int | None:
     if cli_value is not None:
         if cli_value < 0:
@@ -73,6 +98,7 @@ def _build_runtime(
     model_id: str | None = None,
     peak_vram_mib: int | None = None,
     allow_gpu: bool = True,
+    asr: AsrBackend | None = None,
 ) -> tuple[MediaIndexStore, MediaIndexer]:
     backend = create_backend(
         backend_kind,
@@ -87,7 +113,9 @@ def _build_runtime(
         is_gpu_resident=lambda: backend.gpu_resident,
         supports_gpu=backend.supports_gpu,
     )
-    indexer = MediaIndexer(store=store, backend=backend, gpu=gpu)
+    indexer = MediaIndexer(
+        store=store, backend=backend, gpu=gpu, audio_options=AudioPipelineOptions(asr=asr)
+    )
     return store, indexer
 
 
@@ -142,6 +170,19 @@ def _add_backend_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Disable CUDA and run the layout backend strictly on CPU",
     )
+    parser.add_argument(
+        "--asr",
+        default=None,
+        help="faster-whisper model for audio transcripts, e.g. 'small' or 'large-v3' "
+        "(default: MEDIA_INDEX_ASR or 'none')",
+    )
+    parser.add_argument(
+        "--asr-device",
+        choices=("cpu", "cuda"),
+        default=None,
+        help="ASR device: cpu runs int8, cuda runs float16 "
+        "(default: MEDIA_INDEX_ASR_DEVICE or cpu)",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -193,6 +234,7 @@ def main(argv: list[str] | None = None) -> int:
             backend_kind = _resolve_backend_kind(args.backend)
             model_id = _resolve_model_id(args.model)
             peak_vram = _resolve_peak_vram_mib(args.peak_vram_mib)
+            asr = _resolve_asr(args.asr, args.asr_device, allow_gpu=not args.cpu_only)
         except ValueError as exc:
             parser.error(str(exc))
 
@@ -203,6 +245,7 @@ def main(argv: list[str] | None = None) -> int:
                 model_id=model_id,
                 peak_vram_mib=peak_vram,
                 allow_gpu=not args.cpu_only,
+                asr=asr,
             )
         except (RuntimeError, ValueError) as exc:
             print(f"media-index: {exc}", file=sys.stderr)
