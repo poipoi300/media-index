@@ -38,6 +38,116 @@ PYTHONPATH=src python evals/image_layout_eval.py --dataset-dir /path/to/labeled-
 - Machine-readable JSON: [`results/image_layout_eval_v1.json`](results/image_layout_eval_v1.json)
 - Summary report: [`results/image_layout_eval_v1.md`](results/image_layout_eval_v1.md)
 
+## GPU environment (RTX 5090, SM 12.0)
+
+Verified on driver 620.73.04 with these versions:
+
+- **Embedding/eval venv:** torch `2.10.0+cu130`, transformers `5.17.0`,
+  sentence-transformers `6.3.0`, flash-attn `2.8.3`
+  (`flash_attn-2.8.3+cu13torch2.10cxx11abiTRUE-cp312` release wheel), omnievie `1.0.0`
+  (`Tencent/OmniEVIE@af99816`), faster-whisper `1.2.1` (ctranslate2 `4.9.2`).
+  `uv sync --extra omnievie` installs everything except flash-attn, whose wheel must match
+  the local torch/CUDA build.
+- **Gated DeltaNet kernels:** flash-linear-attention `0.6.1` needs Triton >= 3.7.1 on
+  Blackwell, and torch 2.10 ships Triton 3.6. With it, batched outputs drift (cosine 0.992
+  vs 0.9996 for the torch path), so the evals block it (`--gdn-kernel torch`) and use
+  transformers' reference implementation. `causal_conv1d` is not installed (torch fallback).
+- **Audio captioner venv:** vLLM `0.34.0` (torch `2.14.0+cu130`, transformers `5.22.2`) in
+  its own environment for Qwen3-Omni-30B-A3B-Captioner AWQ.
+
+## `media-index#2` Live GPU Bakeoff (pre-registered 2026-12-04)
+
+No personal labelled query set exists yet, so selection runs on a reproducible public
+stand-in built by [`public_bakeoff.py`](public_bakeoff.py) (seed `20261204`): one mixed
+corpus of 1000 Flickr30k photos, 2470 ViDoRe V3 computer-science + HR page images, 300
+MSR-VTT clips and 1000 SciFact abstracts, with 100 text queries per kind. Each query is
+ranked against every item of every kind, so cross-modal confusions count.
+
+```sh
+# GPU eval venv: torch cu130, transformers 5.17, sentence-transformers 6.3, flash-attn, omnievie
+python evals/public_bakeoff.py --out ~/.cache/media-index/evals/public-bakeoff-v1
+HF_HUB_OFFLINE=1 python evals/run_bakeoff.py \
+  --dataset ~/.cache/media-index/evals/public-bakeoff-v1/dataset.json \
+  --run-dir ~/.cache/media-index/evals/runs/public-bakeoff-v1
+python evals/run_bakeoff.py --dataset ... --run-dir ... --report evals/results/bakeoff_public_v1
+```
+
+Models run one at a time on the otherwise idle RTX 5090. Representations are checkpointed
+per kind every 120 s, and a rerun resumes from them. Every model gets the same decoded
+inputs: video uses OmniEVIE's keyframe sampler (16 frames per 60 s segment) as a frame list,
+and each model keeps its shipped pixel budget. The Qwen3.5 models (OmniEVIE, WeMM) use
+transformers' torch Gated DeltaNet path (`--gdn-kernel torch`), because
+flash-linear-attention on Triton 3.6 is unsupported on SM 12.0.
+
+**Decision rules, fixed before the full run:**
+
+1. **Retrieval.** The primary metric is macro MRR over the four kinds. Secondary metrics are
+   macro Recall@10 and R@1. The winner is the model with the highest macro MRR whose paired
+   bootstrap 95% CI against OmniEVIE-4B excludes 0 (10,000 resamples of queries, stratified
+   by kind). If no challenger clears that bar, OmniEVIE-4B stays, per the prior decision in
+   `#2`, because it also brings localization and a 64-byte-per-centroid index. A challenger
+   whose CI excludes 0 wins only if its peak indexing VRAM fits the 16 GiB coexistence
+   budget. A per-kind loss larger than 0.05 MRR is reported as a known gap, not used as a veto.
+2. **PCA layout gate (4-way, `evaluate_pca_layout_gate`).** Leave-one-out 5-NN label purity
+   in deterministic 3D PCA, fitted on the whole catalog the way the Spatial Renderer fits it.
+   The variants are OmniEVIE 64D `mu_avg`, OmniEVIE mean-pooled 2048D tokens, MUVERA FDE of
+   OmniEVIE centroids, and WeMM-Embedding-4B. Qwen3-VL-Embedding-2B and Ovis are reported for
+   information only. OmniEVIE alone is used if its best variant is within 0.02 of WeMM
+   (the existing rule). Otherwise the index is hybrid: OmniEVIE for search plus a
+   single-vector layout pass. Paired bootstrap CIs over items are reported next to the point
+   estimate. The gate runs on four label sets with [`pca_gate.py`](pca_gate.py):
+   imagenette2-320 photo classes (the 500 `#6` validation photos and the 500 held-out test
+   photos), the 300 MSR-VTT clips by category, and a 700-item mixed set (100 photos, 100 CS
+   pages, 100 HR pages, 100 abstracts, 300 clips) labelled by source. OmniEVIE alone must pass
+   every set; one failure means a hybrid index.
+3. **Throughput claims.** Use ABBA ordering with at least 5 timed runs per side after
+   warm-up, two-sided Mann-Whitney permutation p-values, and a named limiter. The
+   single-pass files/s in the bakeoff table are descriptive only.
+
+Known limitations: public data stands in for the personal catalog. Ovis-Omni-Embedding-3B
+ships no reference encoder, so its prompt is reconstructed from ms-swift's `*_emb` templates
+(`"Represent the user's input."` system prompt, empty assistant turn, `<|endoftext|>` pooled).
+Video-span localization is not scored, because QVHighlights is gated.
+
+## `media-index#3` Live GPU Audio Bakeoff (pre-registered 2026-12-04)
+
+There are no personal labelled recordings yet, so [`audio_bakeoff.py`](audio_bakeoff.py)
+builds public stand-ins (seed `20261204`):
+
+- 240 CREMA-D clips (6 emotions × 2 sexes × 20) and 192 RAVDESS speech clips
+  (8 emotions × 2 sexes × 12), for gender and emotion;
+- 300 Clotho clips, for sound descriptions;
+- 200 LibriSpeech test-clean utterances, for ASR.
+
+Captioners:
+
+- `MOSS-Audio-4B/8B-Instruct`, with the GitHub code at `66326e6` plus a 31-line
+  transformers-5 patch, greedy decoding and one fixed English instruction;
+- `Qwen3-Omni-30B-A3B-Captioner` AWQ through vLLM ([`audio_captioner_vllm.py`](audio_captioner_vllm.py)),
+  audio only, with its shipped sampling and a fixed seed;
+- the ParaSpeechCLAP-Combined zero-shot tagger (ParaSpeechCaps released no captioner);
+- the existing deterministic acoustic caption, as the floor.
+
+**Decision rules, fixed before any caption was generated:**
+
+1. **Attributes (primary).** For each dataset, average gender balanced accuracy and emotion
+   balanced accuracy, then average the two datasets. Free text is scored by the first gender
+   word and the first non-negated emotion word ([`audio_lexicon.py`](audio_lexicon.py),
+   unit-tested). Paired bootstrap CIs over clips are reported against MOSS-Audio-4B.
+2. **Default captioner.** The highest primary score among models whose peak VRAM fits the
+   16 GiB coexistence budget and whose real-time factor on the 15–30 s Clotho clips is
+   ≤ 0.25. A model within 0.02 of the best, or whose CI against it includes 0, counts as
+   tied; ties go to higher Clotho MRR, then lower VRAM. A model over budget can only be an
+   opt-in separate pass. Clotho MRR (OmniEVIE over each captioner's window document) is
+   the sound-description check.
+3. **Native audio cross-check (`#2`).** Ovis-Omni-Embedding-3B embeds the Clotho audio
+   directly and runs against the same queries. If it beats the best text pipeline and its
+   CI excludes 0, a native-audio path goes to a follow-up issue. It does not replace the
+   transcript and description path, which FTS5 and pause search need.
+4. **ASR.** faster-whisper `large-v3` (CUDA fp16) against the current `small` CPU int8
+   default, compared on WER, RTF, and the share of word timestamps that are monotonic and
+   in range. The GPU default switches only if it is better on WER.
+
 ## Extending for `media-index#2` (Full 4-Modality Bakeoff)
 
 `#2` plugs multi-vector and 4-modality encoders (`tencent/OmniEVIE-4B` in 64D
