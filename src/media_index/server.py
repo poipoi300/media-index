@@ -369,7 +369,13 @@ class MediaIndexServer:
 
         if cmd == "estimate":
             roots = validate_str_list(req.get("roots", MISSING), "roots", allow_empty=False)
-            excludes = validate_str_list(req.get("excludes", []), "excludes")
+            # Absent: each folder keeps its registered (or inherited) exclusions.
+            raw_excludes = req.get("excludes", MISSING)
+            kept_excludes = (
+                None
+                if raw_excludes is MISSING or raw_excludes is None
+                else validate_str_list(raw_excludes, "excludes")
+            )
             raw_code = req.get("include_code", MISSING)
             est_include_code: bool | None = (
                 None
@@ -377,12 +383,18 @@ class MediaIndexServer:
                 else validate_bool(raw_code, "include_code")
             )
             return await self.indexer.estimate(
-                roots, excludes=excludes, include_code=est_include_code
+                roots, excludes=kept_excludes, include_code=est_include_code
             )
 
         if cmd == "index_folders":
             roots = validate_str_list(req.get("roots", MISSING), "roots", allow_empty=False)
-            excludes = validate_str_list(req.get("excludes", []), "excludes")
+            # Absent: each folder keeps its registered (or inherited) exclusions.
+            raw_excludes = req.get("excludes", MISSING)
+            kept_excludes = (
+                None
+                if raw_excludes is MISSING or raw_excludes is None
+                else validate_str_list(raw_excludes, "excludes")
+            )
             raw_steps = req.get("steps", MISSING)
             steps = (
                 None
@@ -402,7 +414,7 @@ class MediaIndexServer:
             )
             return await self.indexer.index_folders(
                 roots,
-                excludes=excludes,
+                excludes=kept_excludes,
                 steps=steps,
                 batch_size=batch_size,
                 pool=pool,

@@ -167,6 +167,15 @@ class FolderConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class RootSnapshot:
+    """A root's indexed files (path to ``indexed_at``) and failure records ((path, layout) to
+    ``failed_at``) at one moment."""
+
+    files: dict[str, float]
+    failures: dict[tuple[str, str], float]
+
+
+@dataclass(frozen=True, slots=True)
 class UnitRecord:
     """One searchable file unit (page, stretch, audio window, video segment, or image OCR)."""
 
@@ -1013,31 +1022,51 @@ class MediaIndexStore:
             self._conn.isolation_level = prev_isolation
         return True
 
-    def prune_missing_under_root(self, root_path: str, live_paths: set[str]) -> int:
-        """Delete files and stale failure records under root_path no longer on disk."""
-        rows = self._conn.execute(
-            "SELECT path FROM files WHERE root_path = ?", (root_path,)
+    def root_snapshot(self, root_path: str) -> RootSnapshot:
+        """What is indexed or recorded as failed under ``root_path`` now, for a later prune."""
+        files = self._conn.execute(
+            "SELECT path, indexed_at FROM files WHERE root_path = ?", (root_path,)
         ).fetchall()
-        stale = [str(row["path"]) for row in rows if str(row["path"]) not in live_paths]
-        fail_rows = self._conn.execute(
-            "SELECT DISTINCT path FROM file_failures WHERE root_path = ?", (root_path,)
+        failures = self._conn.execute(
+            "SELECT path, layout_space_id, failed_at FROM file_failures WHERE root_path = ?",
+            (root_path,),
         ).fetchall()
-        stale_failures = [
-            str(row["path"]) for row in fail_rows if str(row["path"]) not in live_paths
-        ]
-        if not stale and not stale_failures:
-            return 0
+        return RootSnapshot(
+            files={str(row["path"]): float(row["indexed_at"]) for row in files},
+            failures={
+                (str(row["path"]), str(row["layout_space_id"])): float(row["failed_at"])
+                for row in failures
+            },
+        )
+
+    def prune_unchanged(
+        self,
+        root_path: str,
+        files: Sequence[tuple[str, float]],
+        failures: Sequence[tuple[tuple[str, str], float]],
+    ) -> int:
+        """Forget ``files`` and ``failures`` under ``root_path``, each only while unchanged since
+        its snapshot (``indexed_at``/``failed_at``). Returns the files forgotten."""
+        pruned = 0
         with self._conn:
-            for path in stale:
-                self._conn.execute("DELETE FROM fts_units WHERE path = ?", (path,))
-                self._conn.execute("DELETE FROM fts_files WHERE path = ?", (path,))
-                self._conn.execute("DELETE FROM files WHERE path = ?", (path,))
-            for path in stale_failures:
-                self._conn.execute(
-                    "DELETE FROM file_failures WHERE root_path = ? AND path = ?",
-                    (root_path, path),
+            for path, indexed_at in files:
+                cur = self._conn.execute(
+                    "DELETE FROM files WHERE path = ? AND root_path = ? AND indexed_at = ?",
+                    (path, root_path, indexed_at),
                 )
-        return len(stale)
+                if cur.rowcount:
+                    self._conn.execute("DELETE FROM fts_units WHERE path = ?", (path,))
+                    self._conn.execute("DELETE FROM fts_files WHERE path = ?", (path,))
+                    pruned += 1
+            for (path, layout), failed_at in failures:
+                self._conn.execute(
+                    """
+                    DELETE FROM file_failures
+                    WHERE root_path = ? AND path = ? AND layout_space_id = ? AND failed_at = ?
+                    """,
+                    (root_path, path, layout, failed_at),
+                )
+        return pruned
 
     def count_indexed_files(self) -> int:
         """Count permanently indexed files."""

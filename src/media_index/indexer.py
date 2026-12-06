@@ -8,8 +8,8 @@ import json
 import os
 import re
 import stat
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +44,7 @@ from media_index.protocol import (
 )
 from media_index.store import (
     MediaIndexStore,
+    RootSnapshot,
     UnitRecord,
     classify_file_kind,
     is_skipped_dir,
@@ -54,6 +55,8 @@ ESTIMATED_SECONDS_PER_IMAGE = 0.04
 # Files checked against the index between yields to the event loop, so a large folder's
 # checks never hold up searches for long.
 _YIELD_EVERY = 1000
+#: Stale rows forgotten per batch, between which the event loop serves requests.
+_PRUNE_BATCH = 500
 ESTIMATED_SECONDS_BY_KIND: dict[str, float] = {
     "image": 0.04,
     "pdf": 0.25,
@@ -128,23 +131,39 @@ class IndexingState:
 
 @dataclass(slots=True)
 class _RunProgress:
-    """One ``index_folders`` run's work: the files it found to index and those it has done."""
+    """One ``index_folders`` request's work: the files it found to index and those it has done.
+
+    It is ``scanning``, with nothing found yet, until its folders have been walked.
+    """
 
     roots: tuple[str, ...]
-    total_files: int
-    total_bytes: int
+    scanning: bool = True
+    total_files: int = 0
+    total_bytes: int = 0
     done_files: int = 0
     done_bytes: int = 0
+    #: Each file still to end, by path, at the size discovery found.
+    left: dict[str, int] = field(default_factory=dict)
 
-    def advance(self, size: int) -> None:
-        """A file ended, indexed or failed."""
-        self.done_files += 1
-        self.done_bytes += size
+    def found(self, files: Iterable[tuple[str, int]]) -> None:
+        """The walk ended with ``files`` to index: ``(path, size)``."""
+        self.left = dict(files)
+        self.total_files = len(self.left)
+        self.total_bytes = sum(self.left.values())
+        self.scanning = False
+
+    def advance(self, path: str) -> None:
+        """``path`` ended, indexed or failed: it counts at its discovered size, once."""
+        size = self.left.pop(path, None)
+        if size is not None:
+            self.done_files += 1
+            self.done_bytes += size
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "roots": list(self.roots),
             "state": "running",
+            "scanning": self.scanning,
             "total_files": self.total_files,
             "total_bytes": self.total_bytes,
             "done_files": self.done_files,
@@ -157,7 +176,8 @@ class _PausedIndexJob:
     """Parameters of an indexing run paused before completion."""
 
     roots: tuple[str, ...]
-    excludes: tuple[str, ...]
+    #: ``None`` keeps each folder's registered (or inherited) exclusions.
+    excludes: tuple[str, ...] | None
     steps: int | None
     batch_size: int
     pool: PoolMode
@@ -261,6 +281,20 @@ def _discover_images_anchored(
         if kind == "image" and is_supported_image(abs_p)
     ]
     return images, complete
+
+
+def _walk_anchored(
+    resolved_root: Path,
+    root_fd: int,
+    excludes: Sequence[str],
+    *,
+    include_code: bool,
+) -> tuple[list[tuple[Path, Path, str, int, int]], set[str], bool]:
+    """:func:`_discover_files_anchored`, with the set of paths it found, built off the loop."""
+    found, complete = _discover_files_anchored(
+        resolved_root, root_fd, excludes=excludes, include_code=include_code
+    )
+    return found, {str(abs_path) for abs_path, _, _, _, _ in found}, complete
 
 
 def _discover_with_stats(
@@ -371,8 +405,14 @@ class MediaIndexer:
         }
 
     def remove_root(self, root: str) -> dict[str, Any]:
-        """Remove a folder root and delete all its indexed files, units, and vectors."""
+        """Remove a folder root and delete all its indexed files, units, and vectors.
+
+        Refused while a request indexes the folder, or one paused would: it would write there
+        again after the removal.
+        """
         resolved = str(Path(root).expanduser().resolve())
+        if self._busy_under(Path(resolved)):
+            raise ProtocolError("busy", f"{resolved} is being indexed; remove it once that ends")
         removed = self.store.remove_folder(resolved)
         return {"root_path": resolved, **removed}
 
@@ -390,6 +430,47 @@ class MediaIndexer:
                 for cfg in configs
             ]
         }
+
+    def _busy_under(self, folder: Path) -> bool:
+        """Whether a running or paused request indexes ``folder``, inside it, or around it."""
+        requested = [root for run in self._runs.values() for root in run.roots]
+        requested += [
+            str(Path(root).expanduser().resolve())
+            for job in self._paused_jobs
+            for root in job.roots
+        ]
+        return any(
+            folder.is_relative_to(root) or Path(root).is_relative_to(folder) for root in requested
+        )
+
+    def _effective_excludes(
+        self, root: Path, excludes: Sequence[str] | None
+    ) -> tuple[str, ...] | None:
+        """The exclusions to index ``root`` with: those given, else those registered for it, else
+        those of the registered folder it lies in (as absolute paths).
+
+        ``None`` when an inherited exclusion covers ``root`` itself: it is not indexed.
+        """
+        if excludes is not None:
+            return tuple(excludes)
+        own = self.store.get_folder_config(str(root))
+        if own is not None:
+            return own.excludes
+        around = [
+            cfg for cfg in self.store.list_folder_configs() if root.is_relative_to(cfg.root_path)
+        ]
+        if not around:
+            return ()
+        nearest = max(around, key=lambda cfg: len(Path(cfg.root_path).parts))
+        base = Path(nearest.root_path)
+        inherited = tuple(str(base / ex) for ex in nearest.excludes)
+        if any(root.is_relative_to(Path(ex).resolve()) for ex in inherited):
+            return None
+        return inherited
+
+    def _idle_state(self) -> str:
+        """The state once no request runs: paused while paused or holding paused work."""
+        return "paused" if self._paused_jobs or not self._pause_event.is_set() else "idle"
 
     def set_control_barrier(self, barrier: Callable[[], Awaitable[None]] | None) -> None:
         """Register an async boundary hook that services pending control RPCs."""
@@ -479,7 +560,7 @@ class MediaIndexer:
     async def estimate(
         self,
         roots: Sequence[str],
-        excludes: Sequence[str] = (),
+        excludes: Sequence[str] | None = None,
         *,
         include_code: bool | None = None,
     ) -> dict[str, Any]:
@@ -503,6 +584,9 @@ class MediaIndexer:
         est_seconds = 0.0
         for raw_root in roots:
             resolved = Path(raw_root).expanduser().resolve()
+            eff_excludes = self._effective_excludes(resolved, excludes)
+            if eff_excludes is None:
+                continue
             cfg = self.store.get_folder_config(str(resolved))
             eff_code = (
                 include_code
@@ -510,8 +594,8 @@ class MediaIndexer:
                 else (cfg.include_code if cfg is not None else False)
             )
             # The walk runs off the event loop so searches keep answering meanwhile.
-            found, _ = await asyncio.to_thread(
-                _discover_with_stats, resolved, excludes, include_code=eff_code
+            found, _ = await _run_in_thread_shielded(
+                _discover_with_stats, resolved, eff_excludes, include_code=eff_code
             )
             for n, (path, _rel, kind, size, mtime_ns) in enumerate(found, start=1):
                 if n % _YIELD_EVERY == 0:
@@ -541,10 +625,8 @@ class MediaIndexer:
         An unchanged file that failed under the same pipeline is not retried.
         """
         expected_sig = self._pipeline_sig(kind)
-        for known in (
-            self.store.get_file_meta(path, layout_id),
-            self.store.get_file_failure(path, layout_id),
-        ):
+        for lookup in (self.store.get_file_meta, self.store.get_file_failure):
+            known = lookup(path, layout_id)
             if (
                 known is not None
                 and known.size == size
@@ -811,7 +893,7 @@ class MediaIndexer:
         self,
         roots: Sequence[str],
         *,
-        excludes: Sequence[str] = (),
+        excludes: Sequence[str] | None = None,
         steps: int | None = None,
         batch_size: int = 32,
         pool: PoolMode | None = None,
@@ -830,7 +912,7 @@ class MediaIndexer:
             self._enqueue_paused_job(
                 _PausedIndexJob(
                     roots=tuple(roots),
-                    excludes=tuple(excludes),
+                    excludes=None if excludes is None else tuple(excludes),
                     steps=max_steps,
                     batch_size=batch_limit,
                     pool=use_pool,
@@ -857,18 +939,25 @@ class MediaIndexer:
         skipped = 0
         pruned = 0
         root_fds: dict[str, int] = {}
-        run_id: int | None = None
+        resolved_roots = [Path(raw_root).expanduser().resolve() for raw_root in roots]
+        # Listed from the start, so a client sees its folders taken in hand while they are walked.
+        run_id = self._next_run
+        self._next_run += 1
+        run = _RunProgress(roots=tuple(dict.fromkeys(str(root) for root in resolved_roots)))
+        self._runs[run_id] = run
 
         try:
-            for raw_root in roots:
-                resolved_root = Path(raw_root).expanduser().resolve()
+            for resolved_root in resolved_roots:
                 root_str = str(resolved_root)
+                eff_excludes = self._effective_excludes(resolved_root, excludes)
+                if eff_excludes is None:
+                    continue
                 if root_str not in root_fds:
                     try:
                         root_fds[root_str] = open_directory_fd(resolved_root)
                     except OSError:
                         continue
-                self.store.upsert_folder(root_str, excludes=excludes, include_code=include_code)
+                self.store.upsert_folder(root_str, excludes=eff_excludes, include_code=include_code)
                 folder_cfg = self.store.get_folder_config(root_str)
                 eff_code = (
                     include_code
@@ -876,17 +965,20 @@ class MediaIndexer:
                     else (folder_cfg.include_code if folder_cfg is not None else False)
                 )
                 eff_deepseek = folder_cfg.deepseek_ocr if folder_cfg is not None else False
-                # The walk runs off the event loop so searches keep answering meanwhile.
-                discovered, scan_complete = await asyncio.to_thread(
-                    _discover_files_anchored,
+                # What is indexed before the walk: only that may be pruned after it, unchanged,
+                # never what an overlapping request indexed meanwhile.
+                known = self.store.root_snapshot(root_str)
+                # The walk runs off the event loop so searches keep answering meanwhile; a
+                # cancelled request still waits for it before closing its descriptor.
+                discovered, live_set, scan_complete = await _run_in_thread_shielded(
+                    _walk_anchored,
                     resolved_root,
                     root_fds[root_str],
-                    excludes=excludes,
+                    eff_excludes,
                     include_code=eff_code,
                 )
                 if scan_complete:
-                    live_set = {str(abs_path) for abs_path, _, _, _, _ in discovered}
-                    pruned += self.store.prune_missing_under_root(root_str, live_set)
+                    pruned += await self._prune_stale(root_str, known, live_set)
                 for n, (file_path, rel_path, kind, st_size, st_mtime_ns) in enumerate(
                     discovered, start=1
                 ):
@@ -902,14 +994,7 @@ class MediaIndexer:
                     )
 
             self._state.total_estimated = skipped + len(pending)
-            run_id = self._next_run
-            self._next_run += 1
-            run = _RunProgress(
-                roots=tuple(root_fds),
-                total_files=len(pending),
-                total_bytes=sum(item[4] for item in pending),
-            )
-            self._runs[run_id] = run
+            run.found((str(item[1]), item[4]) for item in pending)
             indexed = 0
             errors: dict[str, str] = {}
             steps_done = 0
@@ -964,7 +1049,7 @@ class MediaIndexer:
                                 pipeline_sig=self._pipeline_sig(kind),
                             )
                         read_failures += 1
-                        run.advance(st_size)
+                        run.advance(path_str)
                         continue
                     if kind == "image":
                         read_images.append(
@@ -1048,7 +1133,7 @@ class MediaIndexer:
                                 error=err_msg,
                             )
                             committed_in_chunk += 1
-                            run.advance(size)
+                            run.advance(path_str)
                             continue
                         img_opts = (
                             replace(self.document_options, deepseek_ocr_enabled=True)
@@ -1086,7 +1171,7 @@ class MediaIndexer:
                             relative_path=rel_path,
                         )
                         committed_in_chunk += 1
-                        run.advance(size)
+                        run.advance(path_str)
                         if wrote:
                             indexed += 1
                             self._state.processed_in_run += 1
@@ -1135,7 +1220,7 @@ class MediaIndexer:
                             err_msg = str(exc)
                             errors[path_str] = err_msg
                             committed_in_chunk += 1
-                            run.advance(size)
+                            run.advance(path_str)
                             if _is_transient_device_error(exc):
                                 # VRAM is transient, not a property of the file: retry next run.
                                 continue
@@ -1165,7 +1250,7 @@ class MediaIndexer:
                             relative_path=rel_path,
                         )
                         committed_in_chunk += 1
-                        run.advance(size)
+                        run.advance(path_str)
                         if wrote:
                             indexed += 1
                             self._state.processed_in_run += 1
@@ -1184,7 +1269,7 @@ class MediaIndexer:
                 self._enqueue_paused_job(
                     _PausedIndexJob(
                         roots=tuple(roots),
-                        excludes=tuple(excludes),
+                        excludes=None if excludes is None else tuple(excludes),
                         steps=None if max_steps is None else max(1, max_steps - steps_done),
                         batch_size=batch_limit,
                         pool=use_pool,
@@ -1194,8 +1279,9 @@ class MediaIndexer:
                     front=_requeue_front,
                 )
             result_state = "paused" if paused_mid_run else "idle"
-            if not paused_mid_run and self._active_index_runs == 1 and not self._paused_jobs:
-                self._state.state = "idle"
+            if not paused_mid_run and self._active_index_runs == 1:
+                # A pause taken during the walk stands, even with nothing left to index.
+                self._state.state = self._idle_state()
 
             return {
                 "state": result_state,
@@ -1209,13 +1295,24 @@ class MediaIndexer:
                 "errors": errors,
             }
         finally:
-            if run_id is not None:
-                self._runs.pop(run_id, None)
+            self._runs.pop(run_id, None)
             self._active_index_runs = max(0, self._active_index_runs - 1)
             for fd in root_fds.values():
                 os.close(fd)
             if self._active_index_runs == 0 and self._state.state == "running":
-                self._state.state = "paused" if self._paused_jobs else "idle"
+                self._state.state = self._idle_state()
+
+    async def _prune_stale(self, root_str: str, known: RootSnapshot, live: set[str]) -> int:
+        """Forget what ``known`` held under ``root_str`` that the walk no longer found, in
+        batches between which searches answer; a row changed since ``known`` stays."""
+        files = [(path, at) for path, at in known.files.items() if path not in live]
+        failures = [(key, at) for key, at in known.failures.items() if key[0] not in live]
+        pruned = 0
+        for start in range(0, max(len(files), len(failures)), _PRUNE_BATCH):
+            end = start + _PRUNE_BATCH
+            pruned += self.store.prune_unchanged(root_str, files[start:end], failures[start:end])
+            await asyncio.sleep(0)
+        return pruned
 
     def _read_and_check_ephemeral(
         self,
@@ -1762,6 +1859,10 @@ class MediaIndexer:
                 "total_estimated": self._state.total_estimated,
                 "roots": [root for root, _ in folders],
                 "runs": [run.as_dict() for run in self._runs.values()],
+                "queued": [
+                    [str(Path(root).expanduser().resolve()) for root in job.roots]
+                    for job in self._paused_jobs
+                ],
             },
             "gpu": await self.gpu.status_dict(),
             "backend": {
