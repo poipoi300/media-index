@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
+import errno
 import io
 import json
 import os
@@ -175,6 +177,8 @@ class _RunProgress:
 class _PausedIndexJob:
     """Parameters of an indexing run paused before completion."""
 
+    #: Its place in line, from when the request came in: requests run in ticket order.
+    ticket: int
     #: Resolved when the request came in, so a folder later swapped for a link stays put.
     roots: tuple[Path, ...]
     #: ``None`` keeps each folder's registered (or inherited) exclusions.
@@ -348,14 +352,32 @@ def discover_images(root: Path, excludes: Sequence[str] = ()) -> tuple[list[Path
     return [abs_path for abs_path, _, _, _ in entries], scan_complete
 
 
+#: ``os.path.realpath`` mode that allows missing parts but raises on loops (3.12.11+, 3.13.4+).
+_ALLOW_MISSING: Any = getattr(os.path, "ALLOW_MISSING", None)
+
+
+def _realpath(path: str) -> str:
+    """``path`` resolved, missing parts allowed; a symlink loop raises ``OSError`` and a
+    malformed path ``ValueError``. ``Path.resolve`` will not do: 3.14's passes a loop through."""
+    if _ALLOW_MISSING is not None:
+        return str(os.path.realpath(path, strict=_ALLOW_MISSING))
+    real = os.path.realpath(path)
+    try:
+        os.stat(real)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise
+    return real
+
+
 def _resolve_roots(roots: Iterable[str]) -> tuple[Path, ...]:
     """The folders ``roots`` name, resolved, each once, in order."""
     resolved: dict[Path, None] = {}
     for root in roots:
         try:
-            resolved[Path(root).expanduser().resolve()] = None
-        except (OSError, RuntimeError) as exc:
-            raise ProtocolError("invalid_request", f"Cannot resolve {root}: {exc}") from exc
+            resolved[Path(_realpath(os.path.expanduser(root)))] = None
+        except (OSError, ValueError) as exc:
+            raise ProtocolError("invalid_request", f"Cannot resolve {root!r}: {exc}") from exc
     return tuple(resolved)
 
 
@@ -400,10 +422,11 @@ class MediaIndexer:
         self._active_index_runs = 0
         self._runs: dict[int, _RunProgress] = {}
         self._next_run = 0
-        # The folders each run holds: one whose folders overlap them waits for its turn, so two
-        # runs never walk, prune, and index the same files at once.
-        self._claims: dict[int, tuple[Path, ...]] = {}
-        self._claim_freed = asyncio.Event()
+        # Requests run one at a time, in the order they came in: each holds a ticket from then
+        # until it ends, also while queued, and runs once it holds the lowest.
+        self._tickets: set[int] = set()
+        self._next_ticket = 0
+        self._turn_changed = asyncio.Event()
         self._control_barrier: Callable[[], Awaitable[None]] | None = None
 
     def add_root(
@@ -495,17 +518,12 @@ class MediaIndexer:
         """Register an async boundary hook that services pending control RPCs."""
         self._control_barrier = barrier
 
-    def _enqueue_paused_job(self, job: _PausedIndexJob, *, front: bool = False) -> None:
-        """Retain a paused indexing continuation without overwriting other jobs."""
-        if job in self._paused_jobs:
-            if front:
-                self._paused_jobs.remove(job)
-                self._paused_jobs.insert(0, job)
-            return
-        if front:
-            self._paused_jobs.insert(0, job)
-        else:
-            self._paused_jobs.append(job)
+    def _enqueue_paused_job(self, job: _PausedIndexJob) -> None:
+        """Hold ``job`` for ``resume`` at its ticket's place. Indexing stays paused while it
+        waits there: a newer request cannot run before it."""
+        self._pause_event.clear()
+        self._state.state = "paused"
+        bisect.insort(self._paused_jobs, job, key=lambda queued: queued.ticket)
 
     def _layout_meta(self, pool: PoolMode) -> dict[str, Any]:
         """Shared layout-space metadata block included on all vector/score replies."""
@@ -537,21 +555,27 @@ class MediaIndexer:
         last_meta = self._layout_meta(self.default_pool)
         final_state = "idle"
 
-        while self._paused_jobs:
-            res = await self._index(self._paused_jobs.pop(0), requeue_front=True)
-            last_meta = {
-                "layout_space_id": res["layout_space_id"],
-                "model_id": res["model_id"],
-                "dim": res["dim"],
-            }
-            total_indexed += int(res["indexed"])
-            total_skipped += int(res["skipped"])
-            total_pruned += int(res["pruned"])
-            merged_errors.update(res["errors"])
-            final_state = str(res["state"])
-            if final_state == "paused":
-                total_remaining += int(res["remaining"])
-                break
+        try:
+            while self._paused_jobs:
+                res = await self._index(self._paused_jobs.pop(0))
+                last_meta = {
+                    "layout_space_id": res["layout_space_id"],
+                    "model_id": res["model_id"],
+                    "dim": res["dim"],
+                }
+                total_indexed += int(res["indexed"])
+                total_skipped += int(res["skipped"])
+                total_pruned += int(res["pruned"])
+                merged_errors.update(res["errors"])
+                final_state = str(res["state"])
+                if final_state == "paused":
+                    total_remaining += int(res["remaining"])
+                    break
+        except BaseException:
+            # What is still queued waits for the next resume, and newer requests behind it.
+            if self._paused_jobs:
+                self.pause()
+            raise
 
         return {
             "state": final_state,
@@ -591,7 +615,8 @@ class MediaIndexer:
         pending_files = 0
         pending_bytes = 0
         est_seconds = 0.0
-        for resolved in _resolve_roots(roots):
+        resolved_roots = _resolve_roots(roots)
+        for resolved in resolved_roots:
             eff_excludes = self._effective_excludes(resolved, excludes)
             if eff_excludes is None:
                 continue
@@ -617,6 +642,7 @@ class MediaIndexer:
                     pending_bytes += size
         self._state.total_estimated = total
         return {
+            "roots": [str(root) for root in resolved_roots],
             "counts": counts,
             "total_files": total,
             "total_bytes": total_bytes,
@@ -910,11 +936,13 @@ class MediaIndexer:
     ) -> dict[str, Any]:
         """Incrementally index multimodal folders, committing progress per file.
 
-        A request whose folders overlap a running request's (the same folder, one inside it, or
-        one around it) waits for that one to end before it reads or walks them.
+        Requests run one at a time, in the order they came in: one waits for every older request
+        to end, or to be queued, before it reads folder settings or walks.
         """
+        resolved_roots = _resolve_roots(roots)
         job = _PausedIndexJob(
-            roots=_resolve_roots(roots),
+            ticket=self._next_ticket,
+            roots=resolved_roots,
             excludes=None if excludes is None else tuple(excludes),
             steps=None if steps is None else max(1, int(steps)),
             batch_size=max(1, int(batch_size)),
@@ -922,12 +950,13 @@ class MediaIndexer:
             device=device,
             include_code=include_code,
         )
-        return await self._index(job, requeue_front=False)
+        self._next_ticket += 1
+        self._tickets.add(job.ticket)
+        return await self._index(job)
 
-    def _queue(self, job: _PausedIndexJob, *, front: bool) -> dict[str, Any]:
+    def _queue(self, job: _PausedIndexJob) -> dict[str, Any]:
         """Hold ``job`` for ``resume``, untouched, and reply that it is paused."""
-        self._state.state = "paused"
-        self._enqueue_paused_job(job, front=front)
+        self._enqueue_paused_job(job)
         return {
             "state": "paused",
             **self._layout_meta(job.pool),
@@ -940,22 +969,10 @@ class MediaIndexer:
             "errors": {},
         }
 
-    async def _claim(self, run_id: int, roots: tuple[Path, ...]) -> None:
-        """Wait until no other run holds a folder overlapping ``roots``, then hold them."""
-        while _overlap(roots, (root for held in self._claims.values() for root in held)):
-            await self._claim_freed.wait()
-        self._claims[run_id] = roots
-
-    def _release(self, run_id: int) -> None:
-        """Let go of ``run_id``'s folders and wake the runs waiting for a turn."""
-        if self._claims.pop(run_id, None) is not None:
-            self._claim_freed.set()
-            self._claim_freed = asyncio.Event()
-
-    async def _index(self, job: _PausedIndexJob, *, requeue_front: bool) -> dict[str, Any]:
-        """Run ``job``: :meth:`index_folders` with its roots resolved."""
+    async def _index(self, job: _PausedIndexJob) -> dict[str, Any]:
+        """Run ``job``: :meth:`index_folders` with its roots resolved and its ticket taken."""
         if not self._pause_event.is_set():
-            return self._queue(job, front=requeue_front)
+            return self._queue(job)
         excludes = job.excludes
         include_code = job.include_code
         device = job.device
@@ -978,40 +995,51 @@ class MediaIndexer:
         self._runs[run_id] = run
 
         try:
-            await self._claim(run_id, job.roots)
-            if not self._pause_event.is_set():
-                return self._queue(job, front=requeue_front)
+            while True:
+                older = {ticket for ticket in self._tickets if ticket < job.ticket}
+                # Its turn comes once every older request has ended or been queued; while
+                # paused, it then queues behind them, without walking.
+                if not self._pause_event.is_set() and older <= {
+                    q.ticket for q in self._paused_jobs
+                }:
+                    return self._queue(job)
+                if not older:
+                    break
+                await self._turn_changed.wait()
             for resolved_root in job.roots:
                 root_str = str(resolved_root)
                 eff_excludes = self._effective_excludes(resolved_root, excludes)
                 if eff_excludes is None:
                     continue
-                try:
-                    root_fds[root_str] = open_directory_fd(resolved_root)
-                except OSError:
-                    continue
-                self.store.upsert_folder(root_str, excludes=eff_excludes, include_code=include_code)
-                folder_cfg = self.store.get_folder_config(root_str)
-                eff_code = (
-                    include_code
-                    if include_code is not None
-                    else (folder_cfg.include_code if folder_cfg is not None else False)
-                )
-                eff_deepseek = folder_cfg.deepseek_ocr if folder_cfg is not None else False
-                # What is indexed before the walk: only that may be pruned after it, unchanged,
-                # never what a persisting embed wrote meanwhile.
-                known = await self._root_snapshot(root_str)
-                # The walk runs off the event loop so searches keep answering meanwhile; a
-                # cancelled request still waits for it before closing its descriptor.
-                discovered, live_set, scan_complete = await _run_in_thread_shielded(
-                    _walk_anchored,
-                    resolved_root,
-                    root_fds[root_str],
-                    eff_excludes,
-                    include_code=eff_code,
-                )
-                if scan_complete:
-                    pruned += await self._prune_stale(root_str, known, live_set)
+                # What is indexed before the folder is opened: only that may be pruned after the
+                # walk, unchanged, never what a persisting embed writes meanwhile. A folder
+                # replaced before it is opened is the one walked.
+                with self.store.root_snapshot(root_str) as known:
+                    try:
+                        root_fds[root_str] = open_directory_fd(resolved_root)
+                    except OSError:
+                        continue
+                    self.store.upsert_folder(
+                        root_str, excludes=eff_excludes, include_code=include_code
+                    )
+                    folder_cfg = self.store.get_folder_config(root_str)
+                    eff_code = (
+                        include_code
+                        if include_code is not None
+                        else (folder_cfg.include_code if folder_cfg is not None else False)
+                    )
+                    eff_deepseek = folder_cfg.deepseek_ocr if folder_cfg is not None else False
+                    # The walk runs off the event loop so searches keep answering meanwhile; a
+                    # cancelled request still waits for it before closing its descriptor.
+                    discovered, live_set, scan_complete = await _run_in_thread_shielded(
+                        _walk_anchored,
+                        resolved_root,
+                        root_fds[root_str],
+                        eff_excludes,
+                        include_code=eff_code,
+                    )
+                    if scan_complete:
+                        pruned += await self._prune_stale(root_str, known, live_set)
                 for n, (file_path, rel_path, kind, st_size, st_mtime_ns) in enumerate(
                     discovered, start=1
                 ):
@@ -1302,8 +1330,7 @@ class MediaIndexer:
                 self._enqueue_paused_job(
                     replace(
                         job, steps=None if max_steps is None else max(1, max_steps - steps_done)
-                    ),
-                    front=requeue_front,
+                    )
                 )
             result_state = "paused" if paused_mid_run else "idle"
             if not paused_mid_run and self._active_index_runs == 1:
@@ -1322,7 +1349,11 @@ class MediaIndexer:
                 "errors": errors,
             }
         finally:
-            self._release(run_id)
+            # Its turn ends here unless it waits in the queue, which keeps its place in line.
+            if all(queued.ticket != job.ticket for queued in self._paused_jobs):
+                self._tickets.discard(job.ticket)
+            self._turn_changed.set()
+            self._turn_changed = asyncio.Event()
             self._runs.pop(run_id, None)
             self._active_index_runs = max(0, self._active_index_runs - 1)
             for fd in root_fds.values():
@@ -1330,33 +1361,20 @@ class MediaIndexer:
             if self._active_index_runs == 0 and self._state.state == "running":
                 self._state.state = self._idle_state()
 
-    async def _root_snapshot(self, root_str: str) -> RootSnapshot:
-        """What is indexed or recorded as failed under ``root_str`` now, read a page at a time
-        between which searches answer."""
-        known = RootSnapshot(files=[], failures=[])
-        after = 0
-        while files := self.store.indexed_page(root_str, after, _PRUNE_BATCH):
-            known.files.extend((path, at) for _, path, at in files)
-            after = files[-1][0]
-            await asyncio.sleep(0)
-        after = 0
-        while failures := self.store.failures_page(root_str, after, _PRUNE_BATCH):
-            known.failures.extend((key, at) for _, key, at in failures)
-            after = failures[-1][0]
-            await asyncio.sleep(0)
-        return known
-
     async def _prune_stale(self, root_str: str, known: RootSnapshot, live: set[str]) -> int:
-        """Forget what ``known`` held under ``root_str`` that the walk no longer found, a batch
+        """Forget what ``known`` held under ``root_str`` that the walk no longer found, a page
         at a time between which searches answer; a row changed since ``known`` stays."""
         pruned = 0
-        for start in range(0, max(len(known.files), len(known.failures)), _PRUNE_BATCH):
-            end = start + _PRUNE_BATCH
-            files = [(path, at) for path, at in known.files[start:end] if path not in live]
-            failures = [(key, at) for key, at in known.failures[start:end] if key[0] not in live]
-            pruned += self.store.prune_unchanged(root_str, files, failures)
+        while True:
+            files, failures = known.page(_PRUNE_BATCH)
+            if not files and not failures:
+                return pruned
+            pruned += self.store.prune_unchanged(
+                root_str,
+                [(path, at) for path, at in files if path not in live],
+                [(key, at) for key, at in failures if key[0] not in live],
+            )
             await asyncio.sleep(0)
-        return pruned
 
     def _read_and_check_ephemeral(
         self,

@@ -555,7 +555,9 @@ async def test_lease_during_cpu_audio_work_pauses_instead_of_failing(tmp_path: P
         assert (
             store.get_file_failure(str(root / "note.wav"), backend.layout_space_id("mean")) is None
         )
-        second = await indexer.index_folders([str(root)], device="gpu")
+        # The paused request waits in the queue, ahead of any newer one, until resume.
+        assert first["state"] == "paused"
+        second = await indexer.resume()
         assert second["indexed"] == 1, second
     finally:
         store.close()

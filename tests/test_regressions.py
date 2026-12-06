@@ -111,7 +111,8 @@ async def test_older_overlapping_encode_cannot_overwrite_newer_layout_vector(
         ) -> tuple[dict[str, np.ndarray], dict[str, str]]:
             if pool == "mean":
                 slow_entered.set()
-                slow_release.wait(timeout=2.0)
+                if not slow_release.wait(timeout=5.0):
+                    raise AssertionError("the older encode was never released")
             return super().encode_image_bytes(items, pool=pool, device=device)
 
     store = MediaIndexStore(tmp_path / "index.db")
@@ -128,10 +129,10 @@ async def test_older_overlapping_encode_cannot_overwrite_newer_layout_vector(
     while not slow_entered.is_set():
         await asyncio.sleep(0.005)
 
-    # Replace image with newer version and index in max while old mean encode is in flight.
+    # Replace image with newer version and persist it in max while old mean encode is in flight.
     _write_png(img, (10, 10, 250), size=(24, 24))
     os.utime(img, ns=(2_000_000_000_000, 2_000_000_000_000))
-    await indexer.index_folders([str(root)], pool="max")
+    await indexer.embed_images([str(img)], pool="max", persist=True)
     max_before = indexer.vectors(roots=[str(root)], pool="max")["vectors"]
     assert str(img.resolve()) in max_before
 
@@ -538,7 +539,8 @@ async def test_renamed_root_directory_old_job_cannot_overwrite_new_root_vectors(
         ) -> tuple[dict[str, np.ndarray], dict[str, str]]:
             if pool == "mean":
                 entered.set()
-                release.wait(timeout=2.0)
+                if not release.wait(timeout=5.0):
+                    raise AssertionError("the old encode was never released")
             return super().encode_image_bytes(items, pool=pool, device=device)
 
     store = MediaIndexStore(tmp_path / "index.db")
@@ -559,7 +561,7 @@ async def test_renamed_root_directory_old_job_cannot_overwrite_new_root_vectors(
     moved = tmp_path / "dir_old"
     root.rename(moved)
     _write_png(root / "pic.png", (0, 255, 0), size=(24, 24))
-    await indexer.index_folders([str(root)], pool="max")
+    await indexer.embed_images([str(root / "pic.png")], pool="max", persist=True)
     max_before = indexer.vectors(roots=[str(root)], pool="max")["vectors"]
     assert str((root / "pic.png").resolve()) in max_before
 
@@ -575,7 +577,7 @@ async def test_renamed_root_directory_old_job_cannot_overwrite_new_root_vectors(
 
 
 async def test_overlapping_paused_jobs_for_distinct_roots_both_resume(tmp_path: Path) -> None:
-    """R21: two concurrent paused index_folders jobs retain both continuations for resume."""
+    """R21: a job paused mid-run and the request waiting behind it are both kept for resume."""
     root_a = tmp_path / "root_a"
     root_b = tmp_path / "root_b"
     _write_png(root_a / "a1.png", (200, 10, 10))
@@ -583,10 +585,8 @@ async def test_overlapping_paused_jobs_for_distinct_roots_both_resume(tmp_path: 
     _write_png(root_b / "b1.png", (10, 10, 200))
     _write_png(root_b / "b2.png", (10, 50, 200))
 
-    batch2_entered = 0
-    batch2_both_in = threading.Event()
-    batch2_release = threading.Event()
-    batch_lock = threading.Lock()
+    a2_entered = threading.Event()
+    a2_release = threading.Event()
 
     class SyncedBackend(StubImageBackend):
         def __init__(self) -> None:
@@ -599,14 +599,10 @@ async def test_overlapping_paused_jobs_for_distinct_roots_both_resume(tmp_path: 
             pool: PoolMode = "mean",
             device: DeviceUsed = "cpu",
         ) -> tuple[dict[str, np.ndarray], dict[str, str]]:
-            nonlocal batch2_entered
-            names = [Path(k).name for k, _ in items]
-            if any(n.endswith("2.png") for n in names):
-                with batch_lock:
-                    batch2_entered += 1
-                    if batch2_entered == 2:
-                        batch2_both_in.set()
-                batch2_release.wait(timeout=2.0)
+            if any(Path(k).name == "a2.png" for k, _ in items):
+                a2_entered.set()
+                if not a2_release.wait(timeout=5.0):
+                    raise AssertionError("a2's encode was never released")
             return super().encode_image_bytes(items, pool=pool, device=device)
 
     store = MediaIndexStore(tmp_path / "index.db")
@@ -632,24 +628,26 @@ async def test_overlapping_paused_jobs_for_distinct_roots_both_resume(tmp_path: 
             t_b = asyncio.create_task(
                 aclient.request({"cmd": "index_folders", "roots": [str(root_b)], "batch_size": 1})
             )
-            while not batch2_both_in.is_set():
+            while not a2_entered.is_set():
                 await asyncio.sleep(0.005)
+            # One request runs at a time: b waits for a, listed as a scanning run.
+            status = await aclient.request({"cmd": "status"})
+            assert [run["scanning"] for run in status["indexing"]["runs"]] == [False, True]
             pause_reply = await aclient.request({"cmd": "pause"})
             assert pause_reply["state"] == "paused"
-            batch2_release.set()
+            a2_release.set()
 
             res_a, res_b = await asyncio.gather(t_a, t_b)
-            assert res_a["state"] == "paused"
-            assert res_b["state"] == "paused"
-            assert res_a["indexed"] == 1
-            assert res_b["indexed"] == 1
-            assert res_a["remaining"] == 1
-            assert res_b["remaining"] == 1
+            assert (res_a["state"], res_a["indexed"], res_a["remaining"]) == ("paused", 1, 1)
+            # b's turn came while paused: it was queued without walking.
+            assert (res_b["state"], res_b["indexed"]) == ("paused", 0)
+            status = await aclient.request({"cmd": "status"})
+            assert status["indexing"]["queued"] == [[str(root_a)], [str(root_b)]]
 
             resumed = await aclient.request({"cmd": "resume"})
             assert resumed["resumed"] is True
             assert resumed["state"] == "idle"
-            assert resumed["indexed"] == 2
+            assert resumed["indexed"] == 3
             assert (
                 len((await aclient.request({"cmd": "vectors", "roots": [str(root_a)]}))["vectors"])
                 == 2
