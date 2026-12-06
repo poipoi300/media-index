@@ -6,6 +6,8 @@ import asyncio
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 import threading
 from collections.abc import Callable
 from itertools import pairwise
@@ -25,15 +27,21 @@ from media_index.protocol import ProtocolError
 from media_index.store import MediaIndexStore
 
 
-def _indexer(store: MediaIndexStore) -> MediaIndexer:
-    backend = StubImageBackend(dim=32)
-    gpu = GpuResourceManager(
-        peak_vram_mib=0,
+class _PlentyOfVram:
+    def driver_vram_free_bytes(self) -> int:
+        return 64 * 1024**3
+
+
+def _indexer(store: MediaIndexStore, *, gpu: bool = False) -> MediaIndexer:
+    backend = StubImageBackend(dim=32, peak_vram_mib=1024 if gpu else 0, simulate_gpu=gpu)
+    manager = GpuResourceManager(
+        peak_vram_mib=backend.peak_vram_mib,
         unload_callback=backend.unload_gpu,
-        is_gpu_resident=lambda: False,
-        supports_gpu=False,
+        is_gpu_resident=lambda: backend.gpu_resident,
+        supports_gpu=gpu,
+        vram_probe=_PlentyOfVram(),
     )
-    return MediaIndexer(store=store, backend=backend, gpu=gpu)
+    return MediaIndexer(store=store, backend=backend, gpu=manager)
 
 
 def _notes(root: Path, words: list[int]) -> list[Path]:
@@ -201,6 +209,14 @@ async def _listed(indexer: MediaIndexer, runs: int) -> None:
     raise AssertionError(f"never {runs} runs listed")
 
 
+async def _until(cond: Callable[[], bool]) -> None:
+    for _ in range(500):
+        if cond():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("never happened")
+
+
 def _subfolders(root: Path, *names: str) -> dict[str, Path]:
     """A note in each of ``names`` under ``root``, by subfolder name."""
     notes = {}
@@ -209,31 +225,6 @@ def _subfolders(root: Path, *names: str) -> dict[str, Path]:
         notes[name] = root / name / "x.md"
         notes[name].write_text("# Sub\n\nlorem ipsum", encoding="utf-8")
     return notes
-
-
-async def test_a_walk_never_prunes_what_a_persisting_embed_indexed_meanwhile(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = tmp_path / "notes"
-    _notes(root, [10])
-    store = MediaIndexStore(tmp_path / "index.db")
-    try:
-        indexer = _indexer(store)
-        layout = indexer.backend.layout_space_id(indexer.default_pool)
-        held = _HeldWalk(monkeypatch)
-        walk = asyncio.ensure_future(indexer.index_folders([str(root)]))
-        await held.walking()
-        # A file the walk missed, persisted by an embed request meanwhile.
-        late = root / "late.png"
-        Image.new("RGB", (16, 16), color=(200, 10, 10)).save(late)
-        await indexer.embed_images([str(late)], persist=True)
-        assert store.get_file_meta(str(late.resolve()), layout) is not None
-        held.release.set()
-        await walk
-        assert store.get_file_meta(str(late.resolve()), layout) is not None
-    finally:
-        held.release.set()
-        store.close()
 
 
 async def test_a_request_is_listed_while_it_walks_and_its_cancel_waits_for_the_walk(
@@ -489,7 +480,7 @@ async def test_pruning_reads_a_folders_index_a_page_at_a_time(
         read: list[int] = [0]
 
         def counting_row(cursor: sqlite3.Cursor, row: tuple[Any, ...]) -> sqlite3.Row:
-            if {d[0] for d in cursor.description} & {"indexed_at", "failed_at"}:
+            if [d[0] for d in cursor.description] == ["rowid", "path"]:
                 read[-1] += 1
             return sqlite3.Row(cursor, row)
 
@@ -744,55 +735,96 @@ async def test_a_request_made_while_resume_runs_the_queue_waits_for_it(
         store.close()
 
 
-@pytest.mark.parametrize("wal", [True, False], ids=["wal", "without-wal"])
-async def test_a_prune_never_sees_a_row_written_after_its_walk_began(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wal: bool
+@pytest.mark.parametrize("replaced", ["mid-walk", "after-first-page"])
+@pytest.mark.parametrize("journal", ["wal", "delete"])
+async def test_a_prune_never_forgets_a_row_written_after_its_walk_began(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str, replaced: str
 ) -> None:
     monkeypatch.setattr(indexer_module, "_PRUNE_BATCH", 1)
     root = tmp_path / "notes"
     _notes(root, [10, 20])
     store = MediaIndexStore(tmp_path / "index.db")
+    held: _HeldWalk | None = None
     try:
-        assert store.wal
-        # Without WAL, the snapshot is read whole up front instead of held open.
-        store.wal = wal
+        store._conn.execute(f"PRAGMA journal_mode={journal}")
+        assert store._conn.execute("PRAGMA journal_mode").fetchone()[0] == journal
         indexer = _indexer(store)
         layout = indexer.backend.layout_space_id(indexer.default_pool)
         await indexer.index_folders([str(root)])
-        # Stop the request on its first turn after it read one indexed row of the folder.
-        read_one = False
-
-        def noting_row(cursor: sqlite3.Cursor, row: tuple[Any, ...]) -> sqlite3.Row:
-            nonlocal read_one
-            names = {d[0] for d in cursor.description}
-            read_one |= "indexed_at" in names and names <= {"rowid", "path", "indexed_at"}
-            return sqlite3.Row(cursor, row)
-
-        store._conn.row_factory = noting_row
-        stopped = asyncio.Event()
-        go_on = asyncio.Event()
-        real_sleep = asyncio.sleep
-
-        async def sleep(delay: float, result: Any = None) -> Any:
-            if asyncio.current_task() is task and read_one and not stopped.is_set():
-                stopped.set()
-                await go_on.wait()
-            return await real_sleep(delay, result)
-
-        monkeypatch.setattr(asyncio, "sleep", sleep)
-        task = asyncio.ensure_future(indexer.index_folders([str(root)]))
-        await stopped.wait()
-        # The folder is replaced, and a persisting embed indexes a file in the new one.
-        root.rename(tmp_path / "old")
-        root.mkdir()
         late = root / "late.png"
-        Image.new("RGB", (16, 16), color=(200, 10, 10)).save(late)
-        await indexer.embed_images([str(late)], persist=True)
-        assert store.get_file_meta(str(late.resolve()), layout) is not None
-        go_on.set()
+
+        async def replace_and_embed() -> None:
+            # The folder is replaced, and a persisting embed indexes a file in the new one.
+            root.rename(tmp_path / "old")
+            root.mkdir()
+            Image.new("RGB", (16, 16), color=(200, 10, 10)).save(late)
+            await indexer.embed_images([str(late)], persist=True)
+            assert store.get_file_meta(str(late.resolve()), layout) is not None
+
+        if replaced == "mid-walk":
+            held = _HeldWalk(monkeypatch)
+            task = asyncio.ensure_future(indexer.index_folders([str(root)]))
+            await held.walking()
+            await replace_and_embed()
+            held.release.set()
+        else:
+            stopped = asyncio.Event()
+            go_on = asyncio.Event()
+            real_sleep = asyncio.sleep
+
+            async def sleep(delay: float, result: Any = None) -> Any:
+                # The request's first turn comes after its first prune page.
+                if asyncio.current_task() is task and not stopped.is_set():
+                    stopped.set()
+                    await go_on.wait()
+                return await real_sleep(delay, result)
+
+            monkeypatch.setattr(asyncio, "sleep", sleep)
+            task = asyncio.ensure_future(indexer.index_folders([str(root)]))
+            await stopped.wait()
+            await replace_and_embed()
+            go_on.set()
         await task
         assert store.get_file_meta(str(late.resolve()), layout) is not None
     finally:
+        if held is not None:
+            held.release.set()
+        store.close()
+
+
+async def test_a_walk_and_the_indexing_after_it_leave_a_checkpoint_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "notes"
+    paths = _notes(root, [10, 20, 30])
+    store = MediaIndexStore(tmp_path / "index.db")
+    checker = sqlite3.connect(tmp_path / "index.db", timeout=0)
+    held = _HeldWalk(monkeypatch)
+    try:
+        indexer = _indexer(store)
+        held.release.set()
+        await indexer.index_folders([str(root)])
+        held.release.clear()
+        held.walked.clear()
+        for path in paths:
+            stat = path.stat()
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        # PRAGMA wal_checkpoint(TRUNCATE) answers (busy, log frames, checkpointed frames).
+        busy: list[int] = []
+
+        async def checkpoint() -> None:
+            busy.append(checker.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0])
+
+        indexer.set_control_barrier(checkpoint)
+        task = asyncio.ensure_future(indexer.index_folders([str(root)], batch_size=1))
+        await held.walking()
+        await checkpoint()
+        held.release.set()
+        assert (await task)["indexed"] == 3
+        assert busy == [0, 0, 0, 0]
+    finally:
+        held.release.set()
+        checker.close()
         store.close()
 
 
@@ -801,17 +833,21 @@ def _resolve_as_python_3_14(self: Path, strict: bool = False) -> Path:
     return type(self)(os.path.realpath(self, strict=strict))
 
 
-@pytest.mark.parametrize("allow_missing", [True, False], ids=["allow-missing", "older-python"])
-@pytest.mark.parametrize("bad", ["loop", "nul"])
+@pytest.mark.parametrize("bad", ["loop", "through-loop", "nul", "unknown-user"])
 async def test_a_folder_that_cannot_be_resolved_is_refused_before_any_run_or_queue(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: str, allow_missing: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: str
 ) -> None:
     monkeypatch.setattr(Path, "resolve", _resolve_as_python_3_14)
-    if not allow_missing:
-        monkeypatch.setattr(indexer_module, "_ALLOW_MISSING", None)
     loop = tmp_path / "loop"
     loop.symlink_to(loop)
-    folder = str(loop) if bad == "loop" else f"{tmp_path}/a\0b"
+    (tmp_path / "normal").mkdir()
+    folder = {
+        "loop": str(loop),
+        "through-loop": f"{loop}/../normal",
+        "nul": f"{tmp_path}/a\0b",
+        # Left as is by expanduser, it would name a folder under the daemon's working directory.
+        "unknown-user": "~no-such-media-index-user/notes",
+    }[bad]
     store = MediaIndexStore(tmp_path / "index.db")
     try:
         indexer = _indexer(store)
@@ -828,12 +864,14 @@ async def test_a_folder_that_cannot_be_resolved_is_refused_before_any_run_or_que
         store.close()
 
 
-@pytest.mark.parametrize("allow_missing", [True, False], ids=["allow-missing", "older-python"])
-async def test_a_missing_folder_is_still_accepted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allow_missing: bool
-) -> None:
-    if not allow_missing:
-        monkeypatch.setattr(indexer_module, "_ALLOW_MISSING", None)
+def test_the_indexer_refuses_a_python_that_cannot_resolve_roots_strictly() -> None:
+    code = "import os.path; del os.path.ALLOW_MISSING; import media_index.indexer"
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert proc.returncode != 0
+    assert "Python 3.12.11" in proc.stderr
+
+
+async def test_a_missing_folder_is_still_accepted(tmp_path: Path) -> None:
     missing = tmp_path / "missing" / "notes"
     store = MediaIndexStore(tmp_path / "index.db")
     try:
@@ -924,5 +962,130 @@ async def test_a_resume_that_fails_leaves_the_rest_queued_and_paused(
         assert (await indexer.resume())["indexed"] == 2
         status = (await indexer.status())["indexing"]
         assert (status["state"], status["runs"], status["queued"]) == ("idle", [], [])
+    finally:
+        store.close()
+
+
+async def test_a_request_that_fails_before_its_walk_lets_the_next_one_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "notes"
+    _notes(root, [10])
+    store = MediaIndexStore(tmp_path / "index.db")
+    try:
+        indexer = _indexer(store)
+        real = indexer.backend.layout_space_id
+        calls = 0
+
+        def layout_space_id(pool: Any) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("no layout metadata")
+            return real(pool)
+
+        monkeypatch.setattr(indexer.backend, "layout_space_id", layout_space_id)
+        with pytest.raises(RuntimeError):
+            await indexer.index_folders([str(root)])
+        assert (await asyncio.wait_for(indexer.index_folders([str(root)]), 5))["indexed"] == 1
+        status = (await indexer.status())["indexing"]
+        assert (status["state"], status["runs"], status["queued"]) == ("idle", [], [])
+    finally:
+        store.close()
+
+
+async def test_resume_replies_with_a_pause_taken_during_its_last_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "empty"
+    _notes(root, [])
+    store = MediaIndexStore(tmp_path / "index.db")
+    held = _HeldWalk(monkeypatch)
+    try:
+        indexer = _indexer(store)
+        indexer.pause()
+        await indexer.index_folders([str(root)])
+        drain = asyncio.ensure_future(indexer.resume())
+        await held.walking()
+        indexer.pause()
+        held.release.set()
+        res = await drain
+        assert res["state"] == (await indexer.status())["indexing"]["state"] == "paused"
+    finally:
+        held.release.set()
+        store.close()
+
+
+def _lease_checks(indexer: MediaIndexer, monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    """Each answer the indexer gets when it checks for a GPU yield lease, in order."""
+    checks: list[bool] = []
+    real = indexer.gpu.has_active_yield_block
+
+    async def has_active_yield_block() -> bool:
+        checks.append(await real())
+        return checks[-1]
+
+    monkeypatch.setattr(indexer.gpu, "has_active_yield_block", has_active_yield_block)
+    return checks
+
+
+@pytest.mark.parametrize("later", ["cpu", "auto"])
+async def test_a_gpu_request_holds_through_a_lease_then_the_next_one_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, later: str
+) -> None:
+    monkeypatch.setattr(indexer_module, "_LEASE_RECHECK_S", 0.01)
+    a, b = tmp_path / "a", tmp_path / "b"
+    _notes(a, [10])
+    _notes(b, [10])
+    store = MediaIndexStore(tmp_path / "index.db")
+    try:
+        indexer = _indexer(store, gpu=True)
+        checks = _lease_checks(indexer, monkeypatch)
+        lease = await indexer.gpu.evict_if_idle(client="test", wait_s=0)
+        first = asyncio.ensure_future(indexer.index_folders([str(a)], device="gpu"))
+        second = asyncio.ensure_future(indexer.index_folders([str(b)], device=later))  # type: ignore[arg-type]
+        # It holds in place, checking the lease again and again, listed ahead of the newer one.
+        await _until(lambda: checks.count(True) >= 3)
+        status = (await indexer.status())["indexing"]
+        assert (status["state"], len(status["runs"]), status["queued"]) == ("running", 2, [])
+        assert not first.done() and not second.done()
+        await indexer.gpu.release_lease(lease["lease_id"])
+        assert ((await first)["state"], (await first)["indexed"]) == ("idle", 1)
+        assert ((await second)["state"], (await second)["indexed"]) == ("idle", 1)
+        assert (await indexer.status())["indexing"]["state"] == "idle"
+    finally:
+        store.close()
+
+
+async def test_under_a_lease_auto_runs_on_the_cpu_and_a_paused_gpu_hold_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(indexer_module, "_LEASE_RECHECK_S", 0.01)
+    root, other = tmp_path / "notes", tmp_path / "other"
+    _notes(root, [10])
+    _notes(other, [10])
+    store = MediaIndexStore(tmp_path / "index.db")
+    try:
+        indexer = _indexer(store, gpu=True)
+        checks = _lease_checks(indexer, monkeypatch)
+        lease = await indexer.gpu.evict_if_idle(client="test", wait_s=0)
+        res = await indexer.index_folders([str(other)], device="auto")
+        assert (res["state"], res["indexed"]) == ("idle", 1)
+        assert (await indexer.status())["indexing"]["state"] == "idle"
+        held = len(checks)
+        first = asyncio.ensure_future(indexer.index_folders([str(root)], device="gpu"))
+        # Paused while it holds for the lease, it pauses as any run does.
+        await _until(lambda: checks[held:].count(True) >= 2)
+        indexer.pause()
+        assert (await first)["state"] == "paused"
+        status = (await indexer.status())["indexing"]
+        assert (status["state"], status["queued"]) == ("paused", [[str(root.resolve())]])
+        held = len(checks)
+        resumed = asyncio.ensure_future(indexer.resume())
+        await _until(lambda: checks[held:].count(True) >= 2)
+        assert not resumed.done()
+        await indexer.gpu.release_lease(lease["lease_id"])
+        res = await resumed
+        assert (res["state"], res["indexed"]) == ("idle", 1)
     finally:
         store.close()

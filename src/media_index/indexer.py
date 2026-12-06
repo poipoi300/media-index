@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import bisect
-import errno
 import io
 import json
 import os
 import re
 import stat
+import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -46,7 +46,6 @@ from media_index.protocol import (
 )
 from media_index.store import (
     MediaIndexStore,
-    RootSnapshot,
     UnitRecord,
     classify_file_kind,
     is_skipped_dir,
@@ -59,6 +58,8 @@ ESTIMATED_SECONDS_PER_IMAGE = 0.04
 _YIELD_EVERY = 1000
 #: Stale rows forgotten per batch, between which the event loop serves requests.
 _PRUNE_BATCH = 500
+#: Seconds between checks of a GPU yield lease that a ``device="gpu"`` run holds for.
+_LEASE_RECHECK_S = 1.0
 ESTIMATED_SECONDS_BY_KIND: dict[str, float] = {
     "image": 0.04,
     "pdf": 0.25,
@@ -352,30 +353,24 @@ def discover_images(root: Path, excludes: Sequence[str] = ()) -> tuple[list[Path
     return [abs_path for abs_path, _, _, _ in entries], scan_complete
 
 
-#: ``os.path.realpath`` mode that allows missing parts but raises on loops (3.12.11+, 3.13.4+).
-_ALLOW_MISSING: Any = getattr(os.path, "ALLOW_MISSING", None)
-
-
-def _realpath(path: str) -> str:
-    """``path`` resolved, missing parts allowed; a symlink loop raises ``OSError`` and a
-    malformed path ``ValueError``. ``Path.resolve`` will not do: 3.14's passes a loop through."""
-    if _ALLOW_MISSING is not None:
-        return str(os.path.realpath(path, strict=_ALLOW_MISSING))
-    real = os.path.realpath(path)
-    try:
-        os.stat(real)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise
-    return real
+if not hasattr(os.path, "ALLOW_MISSING"):
+    raise ImportError(
+        "media-index needs os.path.realpath(strict=os.path.ALLOW_MISSING), which Python "
+        "3.12.11+ and 3.13.4+ have, to resolve folders without passing symlink loops through"
+    )
 
 
 def _resolve_roots(roots: Iterable[str]) -> tuple[Path, ...]:
-    """The folders ``roots`` name, resolved, each once, in order."""
+    """The folders ``roots`` name, resolved, each once, in order. Missing parts are allowed; a
+    symlink loop, a malformed path, or a ``~user`` naming no user is ``invalid_request``.
+    ``Path.resolve`` will not do: 3.14's passes a loop through."""
     resolved: dict[Path, None] = {}
     for root in roots:
+        expanded = os.path.expanduser(root)
+        if expanded.startswith("~"):
+            raise ProtocolError("invalid_request", f"Cannot resolve {root!r}: no such user")
         try:
-            resolved[Path(_realpath(os.path.expanduser(root)))] = None
+            resolved[Path(os.path.realpath(expanded, strict=os.path.ALLOW_MISSING))] = None
         except (OSError, ValueError) as exc:
             raise ProtocolError("invalid_request", f"Cannot resolve {root!r}: {exc}") from exc
     return tuple(resolved)
@@ -519,9 +514,7 @@ class MediaIndexer:
         self._control_barrier = barrier
 
     def _enqueue_paused_job(self, job: _PausedIndexJob) -> None:
-        """Hold ``job`` for ``resume`` at its ticket's place. Indexing stays paused while it
-        waits there: a newer request cannot run before it."""
-        self._pause_event.clear()
+        """Hold ``job``, paused, for ``resume`` at its ticket's place."""
         self._state.state = "paused"
         bisect.insort(self._paused_jobs, job, key=lambda queued: queued.ticket)
 
@@ -553,7 +546,6 @@ class MediaIndexer:
         total_remaining = 0
         merged_errors: dict[str, str] = {}
         last_meta = self._layout_meta(self.default_pool)
-        final_state = "idle"
 
         try:
             while self._paused_jobs:
@@ -567,8 +559,7 @@ class MediaIndexer:
                 total_skipped += int(res["skipped"])
                 total_pruned += int(res["pruned"])
                 merged_errors.update(res["errors"])
-                final_state = str(res["state"])
-                if final_state == "paused":
+                if res["state"] == "paused":
                     total_remaining += int(res["remaining"])
                     break
         except BaseException:
@@ -578,7 +569,8 @@ class MediaIndexer:
             raise
 
         return {
-            "state": final_state,
+            # A pause taken during the last job's walk stands, though that job ended idle.
+            "state": self._state.state,
             "resumed": True,
             **last_meta,
             "indexed": total_indexed,
@@ -971,13 +963,10 @@ class MediaIndexer:
 
     async def _index(self, job: _PausedIndexJob) -> dict[str, Any]:
         """Run ``job``: :meth:`index_folders` with its roots resolved and its ticket taken."""
-        if not self._pause_event.is_set():
-            return self._queue(job)
         excludes = job.excludes
         include_code = job.include_code
         device = job.device
         use_pool = job.pool
-        layout_id = self.backend.layout_space_id(use_pool)
         batch_limit = job.batch_size
         max_steps = job.steps
 
@@ -994,7 +983,12 @@ class MediaIndexer:
         run = _RunProgress(roots=tuple(str(root) for root in job.roots))
         self._runs[run_id] = run
 
+        # All of it runs under the cleanup that ends its turn: however early it fails, its
+        # ticket never holds up newer requests.
         try:
+            if not self._pause_event.is_set():
+                return self._queue(job)
+            layout_id = self.backend.layout_space_id(use_pool)
             while True:
                 older = {ticket for ticket in self._tickets if ticket < job.ticket}
                 # Its turn comes once every older request has ended or been queued; while
@@ -1011,35 +1005,35 @@ class MediaIndexer:
                 eff_excludes = self._effective_excludes(resolved_root, excludes)
                 if eff_excludes is None:
                     continue
-                # What is indexed before the folder is opened: only that may be pruned after the
-                # walk, unchanged, never what a persisting embed writes meanwhile. A folder
-                # replaced before it is opened is the one walked.
-                with self.store.root_snapshot(root_str) as known:
-                    try:
-                        root_fds[root_str] = open_directory_fd(resolved_root)
-                    except OSError:
-                        continue
-                    self.store.upsert_folder(
-                        root_str, excludes=eff_excludes, include_code=include_code
-                    )
-                    folder_cfg = self.store.get_folder_config(root_str)
-                    eff_code = (
-                        include_code
-                        if include_code is not None
-                        else (folder_cfg.include_code if folder_cfg is not None else False)
-                    )
-                    eff_deepseek = folder_cfg.deepseek_ocr if folder_cfg is not None else False
-                    # The walk runs off the event loop so searches keep answering meanwhile; a
-                    # cancelled request still waits for it before closing its descriptor.
-                    discovered, live_set, scan_complete = await _run_in_thread_shielded(
-                        _walk_anchored,
-                        resolved_root,
-                        root_fds[root_str],
-                        eff_excludes,
-                        include_code=eff_code,
-                    )
-                    if scan_complete:
-                        pruned += await self._prune_stale(root_str, known, live_set)
+                # Only rows written before the folder is opened may be pruned after the walk,
+                # never what a persisting embed writes meanwhile; a folder replaced before it
+                # is opened is the one walked. This is the clock that stamps ``indexed_at`` and
+                # ``failed_at``: should it step back during the walk, a row written meanwhile
+                # could be pruned, which costs only its re-indexing.
+                walk_began = time.time()
+                try:
+                    root_fds[root_str] = open_directory_fd(resolved_root)
+                except OSError:
+                    continue
+                self.store.upsert_folder(root_str, excludes=eff_excludes, include_code=include_code)
+                folder_cfg = self.store.get_folder_config(root_str)
+                eff_code = (
+                    include_code
+                    if include_code is not None
+                    else (folder_cfg.include_code if folder_cfg is not None else False)
+                )
+                eff_deepseek = folder_cfg.deepseek_ocr if folder_cfg is not None else False
+                # The walk runs off the event loop so searches keep answering meanwhile; a
+                # cancelled request still waits for it before closing its descriptor.
+                discovered, live_set, scan_complete = await _run_in_thread_shielded(
+                    _walk_anchored,
+                    resolved_root,
+                    root_fds[root_str],
+                    eff_excludes,
+                    include_code=eff_code,
+                )
+                if scan_complete:
+                    pruned += await self._prune_stale(root_str, live_set, walk_began)
                 for n, (file_path, rel_path, kind, st_size, st_mtime_ns) in enumerate(
                     discovered, start=1
                 ):
@@ -1063,20 +1057,14 @@ class MediaIndexer:
             paused_mid_run = False
 
             while cursor < len(pending):
-                if not self._pause_event.is_set():
+                effective_req = await self._chunk_device(device)
+                if effective_req is None:
                     self._state.state = "paused"
                     paused_mid_run = True
                     break
-                if await self.gpu.has_active_yield_block() and device != "cpu":
-                    if device == "gpu":
-                        self._state.state = "paused"
-                        paused_mid_run = True
-                        break
-                    effective_req: DeviceRequest = "cpu"
-                else:
-                    effective_req = device
-
-                chunk = pending[cursor : cursor + batch_limit]
+                window = pending[cursor : cursor + batch_limit]
+                # Files that ended already, before a lease held the chunk up, are not redone.
+                chunk = [item for item in window if str(item[1]) in run.left]
                 read_images: list[tuple[str, str, Path, Path, bytes, str, int, int, bool]] = []
                 read_others: list[tuple[str, str, Path, Path, str, bytes, str, int, int, bool]] = []
                 read_failures = 0
@@ -1143,6 +1131,7 @@ class MediaIndexer:
                         )
 
                 committed_in_chunk = read_failures
+                lease_arrived = False
                 if read_images:
                     async with self.gpu.inference_slot(effective_req) as device_used:
                         vectors, batch_errors = await _run_in_thread_shielded(
@@ -1273,10 +1262,9 @@ class MediaIndexer:
                                 )
                         except Exception as exc:
                             if isinstance(exc, ProtocolError) and exc.code == "gpu_yield_blocked":
-                                # A yield lease arrived mid-chunk: pause and requeue this file
-                                # instead of recording a failure.
-                                self._state.state = "paused"
-                                paused_mid_run = True
+                                # A yield lease arrived mid-chunk: hold, then redo the rest of
+                                # the chunk, instead of recording a failure.
+                                lease_arrived = True
                                 break
                             err_msg = str(exc)
                             errors[path_str] = err_msg
@@ -1319,8 +1307,10 @@ class MediaIndexer:
                 if paused_mid_run:
                     cursor += committed_in_chunk
                     break
+                if lease_arrived:
+                    continue
 
-                cursor += len(chunk)
+                cursor += len(window)
                 steps_done += 1
                 if max_steps is not None and steps_done >= max_steps:
                     break
@@ -1361,20 +1351,32 @@ class MediaIndexer:
             if self._active_index_runs == 0 and self._state.state == "running":
                 self._state.state = self._idle_state()
 
-    async def _prune_stale(self, root_str: str, known: RootSnapshot, live: set[str]) -> int:
-        """Forget what ``known`` held under ``root_str`` that the walk no longer found, a page
-        at a time between which searches answer; a row changed since ``known`` stays."""
+    async def _prune_stale(self, root_str: str, live: set[str], before: float) -> int:
+        """Forget the files indexed and failures recorded under ``root_str`` that the walk did
+        not find and that were last written before ``before``, read a page at a time between
+        which searches answer. Returns the files forgotten."""
         pruned = 0
-        while True:
-            files, failures = known.page(_PRUNE_BATCH)
-            if not files and not failures:
-                return pruned
-            pruned += self.store.prune_unchanged(
-                root_str,
-                [(path, at) for path, at in files if path not in live],
-                [(key, at) for key, at in failures if key[0] not in live],
-            )
-            await asyncio.sleep(0)
+        for table in ("files", "file_failures"):
+            after = 0
+            while page := self.store.paths_page(table, root_str, after, _PRUNE_BATCH):
+                after = page[-1][0]
+                gone = [path for _, path in page if path not in live]
+                forgotten = self.store.prune_older(table, root_str, gone, before)
+                pruned += forgotten if table == "files" else 0
+                await asyncio.sleep(0)
+        return pruned
+
+    async def _chunk_device(self, device: DeviceRequest) -> DeviceRequest | None:
+        """The device the next chunk runs on, or ``None`` once indexing is paused. While a GPU
+        yield lease is active, ``auto`` runs on the CPU and a ``gpu`` run holds in place,
+        checking again about once a second, until the lease ends or indexing is paused."""
+        while self._pause_event.is_set():
+            if device == "cpu" or not await self.gpu.has_active_yield_block():
+                return device
+            if device == "auto":
+                return "cpu"
+            await asyncio.sleep(_LEASE_RECHECK_S)
+        return None
 
     def _read_and_check_ephemeral(
         self,

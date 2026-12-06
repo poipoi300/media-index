@@ -6,10 +6,10 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from itertools import islice
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 
@@ -225,69 +225,6 @@ class FtsUnitHit:
     snippet: str
 
 
-class RootSnapshot:
-    """A root's indexed files (path and ``indexed_at``) and failure records ((path, layout) and
-    ``failed_at``) at the moment it is taken, read a page at a time.
-
-    In WAL mode it is one read transaction on a read-only connection of its own, so pages read
-    later still show that moment while the store writes meanwhile. Without WAL, a read
-    transaction held that long would block the store's writes, so it is read whole when taken.
-    """
-
-    def __init__(self, store: MediaIndexStore, root_path: str) -> None:
-        self._conn: sqlite3.Connection | None = None
-        conn = store._conn
-        if store.wal:
-            conn = self._conn = sqlite3.connect(
-                store.db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0
-            )
-            conn.isolation_level = None
-            conn.row_factory = store._conn.row_factory
-        try:
-            if self._conn is not None:
-                conn.execute("BEGIN")
-            # The first statement starts the transaction: this is the moment it shows.
-            files: Iterator[sqlite3.Row] = conn.execute(
-                "SELECT path, indexed_at FROM files WHERE root_path = ?", (root_path,)
-            )
-            failures: Iterator[sqlite3.Row] = conn.execute(
-                """
-                SELECT path, layout_space_id, failed_at FROM file_failures WHERE root_path = ?
-                """,
-                (root_path,),
-            )
-            if self._conn is None:
-                files, failures = iter(list(files)), iter(list(failures))
-        except BaseException:
-            self.close()
-            raise
-        self._files = files
-        self._failures = failures
-
-    def page(
-        self, limit: int
-    ) -> tuple[list[tuple[str, float]], list[tuple[tuple[str, str], float]]]:
-        """The next ``limit`` files and failure records; both empty once all are read."""
-        files = [(str(row["path"]), float(row["indexed_at"])) for row in islice(self._files, limit)]
-        failures = [
-            ((str(row["path"]), str(row["layout_space_id"])), float(row["failed_at"]))
-            for row in islice(self._failures, limit)
-        ]
-        return files, failures
-
-    def close(self) -> None:
-        """End the read transaction."""
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
-
-    def __enter__(self) -> RootSnapshot:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.close()
-
-
 class MediaIndexStore:
     """Single-file SQLite store with WAL mode, vectors, ephemeral cache, and FTS5."""
 
@@ -301,22 +238,19 @@ class MediaIndexStore:
         )
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout=30000")
-        #: Whether the database is in WAL mode, where readers never block the writer.
-        self.wal = self._enable_wal_with_retry()
+        self._enable_wal_with_retry()
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._init_schema()
 
-    def _enable_wal_with_retry(self, timeout_s: float = 10.0) -> bool:
-        """Enable WAL journal mode, retrying transient lock errors during concurrent startup.
-
-        Returns whether it is on: SQLite keeps another mode where WAL is unavailable."""
+    def _enable_wal_with_retry(self, timeout_s: float = 10.0) -> None:
+        """Enable WAL journal mode, retrying transient lock errors during concurrent startup."""
         deadline = time.monotonic() + timeout_s
         delay = 0.005
         while True:
             try:
-                row = self._conn.execute("PRAGMA journal_mode=WAL").fetchone()
-                return str(row[0]).lower() == "wal"
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                return
             except sqlite3.OperationalError as exc:
                 msg = str(exc).lower()
                 if ("locked" in msg or "busy" in msg) and time.monotonic() < deadline:
@@ -1080,37 +1014,39 @@ class MediaIndexStore:
             self._conn.isolation_level = prev_isolation
         return True
 
-    def root_snapshot(self, root_path: str) -> RootSnapshot:
-        """What is indexed or recorded as failed under ``root_path`` now, kept as it is now."""
-        return RootSnapshot(self, root_path)
+    def paths_page(
+        self, table: Literal["files", "file_failures"], root_path: str, after_rowid: int, limit: int
+    ) -> list[tuple[int, str]]:
+        """Up to ``limit`` rows of ``table`` under ``root_path`` past ``after_rowid``, in rowid
+        order: ``(rowid, path)``."""
+        rows = self._conn.execute(
+            f"SELECT rowid, path FROM {table} WHERE root_path = ? AND rowid > ? ORDER BY rowid "
+            "LIMIT ?",
+            (root_path, after_rowid, limit),
+        ).fetchall()
+        return [(int(row["rowid"]), str(row["path"])) for row in rows]
 
-    def prune_unchanged(
+    def prune_older(
         self,
+        table: Literal["files", "file_failures"],
         root_path: str,
-        files: Sequence[tuple[str, float]],
-        failures: Sequence[tuple[tuple[str, str], float]],
+        paths: Iterable[str],
+        before: float,
     ) -> int:
-        """Forget ``files`` and ``failures`` under ``root_path``, each only while unchanged since
-        its snapshot (``indexed_at``/``failed_at``). Returns the files forgotten."""
+        """Forget the rows of ``table`` for ``paths`` under ``root_path`` last written before
+        ``before`` (``indexed_at``/``failed_at``). Returns the rows forgotten."""
+        written_at = "indexed_at" if table == "files" else "failed_at"
         pruned = 0
         with self._conn:
-            for path, indexed_at in files:
+            for path in paths:
                 cur = self._conn.execute(
-                    "DELETE FROM files WHERE path = ? AND root_path = ? AND indexed_at = ?",
-                    (path, root_path, indexed_at),
+                    f"DELETE FROM {table} WHERE root_path = ? AND path = ? AND {written_at} < ?",
+                    (root_path, path, before),
                 )
-                if cur.rowcount:
+                if cur.rowcount and table == "files":
                     self._conn.execute("DELETE FROM fts_units WHERE path = ?", (path,))
                     self._conn.execute("DELETE FROM fts_files WHERE path = ?", (path,))
-                    pruned += 1
-            for (path, layout), failed_at in failures:
-                self._conn.execute(
-                    """
-                    DELETE FROM file_failures
-                    WHERE root_path = ? AND path = ? AND layout_space_id = ? AND failed_at = ?
-                    """,
-                    (root_path, path, layout, failed_at),
-                )
+                pruned += cur.rowcount
         return pruned
 
     def count_indexed_files(self) -> int:

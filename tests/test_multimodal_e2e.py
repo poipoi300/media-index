@@ -534,7 +534,7 @@ class _LeaseArrivesGpu(GpuResourceManager):
 
 
 @pytest.mark.asyncio
-async def test_lease_during_cpu_audio_work_pauses_instead_of_failing(tmp_path: Path) -> None:
+async def test_lease_during_cpu_audio_work_retries_instead_of_failing(tmp_path: Path) -> None:
     root = tmp_path / "media"
     root.mkdir()
     t = np.arange(16000 * 2) / 16000
@@ -550,15 +550,12 @@ async def test_lease_during_cpu_audio_work_pauses_instead_of_failing(tmp_path: P
     )
     indexer = MediaIndexer(store=store, backend=backend, gpu=gpu)
     try:
-        first = await indexer.index_folders([str(root)], device="gpu")
-        assert first["indexed"] == 0 and not first.get("errors"), first
+        # The request holds while the lease lasts, then retries the file.
+        res = await indexer.index_folders([str(root)], device="gpu")
+        assert (res["state"], res["indexed"], res["errors"]) == ("idle", 1, {}), res
         assert (
             store.get_file_failure(str(root / "note.wav"), backend.layout_space_id("mean")) is None
         )
-        # The paused request waits in the queue, ahead of any newer one, until resume.
-        assert first["state"] == "paused"
-        second = await indexer.resume()
-        assert second["indexed"] == 1, second
     finally:
         store.close()
 

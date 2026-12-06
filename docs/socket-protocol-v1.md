@@ -48,14 +48,14 @@ Response fields:
 ### `estimate`
 Request: `{"cmd": "estimate", "roots": ["/abs/dir", ...], "excludes": ["sub"], "include_code": false}`
 
-Roots are resolved and each counted once; a missing root is allowed and counts nothing, while one that cannot be resolved (a symlink loop, or a path with a NUL) fails the request with `invalid_request`. Without `excludes`, each root uses its registered exclusions, or, inside a registered folder, that folder's (as absolute paths); a root that one of those inherited exclusions covers counts nothing. `index_folders` treats `roots` and `excludes` the same way.
+Roots are resolved and each counted once; a missing root is allowed and counts nothing, while one that cannot be resolved (a symlink loop, a path with a NUL, or a `~user` naming no user) fails the request with `invalid_request`. Without `excludes`, each root uses its registered exclusions, or, inside a registered folder, that folder's (as absolute paths); a root that one of those inherited exclusions covers counts nothing. `index_folders` treats `roots` and `excludes` the same way.
 
 Response: `{"roots": [str], "counts": {"image": int, "pdf": int, "document": int, "audio": int, "video": int}, "total_files": int, "total_bytes": int, "pending_files": int, "pending_bytes": int, "estimated_seconds": float}`. `pending_*` are the files `index_folders` would process now: new files, changed ones (size or mtime), and ones whose pipeline changed; an unchanged file that failed under the same pipeline is not pending. `estimated_seconds` is a flat per-file guess by kind. `roots` are the resolved roots, each once, in request order, as `index_folders` registers them and lists them in `status` `runs` and `queued`; a root an inherited exclusion covers is listed too.
 
 ### `index_folders`
 Request: `{"cmd": "index_folders", "roots": ["/abs/dir", ...], "excludes": [], "steps": int | null, "batch_size": 32, "include_code": false}`
 
-Each root is registered with the exclusions it was indexed with: `excludes` when given, else as for `estimate`, so indexing a registered folder again without `excludes` keeps its own. Requests run one at a time, whatever their folders, in the order they came in: a request waits for every older one to end before it reads folder settings or walks, and `status` lists it as a `scanning` run meanwhile. A request made while paused is queued at once (`status` lists it under `queued`, with the folders resolved when it came in) and replies `"state": "paused"`. One already waiting when the pause comes stays in `runs` until every older request has ended or been queued; then it is queued behind them, without walking, and replies `"state": "paused"`. A request paused mid-run keeps its place, ahead of newer ones, and so does one paused by a GPU `yield_block` lease, which pauses indexing as `pause` does. `resume` runs the queue in order; a request made meanwhile waits for it.
+Each root is registered with the exclusions it was indexed with: `excludes` when given, else as for `estimate`, so indexing a registered folder again without `excludes` keeps its own. Requests run one at a time, whatever their folders, in the order they came in: a request waits for every older one to end before it reads folder settings or walks, and `status` lists it as a `scanning` run meanwhile. A request made while paused is queued at once (`status` lists it under `queued`, with the folders resolved when it came in) and replies `"state": "paused"`. One already waiting when the pause comes stays in `runs` until every older request has ended or been queued; then it is queued behind them, without walking, and replies `"state": "paused"`. A request paused mid-run keeps its place, ahead of newer ones. While a GPU `yield_block` lease is active, a `"device": "gpu"` request holds where it is, still in `runs` and ahead of newer requests, and goes on once the lease ends; an `"auto"` one runs on the CPU. `resume` runs the queue in order; a request made meanwhile waits for it.
 
 Indexes up to `steps` batches (or until complete when `steps` is omitted/null) across images (with fast OCR), PDFs (born-digital per page, fast OCR for scanned pages), documents (chunked stretches with character offsets), audio (overlapping 30 s windows), and video (60 s visual segments + 30 s audio windows).
 Persists progress per file so pause/kill/resume never loses more than the in-flight item.
@@ -63,7 +63,7 @@ Persists progress per file so pause/kill/resume never loses more than the in-fli
 ### `pause` / `resume`
 Request: `{"cmd": "pause"}` / `{"cmd": "resume"}`
 
-Pauses or resumes indexing cleanly between items.
+Pauses or resumes indexing cleanly between items. `resume` replies with the indexing `state` that `status` reports once the queue it ran has ended or paused.
 
 ### `search`
 Request: `{"cmd": "search", "query": "...", "kinds": ["image", "pdf", "document", "audio", "video"], "roots": [...], "limit": 50, "mode": "hybrid"|"fts"|"semantic"}`
