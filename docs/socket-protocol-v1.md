@@ -37,7 +37,7 @@ Response fields:
 - `requests`: every `index_folders` request (either `wait`) that has not ended, plus those that ended in the last 10 minutes (at most 64 of them: once more have ended, the earliest to end is dropped first; one not ended is never dropped), in id order: `{"request": int, "roots": [str], "state": "waiting"|"running"|"paused"|"done"|"failed", "scanning": bool, "total_files": int, "total_bytes": int, "done_files": int, "done_bytes": int, "error": str | null}`. `roots`, `scanning`, `total_*` and `done_*` are as in `runs`, which lists the `waiting` and `running` requests; `queued` lists the `paused` ones.
   - `waiting`: waits for older requests to end or be queued. `running`: its turn came; it walks its folders (`scanning`, `total_*` 0), indexes, or holds for a GPU `yield_block` lease.
   - `paused`: queued by a pause, under the same id; `total_*`/`done_*` stay as when it paused, and `resume` runs it again, walking anew.
-  - `done`: ended normally, also with nothing to do or after its `steps`. `failed`: ended with an error, which `error` gives (`"cancelled"` when the server cancelled it, as it does each `"wait": false` request still unfinished when it stops). Either way its turn passes to the next request.
+  - `done`: ended normally, also with nothing to do or after its `steps`. `failed`: ended with an error, which `error` gives (`"cancelled"` when the server cancelled it, as it does each request waiting its turn or running when it stops). Either way its turn passes to the next request.
   - Ids are positive integers, increasing, unique within an `instance`.
 - `instance`: a random string fixed for the daemon process's life. When it changes, the daemon restarted and every request id held is gone.
 - `gpu`: `{"gpu_resident": bool, "driver_vram_free_bytes": int | null, "peak_vram_mib": int, "active_gpu_rpcs": int, "active_leases": [{"lease_id", "client", "purpose", "expires_in_s", "active_job"}]}`
@@ -89,6 +89,9 @@ The reply comes at once; the request then runs in the background exactly as a `"
 - Otherwise a new request starts: `{"request": int, "state": "waiting", "roots": [str], "joined": false}`, plus `pending_files`/`pending_bytes` when `confirm` was given. A new request has not taken its first step when the reply is made, so it is always `waiting`; `status` shows it move on.
 
 `confirm` and `confirmed_roots` are refused (`invalid_request`) with `"wait": true`; without `confirm`, `confirmed_roots` is ignored.
+
+### Shutdown
+When the daemon begins to stop, it first stops admitting indexing: from then on `index_folders` (either `wait`) and `resume` fail with code `shutting_down`, and so does a `"wait": false` request whose consent estimate ends after that. It then cancels every request waiting its turn or running, whatever started it (a `"wait": false` request, a `"wait": true` one, or `resume` running the queue), and waits for each to stop, its folder walk included, before it drains clients and closes the index. Each ends `failed` with `"cancelled"`; paused requests stay queued until the daemon exits.
 
 ### `pause` / `resume`
 Request: `{"cmd": "pause"}` / `{"cmd": "resume"}`

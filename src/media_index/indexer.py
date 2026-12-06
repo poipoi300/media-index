@@ -560,6 +560,11 @@ class MediaIndexer:
         self._turn_changed = asyncio.Event()
         # ``wait: false`` requests run here, referenced until they end.
         self._background: set[asyncio.Task[None]] = set()
+        # Each task running a request attempt, whatever started it: a background task, a
+        # ``wait: true`` handler, or ``resume`` running the queue. Shutdown ends them all.
+        self._executing: set[asyncio.Task[Any]] = set()
+        #: Set once shutdown begins: from then on, nothing new is admitted.
+        self._closing = False
         #: When requests end, for how long ``status`` keeps them.
         self.clock: Callable[[], float] = time.monotonic
         self._control_barrier: Callable[[], Awaitable[None]] | None = None
@@ -716,6 +721,7 @@ class MediaIndexer:
 
     async def resume(self) -> dict[str, Any]:
         """Resume indexing; continues all interrupted jobs from their last committed file."""
+        self._admit()
         self._pause_event.set()
         if not self._queued:
             return {"state": self._indexing_state(), "resumed": False}
@@ -729,6 +735,7 @@ class MediaIndexer:
 
         try:
             while queue := self._queued:
+                self._admit()
                 res = await self._index(queue[0])
                 last_meta = {
                     "layout_space_id": res["layout_space_id"],
@@ -1131,6 +1138,7 @@ class MediaIndexer:
         follows it by id. ``confirm_above_bytes`` asks for consent first, which
         ``confirmed_roots`` gives; both need ``wait=False``.
         """
+        self._admit()
         if wait and (confirm_above_bytes is not None or confirmed_roots is not None):
             raise ProtocolError(
                 "invalid_request", "'confirm' and 'confirmed_roots' need \"wait\": false"
@@ -1180,6 +1188,8 @@ class MediaIndexer:
             job.roots, job.excludes, include_code=job.include_code, pool=job.pool
         )
         pending = {key: estimate[key] for key in ("pending_files", "pending_bytes")}
+        # Shutdown may have begun while it was estimated.
+        self._admit()
         # An identical request may have started while this one was estimated.
         if (joined := self._joinable(job)) is not None:
             return self._named(joined, joined=True, **pending)
@@ -1232,14 +1242,30 @@ class MediaIndexer:
         task.add_done_callback(finished)
         return req
 
-    async def cancel_background(self) -> None:
-        """Cancel the ``wait: false`` requests still running and wait until they have ended,
-        each walk they await too, so nothing reads or writes after this returns."""
-        while self._background:
-            tasks = list(self._background)
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+    def _admit(self) -> None:
+        """Refuse new indexing once shutdown has begun."""
+        if self._closing:
+            raise ProtocolError(
+                "shutting_down", "media-index is shutting down and admits no new indexing"
+            )
+
+    def start_admitting(self) -> None:
+        """Admit indexing again, as a server starting over this indexer does."""
+        self._closing = False
+
+    def stop_admitting(self) -> None:
+        """Refuse new indexing from now on: ``index_folders``, ``resume``, and a request whose
+        consent estimate ends after this."""
+        self._closing = True
+
+    async def end_requests(self) -> None:
+        """Cancel every task running a request, whatever started it, and every background
+        request not yet started, and wait until they have ended, each walk they await too, so
+        that once admission is closed nothing reads or writes the index after this returns."""
+        tasks = (self._executing | self._background) - {asyncio.current_task()}
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     @staticmethod
     def _named(req: _Request, *, joined: bool, **pending: int) -> dict[str, Any]:
@@ -1289,6 +1315,9 @@ class MediaIndexer:
         pruned = 0
         root_fds: dict[str, int] = {}
         error: str | None = None
+        executing = asyncio.current_task()
+        if executing is not None:
+            self._executing.add(executing)
 
         # All of it runs under the cleanup that ends its turn: however early it fails, it never
         # holds up newer requests.
@@ -1649,6 +1678,8 @@ class MediaIndexer:
             self._pass_turn()
             for fd in root_fds.values():
                 os.close(fd)
+            if executing is not None:
+                self._executing.discard(executing)
 
     async def _prune_stale(self, root_str: str, live: set[str], before: float) -> int:
         """Forget the files indexed and failures recorded under ``root_str`` that the walk did

@@ -124,6 +124,7 @@ class MediaIndexServer:
 
     async def start(self) -> None:
         """Bind privately (no umask across await) and start listening."""
+        self.indexer.start_admitting()
         sock = _bind_private_unix_socket(self.socket_path)
         self._listen_sock = sock
         self._owned_socket = True
@@ -166,7 +167,11 @@ class MediaIndexServer:
         self._owned_socket = False
 
     async def stop(self) -> None:
-        """Close listener, disconnect idle clients, drain in-flight RPCs, and unlink socket."""
+        """Close admission and the listener, end every indexing request, disconnect idle
+        clients, drain in-flight RPCs, and unlink the socket."""
+        # Admission closes first, and every task running a request ends, whatever started it,
+        # before clients drain and before whoever owns the store closes it.
+        self.indexer.stop_admitting()
         self._stopping = True
         self._stop_event.set()
         if self._server is not None:
@@ -175,12 +180,9 @@ class MediaIndexServer:
         for writer in list(self._client_writers):
             with suppress(Exception):
                 writer.close()
-        # Background requests are the server's to end, before whoever owns the store closes it;
-        # once they have, a client waiting behind them drains, and any it started end too.
-        await self.indexer.cancel_background()
+        await self.indexer.end_requests()
         if self._client_tasks:
             await asyncio.gather(*list(self._client_tasks), return_exceptions=True)
-        await self.indexer.cancel_background()
         if self._server is not None:
             with suppress(Exception):
                 await self._server.wait_closed()

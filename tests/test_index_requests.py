@@ -7,7 +7,7 @@ import asyncio
 import os
 import sqlite3
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -951,3 +951,115 @@ async def test_status_reports_a_request_running_as_soon_as_it_is_accepted(
     assert (await indexer.status())["indexing"]["state"] == "paused"
     await _settled(indexer)
     assert (await _consistent(indexer))["state"] == "paused"
+
+
+@pytest.mark.parametrize("started_by", ["resume", "wait_true"])
+async def test_stopping_the_server_ends_a_request_a_client_handler_runs(
+    store: MediaIndexStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, started_by: str
+) -> None:
+    root = tmp_path / "notes"
+    _notes(root, [10])
+    indexer = _indexer(store)
+    server = MediaIndexServer(indexer, tmp_path / "unused.sock")
+    held = _HeldWalk(monkeypatch)
+    fd_ok: list[bool] = []
+
+    def check_fd() -> None:
+        # The walk still reads through its folder's descriptor after it is released.
+        os.fstat(held.args[1])
+        fd_ok.append(True)
+
+    held.then = check_fd
+    try:
+        if started_by == "resume":
+            # A ``wait: false`` request queued by a pause, then run by a client's ``resume``.
+            indexer.pause()
+            await indexer.index_folders([str(root)], wait=False)
+            await _settled(indexer)
+            handler = asyncio.ensure_future(indexer.resume())
+        else:
+            handler = asyncio.ensure_future(indexer.index_folders([str(root)]))
+        await held.walking()
+        stopping = asyncio.ensure_future(server.stop())
+        await asyncio.sleep(0.05)
+        # Stopping waits for the walk, which the request's descriptor serves.
+        assert not stopping.done()
+        held.release.set()
+        await stopping
+        assert handler.cancelled()
+        assert fd_ok == [True]
+        ended = (await _requests(indexer))[1]
+        assert (ended["state"], ended["error"]) == ("failed", "cancelled")
+        # Nothing was committed after the stop began.
+        assert (await indexer.status())["indexing"]["indexed_files"] == 0
+    finally:
+        held.release.set()
+
+
+@pytest.mark.usefixtures("local_mounts")
+async def test_a_consent_estimate_in_flight_when_stopping_admits_nothing(
+    store: MediaIndexStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "notes"
+    _notes(root, [10])
+    indexer = _indexer(store)
+    server = MediaIndexServer(indexer, tmp_path / "unused.sock")
+    real = indexer._estimate
+    gate = asyncio.Event()
+    estimating: list[bool] = []
+
+    async def gated(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        estimating.append(True)
+        await gate.wait()
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(indexer, "_estimate", gated)
+    replies: list[dict[str, Any]] = []
+
+    async def asking() -> None:
+        replies.append(
+            await indexer.index_folders([str(root)], wait=False, confirm_above_bytes=_LOTS)
+        )
+
+    ask = asyncio.ensure_future(asking())
+    # It is a client's request: stopping drains it.
+    server._client_tasks.add(ask)
+    await _until(lambda: len(estimating) == 1)
+    stopping = asyncio.ensure_future(server.stop())
+    await asyncio.sleep(0.05)
+    assert not stopping.done()
+    # The estimate ends while the clients drain.
+    gate.set()
+    await stopping
+    with pytest.raises(ProtocolError) as refused:
+        await ask
+    assert (refused.value.code, replies) == ("shutting_down", [])
+    indexing = (await indexer.status())["indexing"]
+    assert (indexing["requests"], indexing["indexed_files"]) == ([], 0)
+    assert indexer._background == set()
+
+
+async def test_a_stopping_server_refuses_new_indexing(
+    store: MediaIndexStore, tmp_path: Path
+) -> None:
+    root = tmp_path / "notes"
+    _notes(root, [10])
+    indexer = _indexer(store)
+    indexer.pause()
+    await indexer.index_folders([str(root)])
+    server = MediaIndexServer(indexer, tmp_path / "unused.sock")
+    await server.stop()
+    attempts: list[Callable[[], Awaitable[Any]]] = [
+        lambda: indexer.index_folders([str(root)]),
+        lambda: indexer.index_folders([str(root)], wait=False),
+        indexer.resume,
+    ]
+    for attempt in attempts:
+        with pytest.raises(ProtocolError) as refused:
+            await attempt()
+        assert refused.value.code == "shutting_down"
+        assert "shutting down" in refused.value.message
+    # The queued request stays queued; nothing else was admitted.
+    indexing = await _consistent(indexer)
+    assert [(r["request"], r["state"]) for r in indexing["requests"]] == [(1, "paused")]
+    assert indexing["indexed_files"] == 0
