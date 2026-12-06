@@ -382,17 +382,13 @@ def _discover_with_stats(
     excludes: Sequence[str] = (),
     *,
     include_code: bool = False,
-    strict: bool = False,
 ) -> tuple[list[tuple[Path, Path, str, int, int]], bool]:
     """Walk the already-resolved ``resolved_root`` like :func:`discover_files`, keeping each
     file's size and mtime. It is opened without following links: one swapped in since it was
-    resolved is not walked. One that cannot be opened counts nothing, or with ``strict``
-    raises the ``OSError``."""
+    resolved is not walked."""
     try:
         root_fd = open_directory_fd(resolved_root)
     except OSError:
-        if strict:
-            raise
         return [], False
     try:
         return _discover_files_anchored(
@@ -789,11 +785,8 @@ class MediaIndexer:
         *,
         include_code: bool | None,
         pool: PoolMode,
-        strict: bool = False,
     ) -> dict[str, Any]:
-        """:meth:`estimate` of folders already resolved, pending for ``pool``'s layout. With
-        ``strict``, a folder it cannot open (missing, unreadable, or swapped for a link) is
-        ``invalid_request`` instead of counting nothing."""
+        """:meth:`estimate` of folders already resolved, pending for ``pool``'s layout."""
         layout_id = self.backend.layout_space_id(pool)
         counts: dict[str, int] = {
             "image": 0,
@@ -818,18 +811,9 @@ class MediaIndexer:
                 else (cfg.include_code if cfg is not None else False)
             )
             # The walk runs off the event loop so searches keep answering meanwhile.
-            try:
-                found, _ = await _run_in_thread_shielded(
-                    _discover_with_stats,
-                    resolved,
-                    eff_excludes,
-                    include_code=eff_code,
-                    strict=strict,
-                )
-            except OSError as exc:
-                raise ProtocolError(
-                    "invalid_request", f"Cannot read {resolved}: {exc.strerror or exc}"
-                ) from exc
+            found, _ = await _run_in_thread_shielded(
+                _discover_with_stats, resolved, eff_excludes, include_code=eff_code
+            )
             for n, (path, _rel, kind, size, mtime_ns) in enumerate(found, start=1):
                 if n % _YIELD_EVERY == 0:
                     await asyncio.sleep(0)
@@ -1190,22 +1174,16 @@ class MediaIndexer:
         if confirm_above_bytes is None:
             return self._named(self._run_in_background(job), joined=False)
         resolved = [str(root) for root in job.roots]
-        consented = confirmed_roots is not None and set(confirmed_roots) == set(resolved)
         # Taken whenever consent may be asked, as ``estimate`` takes it, off the event loop: of
         # the folders the request resolved, for its pool, so it counts the work it would do.
-        # Consent rests only on an estimate that read every folder; one already given does not.
         estimate = await self._estimate(
-            job.roots,
-            job.excludes,
-            include_code=job.include_code,
-            pool=job.pool,
-            strict=not consented,
+            job.roots, job.excludes, include_code=job.include_code, pool=job.pool
         )
         pending = {key: estimate[key] for key in ("pending_files", "pending_bytes")}
         # An identical request may have started while this one was estimated.
         if (joined := self._joinable(job)) is not None:
             return self._named(joined, joined=True, **pending)
-        if not consented:
+        if confirmed_roots is None or set(confirmed_roots) != set(resolved):
             why = self._consent_reasons(job.roots, estimate["pending_bytes"], confirm_above_bytes)
             if why:
                 return {"state": "needs_consent", "why": why, "roots": resolved, **pending}

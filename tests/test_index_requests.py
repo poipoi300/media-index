@@ -765,11 +765,11 @@ async def test_the_consent_estimate_counts_the_work_of_the_requests_own_pool(
 
 
 @pytest.mark.usefixtures("local_mounts")
-async def test_consent_is_refused_for_a_folder_swapped_for_a_link_before_its_estimate(
+async def test_the_consent_estimate_walks_the_folders_the_request_resolved(
     store: MediaIndexStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root, big = tmp_path / "notes", tmp_path / "big"
-    _notes(root, [10, 20])
+    _notes(root, [])
     _notes(big, [10, 20])
     indexer = _indexer(store)
     real = indexer_module._resolve_roots
@@ -778,62 +778,19 @@ async def test_consent_is_refused_for_a_folder_swapped_for_a_link_before_its_est
     def resolve_then_swap(roots: Any) -> Any:
         resolved.append(real(roots))
         if len(resolved) == 1:
-            # Once resolved, the folder becomes a link to another, which the estimate cannot
-            # read through: consent must not rest on it.
+            # Once resolved, the folder becomes a link to another: the request must not
+            # follow it, so neither may its estimate.
             root.rename(tmp_path / "moved")
             root.symlink_to(big)
         return resolved[-1]
 
     monkeypatch.setattr(indexer_module, "_resolve_roots", resolve_then_swap)
-    with pytest.raises(ProtocolError) as refused:
-        await indexer.index_folders([str(root)], wait=False, confirm_above_bytes=_LOTS)
-    assert refused.value.code == "invalid_request"
-    assert str(root) in refused.value.message
+    reply = await indexer.index_folders([str(root)], wait=False, confirm_above_bytes=0)
     assert len(resolved) == 1
-    # Restored, the folder is still not indexed: nothing started.
-    root.unlink()
-    (tmp_path / "moved").rename(root)
+    assert (reply["state"], reply["pending_files"], reply["pending_bytes"]) == ("waiting", 0, 0)
     await _settled(indexer)
-    indexing = (await indexer.status())["indexing"]
-    assert (indexing["requests"], indexing["runs"], indexing["indexed_files"]) == ([], [], 0)
-
-
-@pytest.mark.usefixtures("local_mounts")
-@pytest.mark.parametrize("problem", ["missing", "unreadable"])
-async def test_consent_is_refused_for_a_folder_its_estimate_cannot_read(
-    store: MediaIndexStore, tmp_path: Path, problem: str
-) -> None:
-    root = tmp_path / "notes"
-    if problem == "unreadable":
-        if os.geteuid() == 0:
-            pytest.skip("root reads any folder")
-        _notes(root, [10])
-        root.chmod(0)
-    indexer = _indexer(store)
-    try:
-        with pytest.raises(ProtocolError) as refused:
-            await indexer.index_folders([str(root)], wait=False, confirm_above_bytes=_LOTS)
-        assert refused.value.code == "invalid_request"
-        assert str(root) in refused.value.message
-        assert (await indexer.status())["indexing"]["requests"] == []
-        # Consent already given for that folder stands, and without ``confirm`` none is
-        # asked: both start, as before, and the run skips the folder it cannot open.
-        given = await indexer.index_folders(
-            [str(root)], wait=False, confirm_above_bytes=_LOTS, confirmed_roots=[str(root)]
-        )
-        assert (given["request"], given["state"]) == (1, "waiting")
-        await _settled(indexer)
-        unasked = await indexer.index_folders([str(root)], wait=False)
-        assert (unasked["request"], unasked["state"]) == (2, "waiting")
-        await _settled(indexer)
-        requests = await _requests(indexer)
-        assert [(req["state"], req["total_files"]) for req in requests.values()] == [
-            ("done", 0),
-            ("done", 0),
-        ]
-    finally:
-        if root.exists():
-            root.chmod(0o755)
+    assert (await _requests(indexer))[1]["total_files"] == 0
+    assert (await indexer.status())["indexing"]["indexed_files"] == 0
 
 
 async def test_stopping_the_server_cancels_and_drains_background_requests(
