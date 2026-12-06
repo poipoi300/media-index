@@ -376,7 +376,9 @@ class MediaIndexServer:
                 if raw_code is MISSING or raw_code is None
                 else validate_bool(raw_code, "include_code")
             )
-            return self.indexer.estimate(roots, excludes=excludes, include_code=est_include_code)
+            return await self.indexer.estimate(
+                roots, excludes=excludes, include_code=est_include_code
+            )
 
         if cmd == "index_folders":
             roots = validate_str_list(req.get("roots", MISSING), "roots", allow_empty=False)

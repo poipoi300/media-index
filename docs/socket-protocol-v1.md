@@ -31,7 +31,8 @@ Every vector-producing or text-scoring response includes:
 Request: `{"cmd": "status"}`
 
 Response fields:
-- `indexing`: `{"state": "idle"|"running"|"paused", "indexed_files": int, "indexed_units": int, "counts_by_kind": {kind: int}, "failed_files": int, "failed_paths": {path: error}, "total_estimated": int, "roots": [str]}`
+- `indexing`: `{"state": "idle"|"running"|"paused", "indexed_files": int, "indexed_units": int, "counts_by_kind": {kind: int}, "failed_files": int, "failed_paths": {path: error}, "total_estimated": int, "roots": [str], "runs": [run]}`
+- `runs`: one entry per `index_folders` request still running, `{"roots": [str], "state": "running", "total_files": int, "total_bytes": int, "done_files": int, "done_bytes": int}`. `roots` are the resolved folders the request names; `total_*` are the files that run found to index (new, changed, or re-piped, as `estimate`'s `pending_*`), and `done_*` those it has finished, indexed or failed. A run leaves the list when its request returns, including when it pauses.
 - `gpu`: `{"gpu_resident": bool, "driver_vram_free_bytes": int | null, "peak_vram_mib": int, "active_gpu_rpcs": int, "active_leases": [{"lease_id", "client", "purpose", "expires_in_s", "active_job"}]}`
 - `backend`: `{"model_id": str, "representation": str, "dim": int, "default_layout_space_id": str}`
 
@@ -46,7 +47,7 @@ Response fields:
 ### `estimate`
 Request: `{"cmd": "estimate", "roots": ["/abs/dir", ...], "excludes": ["sub"], "include_code": false}`
 
-Response: counts by file kind (`{"image": int, "pdf": int, "document": int, "audio": int, "video": int}`), total files, and estimated duration in seconds.
+Response: `{"counts": {"image": int, "pdf": int, "document": int, "audio": int, "video": int}, "total_files": int, "total_bytes": int, "pending_files": int, "pending_bytes": int, "estimated_seconds": float}`. `pending_*` are the files `index_folders` would process now: new files, changed ones (size or mtime), and ones whose pipeline changed; an unchanged file that failed under the same pipeline is not pending. `estimated_seconds` is a flat per-file guess by kind.
 
 ### `index_folders`
 Request: `{"cmd": "index_folders", "roots": ["/abs/dir", ...], "excludes": [], "steps": int | null, "batch_size": 32, "include_code": false}`

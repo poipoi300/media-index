@@ -51,6 +51,9 @@ from media_index.store import (
 )
 
 ESTIMATED_SECONDS_PER_IMAGE = 0.04
+# Files checked against the index between yields to the event loop, so a large folder's
+# checks never hold up searches for long.
+_YIELD_EVERY = 1000
 ESTIMATED_SECONDS_BY_KIND: dict[str, float] = {
     "image": 0.04,
     "pdf": 0.25,
@@ -121,6 +124,32 @@ class IndexingState:
     state: str = "idle"  # "idle" | "running" | "paused"
     total_estimated: int = 0
     processed_in_run: int = 0
+
+
+@dataclass(slots=True)
+class _RunProgress:
+    """One ``index_folders`` run's work: the files it found to index and those it has done."""
+
+    roots: tuple[str, ...]
+    total_files: int
+    total_bytes: int
+    done_files: int = 0
+    done_bytes: int = 0
+
+    def advance(self, size: int) -> None:
+        """A file ended, indexed or failed."""
+        self.done_files += 1
+        self.done_bytes += size
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "roots": list(self.roots),
+            "state": "running",
+            "total_files": self.total_files,
+            "total_bytes": self.total_bytes,
+            "done_files": self.done_files,
+            "done_bytes": self.done_bytes,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +263,26 @@ def _discover_images_anchored(
     return images, complete
 
 
+def _discover_with_stats(
+    root: Path,
+    excludes: Sequence[str] = (),
+    *,
+    include_code: bool = False,
+) -> tuple[list[tuple[Path, Path, str, int, int]], bool]:
+    """Walk ``root`` like :func:`discover_files`, keeping each file's size and mtime."""
+    resolved_root = root.expanduser().resolve()
+    try:
+        root_fd = open_directory_fd(resolved_root)
+    except OSError:
+        return [], False
+    try:
+        return _discover_files_anchored(
+            resolved_root, root_fd, excludes=excludes, include_code=include_code
+        )
+    finally:
+        os.close(root_fd)
+
+
 def discover_files(
     root: Path,
     excludes: Sequence[str] = (),
@@ -241,17 +290,7 @@ def discover_files(
     include_code: bool = False,
 ) -> tuple[list[tuple[Path, str]], bool]:
     """Walk ``root`` yielding safe regular indexable ``(path, kind)`` pairs."""
-    resolved_root = root.expanduser().resolve()
-    try:
-        root_fd = open_directory_fd(resolved_root)
-    except OSError:
-        return [], False
-    try:
-        entries, scan_complete = _discover_files_anchored(
-            resolved_root, root_fd, excludes=excludes, include_code=include_code
-        )
-    finally:
-        os.close(root_fd)
+    entries, scan_complete = _discover_with_stats(root, excludes, include_code=include_code)
     return [(abs_path, kind) for abs_path, _, kind, _, _ in entries], scan_complete
 
 
@@ -304,6 +343,8 @@ class MediaIndexer:
         self._pause_event.set()
         self._paused_jobs: list[_PausedIndexJob] = []
         self._active_index_runs = 0
+        self._runs: dict[int, _RunProgress] = {}
+        self._next_run = 0
         self._control_barrier: Callable[[], Awaitable[None]] | None = None
 
     def add_root(
@@ -435,14 +476,19 @@ class MediaIndexer:
             "errors": merged_errors,
         }
 
-    def estimate(
+    async def estimate(
         self,
         roots: Sequence[str],
         excludes: Sequence[str] = (),
         *,
         include_code: bool | None = None,
     ) -> dict[str, Any]:
-        """Count discoverable files by kind under ``roots`` and estimate indexing duration."""
+        """Count discoverable files by kind under ``roots``, their bytes, and those still to index.
+
+        ``pending_files``/``pending_bytes`` are what ``index_folders`` would process now: new
+        files, changed ones, and ones whose pipeline changed. Unchanged failures are not pending.
+        """
+        layout_id = self.backend.layout_space_id(self.default_pool)
         counts: dict[str, int] = {
             "image": 0,
             "pdf": 0,
@@ -451,6 +497,9 @@ class MediaIndexer:
             "video": 0,
         }
         total = 0
+        total_bytes = 0
+        pending_files = 0
+        pending_bytes = 0
         est_seconds = 0.0
         for raw_root in roots:
             resolved = Path(raw_root).expanduser().resolve()
@@ -460,17 +509,50 @@ class MediaIndexer:
                 if include_code is not None
                 else (cfg.include_code if cfg is not None else False)
             )
-            found, _ = discover_files(resolved, excludes=excludes, include_code=eff_code)
-            for _path, kind in found:
+            # The walk runs off the event loop so searches keep answering meanwhile.
+            found, _ = await asyncio.to_thread(
+                _discover_with_stats, resolved, excludes, include_code=eff_code
+            )
+            for n, (path, _rel, kind, size, mtime_ns) in enumerate(found, start=1):
+                if n % _YIELD_EVERY == 0:
+                    await asyncio.sleep(0)
                 counts[kind] = counts.get(kind, 0) + 1
                 total += 1
+                total_bytes += size
                 est_seconds += ESTIMATED_SECONDS_BY_KIND.get(kind, ESTIMATED_SECONDS_PER_IMAGE)
+                if self._needs_indexing(str(path), kind, size, mtime_ns, layout_id):
+                    pending_files += 1
+                    pending_bytes += size
         self._state.total_estimated = total
         return {
             "counts": counts,
             "total_files": total,
+            "total_bytes": total_bytes,
+            "pending_files": pending_files,
+            "pending_bytes": pending_bytes,
             "estimated_seconds": round(est_seconds, 2),
         }
+
+    def _needs_indexing(
+        self, path: str, kind: str, size: int, mtime_ns: int, layout_id: str
+    ) -> bool:
+        """Whether ``index_folders`` would process this file: new, changed, or re-piped.
+
+        An unchanged file that failed under the same pipeline is not retried.
+        """
+        expected_sig = self._pipeline_sig(kind)
+        for known in (
+            self.store.get_file_meta(path, layout_id),
+            self.store.get_file_failure(path, layout_id),
+        ):
+            if (
+                known is not None
+                and known.size == size
+                and known.mtime_ns == mtime_ns
+                and known.pipeline_sig == expected_sig
+            ):
+                return False
+        return True
 
     async def _build_non_image_units(
         self,
@@ -775,6 +857,7 @@ class MediaIndexer:
         skipped = 0
         pruned = 0
         root_fds: dict[str, int] = {}
+        run_id: int | None = None
 
         try:
             for raw_root in roots:
@@ -793,7 +876,9 @@ class MediaIndexer:
                     else (folder_cfg.include_code if folder_cfg is not None else False)
                 )
                 eff_deepseek = folder_cfg.deepseek_ocr if folder_cfg is not None else False
-                discovered, scan_complete = _discover_files_anchored(
+                # The walk runs off the event loop so searches keep answering meanwhile.
+                discovered, scan_complete = await asyncio.to_thread(
+                    _discover_files_anchored,
                     resolved_root,
                     root_fds[root_str],
                     excludes=excludes,
@@ -802,24 +887,13 @@ class MediaIndexer:
                 if scan_complete:
                     live_set = {str(abs_path) for abs_path, _, _, _, _ in discovered}
                     pruned += self.store.prune_missing_under_root(root_str, live_set)
-                for file_path, rel_path, kind, st_size, st_mtime_ns in discovered:
-                    path_str = str(file_path)
-                    existing = self.store.get_file_meta(path_str, layout_id)
-                    expected_sig = self._pipeline_sig(kind)
-                    if (
-                        existing is not None
-                        and existing.size == st_size
-                        and existing.mtime_ns == st_mtime_ns
-                        and existing.pipeline_sig == expected_sig
-                    ):
-                        skipped += 1
-                        continue
-                    failed = self.store.get_file_failure(path_str, layout_id)
-                    if (
-                        failed is not None
-                        and failed.size == st_size
-                        and failed.mtime_ns == st_mtime_ns
-                        and failed.pipeline_sig == expected_sig
+                for n, (file_path, rel_path, kind, st_size, st_mtime_ns) in enumerate(
+                    discovered, start=1
+                ):
+                    if n % _YIELD_EVERY == 0:
+                        await asyncio.sleep(0)
+                    if not self._needs_indexing(
+                        str(file_path), kind, st_size, st_mtime_ns, layout_id
                     ):
                         skipped += 1
                         continue
@@ -828,6 +902,14 @@ class MediaIndexer:
                     )
 
             self._state.total_estimated = skipped + len(pending)
+            run_id = self._next_run
+            self._next_run += 1
+            run = _RunProgress(
+                roots=tuple(root_fds),
+                total_files=len(pending),
+                total_bytes=sum(item[4] for item in pending),
+            )
+            self._runs[run_id] = run
             indexed = 0
             errors: dict[str, str] = {}
             steps_done = 0
@@ -882,6 +964,7 @@ class MediaIndexer:
                                 pipeline_sig=self._pipeline_sig(kind),
                             )
                         read_failures += 1
+                        run.advance(st_size)
                         continue
                     if kind == "image":
                         read_images.append(
@@ -965,6 +1048,7 @@ class MediaIndexer:
                                 error=err_msg,
                             )
                             committed_in_chunk += 1
+                            run.advance(size)
                             continue
                         img_opts = (
                             replace(self.document_options, deepseek_ocr_enabled=True)
@@ -1002,6 +1086,7 @@ class MediaIndexer:
                             relative_path=rel_path,
                         )
                         committed_in_chunk += 1
+                        run.advance(size)
                         if wrote:
                             indexed += 1
                             self._state.processed_in_run += 1
@@ -1050,6 +1135,7 @@ class MediaIndexer:
                             err_msg = str(exc)
                             errors[path_str] = err_msg
                             committed_in_chunk += 1
+                            run.advance(size)
                             if _is_transient_device_error(exc):
                                 # VRAM is transient, not a property of the file: retry next run.
                                 continue
@@ -1079,6 +1165,7 @@ class MediaIndexer:
                             relative_path=rel_path,
                         )
                         committed_in_chunk += 1
+                        run.advance(size)
                         if wrote:
                             indexed += 1
                             self._state.processed_in_run += 1
@@ -1122,6 +1209,8 @@ class MediaIndexer:
                 "errors": errors,
             }
         finally:
+            if run_id is not None:
+                self._runs.pop(run_id, None)
             self._active_index_runs = max(0, self._active_index_runs - 1)
             for fd in root_fds.values():
                 os.close(fd)
@@ -1672,6 +1761,7 @@ class MediaIndexer:
                 "failed_paths": failed_paths,
                 "total_estimated": self._state.total_estimated,
                 "roots": [root for root, _ in folders],
+                "runs": [run.as_dict() for run in self._runs.values()],
             },
             "gpu": await self.gpu.status_dict(),
             "backend": {
