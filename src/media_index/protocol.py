@@ -147,6 +147,13 @@ def validate_positive_int(
     return value
 
 
+def validate_non_negative_int(value: Any, field: str) -> int:
+    """Validate a strict non-negative integer (rejecting booleans, floats and null)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ProtocolError("invalid_request", f"Field {field!r} must be a non-negative integer")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class SearchHit:
     """One hybrid search hit matching the v1 protocol (Strata-compatible)."""

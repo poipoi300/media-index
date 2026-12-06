@@ -102,8 +102,15 @@ class MediaIndexClient:
         batch_size: int = 32,
         pool: PoolMode = "mean",
         device: DeviceRequest = "auto",
+        wait: bool = True,
+        confirm_above_bytes: int | None = None,
+        confirmed_roots: Sequence[str] | None = None,
     ) -> dict[str, Any]:
-        """Index ``roots``; without ``excludes``, each folder keeps its registered exclusions."""
+        """Index ``roots``; without ``excludes``, each folder keeps its registered exclusions.
+
+        With ``wait=False`` the reply names the request (``status`` follows it) and comes at once;
+        ``confirm_above_bytes`` then asks for consent first, which ``confirmed_roots`` gives.
+        """
         payload: dict[str, Any] = {
             "cmd": "index_folders",
             "roots": list(roots),
@@ -114,6 +121,12 @@ class MediaIndexClient:
         }
         if excludes is not None:
             payload["excludes"] = list(excludes)
+        if not wait:
+            payload["wait"] = False
+        if confirm_above_bytes is not None:
+            payload["confirm"] = {"above_bytes": confirm_above_bytes}
+        if confirmed_roots is not None:
+            payload["confirmed_roots"] = list(confirmed_roots)
         return self.request(payload)
 
     def vectors(

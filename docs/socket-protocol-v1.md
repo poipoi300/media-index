@@ -31,9 +31,15 @@ Every vector-producing or text-scoring response includes:
 Request: `{"cmd": "status"}`
 
 Response fields:
-- `indexing`: `{"state": "idle"|"running"|"paused", "indexed_files": int, "indexed_units": int, "counts_by_kind": {kind: int}, "failed_files": int, "failed_paths": {path: error}, "total_estimated": int, "roots": [str], "runs": [run], "queued": [[str]]}`
-- `runs`: one entry per `index_folders` request still running, from the moment it starts (including while it waits for older requests), `{"roots": [str], "state": "running", "scanning": bool, "total_files": int, "total_bytes": int, "done_files": int, "done_bytes": int}`. `roots` are the resolved folders the request names. While `scanning`, it still waits its turn or walks them and `total_*` are 0; then `total_*` are the files it found to index (new, changed, or re-piped, as `estimate`'s `pending_*`) at the sizes the walk found, and `done_*` those it has finished, indexed or failed, counted at those sizes. A run leaves the list when its request ends on the server, including when it pauses; a client closing its connection does not end it.
-- `queued`: the resolved roots of each paused request waiting for `resume`, in the order they came in, which is the order `resume` runs them.
+- `indexing`: `{"state": "idle"|"running"|"paused", "indexed_files": int, "indexed_units": int, "counts_by_kind": {kind: int}, "failed_files": int, "failed_paths": {path: error}, "total_estimated": int, "roots": [str], "runs": [run], "queued": [[str]], "requests": [request], "instance": str}`
+- `runs`: one entry per `index_folders` request still running, from the moment it starts (including while it waits for older requests), `{"request": int, "roots": [str], "state": "running", "scanning": bool, "total_files": int, "total_bytes": int, "done_files": int, "done_bytes": int}`. `roots` are the resolved folders the request names. While `scanning`, it still waits its turn or walks them and `total_*` are 0; then `total_*` are the files it found to index (new, changed, or re-piped, as `estimate`'s `pending_*`) at the sizes the walk found, and `done_*` those it has finished, indexed or failed, counted at those sizes. A run leaves the list when its request ends on the server, including when it pauses; a client closing its connection does not end it.
+- `queued`: the resolved roots of each paused request waiting for `resume`, in the order they came in, which is the order `resume` runs them. Entries stay lists of roots for existing clients; each request's id is in `requests`, whose `paused` entries are these, in the same order.
+- `requests`: every `index_folders` request (either `wait`) that has not ended, plus those that ended in the last 10 minutes (at most 64 of them: once more have ended, the earliest to end is dropped first; one not ended is never dropped), in id order: `{"request": int, "roots": [str], "state": "waiting"|"running"|"paused"|"done"|"failed", "scanning": bool, "total_files": int, "total_bytes": int, "done_files": int, "done_bytes": int, "error": str | null}`. `roots`, `scanning`, `total_*` and `done_*` are as in `runs`, which lists the `waiting` and `running` requests; `queued` lists the `paused` ones.
+  - `waiting`: waits for older requests to end or be queued. `running`: its turn came; it walks its folders (`scanning`, `total_*` 0), indexes, or holds for a GPU `yield_block` lease.
+  - `paused`: queued by a pause, under the same id; `total_*`/`done_*` stay as when it paused, and `resume` runs it again, walking anew.
+  - `done`: ended normally, also with nothing to do or after its `steps`. `failed`: ended with an error, which `error` gives (`"cancelled"` when the server cancelled it). Either way its turn passes to the next request.
+  - Ids are positive integers, increasing, unique within an `instance`.
+- `instance`: a random string fixed for the daemon process's life. When it changes, the daemon restarted and every request id held is gone.
 - `gpu`: `{"gpu_resident": bool, "driver_vram_free_bytes": int | null, "peak_vram_mib": int, "active_gpu_rpcs": int, "active_leases": [{"lease_id", "client", "purpose", "expires_in_s", "active_job"}]}`
 - `backend`: `{"model_id": str, "representation": str, "dim": int, "default_layout_space_id": str}`
 
@@ -53,12 +59,36 @@ Roots are resolved and each counted once; a missing root is allowed and counts n
 Response: `{"roots": [str], "counts": {"image": int, "pdf": int, "document": int, "audio": int, "video": int}, "total_files": int, "total_bytes": int, "pending_files": int, "pending_bytes": int, "estimated_seconds": float}`. `pending_*` are the files `index_folders` would process now: new files, changed ones (size or mtime), and ones whose pipeline changed; an unchanged file that failed under the same pipeline is not pending. `estimated_seconds` is a flat per-file guess by kind. `roots` are the resolved roots, each once, in request order, as `index_folders` registers them and lists them in `status` `runs` and `queued`; a root an inherited exclusion covers is listed too.
 
 ### `index_folders`
-Request: `{"cmd": "index_folders", "roots": ["/abs/dir", ...], "excludes": [], "steps": int | null, "batch_size": 32, "include_code": false}`
+Request: `{"cmd": "index_folders", "roots": ["/abs/dir", ...], "excludes": [], "steps": int | null, "batch_size": 32, "include_code": false, "wait": true}`
 
 Each root is registered with the exclusions it was indexed with: `excludes` when given, else as for `estimate`, so indexing a registered folder again without `excludes` keeps its own. Requests run one at a time, whatever their folders, in the order they came in: a request waits for every older one to end before it reads folder settings or walks, and `status` lists it as a `scanning` run meanwhile. A request made while paused is queued at once (`status` lists it under `queued`, with the folders resolved when it came in) and replies `"state": "paused"`. One already waiting when the pause comes stays in `runs` until every older request has ended or been queued; then it is queued behind them, without walking, and replies `"state": "paused"`. A request paused mid-run keeps its place, ahead of newer ones. While a GPU `yield_block` lease is active, a `"device": "gpu"` request holds where it is, still in `runs` and ahead of newer requests, and goes on once the lease ends; an `"auto"` one runs on the CPU. `resume` runs the queue in order; a request made meanwhile waits for it.
 
 Indexes up to `steps` batches (or until complete when `steps` is omitted/null) across images (with fast OCR), PDFs (born-digital per page, fast OCR for scanned pages), documents (chunked stretches with character offsets), audio (overlapping 30 s windows), and video (60 s visual segments + 30 s audio windows).
 Persists progress per file so pause/kill/resume never loses more than the in-flight item.
+
+With `"wait": true` (the default) the reply comes when the request ends or pauses, with the counts above.
+
+#### `"wait": false`
+Request (the other fields as above):
+
+```json
+{"cmd": "index_folders", "roots": ["/listed/dir"], "wait": false,
+ "confirm": {"above_bytes": 30000000000}, "confirmed_roots": ["/resolved/dir"]}
+```
+
+The reply comes at once; the request then runs in the background exactly as a `"wait": true` one does (same order, walk, prune, indexing, pause, `resume` and lease behaviour), and `status` `requests` follows it by id. Roots are resolved and checked first, as above (`invalid_request` for a loop, a NUL, an unknown `~user`).
+
+- **Joining.** When an unfinished (`waiting`, `running` or `paused`) request, made with either `wait`, has the same resolved roots, as a set, and the same other fields (`excludes` given or not and its list as given, `include_code` given or not and its value, `steps`, `batch_size`, `pool`, `device`), nothing new starts and the reply names it: `{"request": int, "state": "waiting"|"running"|"paused", "roots": [str], "joined": true}`, with that request's `roots`. No consent is asked for a join.
+- **Consent**, only with `confirm` (`above_bytes`: a non-negative integer, required). The request is estimated as `estimate` estimates it, off the event loop, whenever `confirm` is given. Unless `confirmed_roots`, as a set of strings, equals the resolved roots, each resolved root is checked, and `why` lists, in this order, each check that applies:
+  - `"root"`: it is `/`;
+  - `"home"`: it is the daemon user's home folder (`$HOME`, else the password database's), resolved;
+  - `"network"`: the filesystem it lies on, by the longest mount point around it in `/proc/self/mountinfo` (the later of equal ones), is `nfs`, `nfs4`, `cifs`, `smb3`, `smbfs`, `9p`, `afs`, `ceph`, `glusterfs`, `lustre`, `fuse.sshfs`, `fuse.rclone`, `fuse.s3fs` or `fuse.gcsfuse`; any other FUSE subtype is local;
+  - `"size"`: the request's total `pending_bytes` exceeds `above_bytes`.
+
+  If any applies, the reply is `{"state": "needs_consent", "why": [str], "roots": [str], "pending_files": int, "pending_bytes": int}` and nothing starts. To go ahead, repeat the request with `confirmed_roots` set to the `roots` shown; if a listed path now resolves elsewhere, the sets differ and consent is asked again for the new folders. An identical request that started while this one was estimated is joined instead.
+- Otherwise a new request starts: `{"request": int, "state": "waiting", "roots": [str], "joined": false}`, plus `pending_files`/`pending_bytes` when `confirm` was given. A new request has not taken its first step when the reply is made, so it is always `waiting`; `status` shows it move on.
+
+`confirm` and `confirmed_roots` are refused (`invalid_request`) with `"wait": true`; without `confirm`, `confirmed_roots` is ignored.
 
 ### `pause` / `resume`
 Request: `{"cmd": "pause"}` / `{"cmd": "resume"}`

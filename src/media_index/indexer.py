@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import bisect
 import io
 import json
 import os
 import re
+import secrets
 import stat
+import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -131,14 +133,82 @@ class IndexingState:
     processed_in_run: int = 0
 
 
-@dataclass(slots=True)
-class _RunProgress:
-    """One ``index_folders`` request's work: the files it found to index and those it has done.
+#: Request states. A request holds its place in line, by id, until it ends.
+_UNFINISHED = ("waiting", "running", "paused")
+#: Ended requests ``status`` keeps listing: for this many seconds, at most this many.
+_ENDED_KEEP_S = 600.0
+_ENDED_KEEP_MAX = 64
+#: Filesystem types whose folders ``index_folders`` asks consent for (``"network"``). Any
+#: other FUSE subtype counts as local.
+NETWORK_FSTYPES: frozenset[str] = frozenset(
+    {
+        "nfs",
+        "nfs4",
+        "cifs",
+        "smb3",
+        "smbfs",
+        "9p",
+        "afs",
+        "ceph",
+        "glusterfs",
+        "lustre",
+        "fuse.sshfs",
+        "fuse.rclone",
+        "fuse.s3fs",
+        "fuse.gcsfuse",
+    }
+)
 
-    It is ``scanning``, with nothing found yet, until its folders have been walked.
+
+@dataclass(frozen=True, slots=True)
+class _IndexJob:
+    """What an ``index_folders`` request indexes, and how; a paused one continues from it."""
+
+    #: Resolved when the request came in, so a folder later swapped for a link stays put.
+    roots: tuple[Path, ...]
+    #: ``None`` keeps each folder's registered (or inherited) exclusions.
+    excludes: tuple[str, ...] | None
+    steps: int | None
+    batch_size: int
+    pool: PoolMode
+    device: DeviceRequest
+    include_code: bool | None = None
+
+    def join_key(self) -> tuple[Any, ...]:
+        """Requests with equal keys index the same thing: their folders as a set, and every
+        other field as given (omitted ``excludes`` differs from an explicit list)."""
+        return (
+            frozenset(self.roots),
+            self.excludes,
+            self.include_code,
+            self.steps,
+            self.batch_size,
+            self.pool,
+            self.device,
+        )
+
+
+@dataclass(eq=False, slots=True)
+class _Request:
+    """One ``index_folders`` request, from when it comes in until ``status`` forgets it.
+
+    The single record of it: ``status`` lists ``runs``, ``queued`` and ``requests`` from these,
+    requests take their turns by ``id``, and ``resume`` runs the ``paused`` ones.
     """
 
-    roots: tuple[str, ...]
+    #: Its place in line too: requests run in id order.
+    id: int
+    #: What is left to do: a request paused mid-run continues with fewer ``steps``.
+    job: _IndexJob
+    #: The job as asked, which a later identical request joins.
+    key: tuple[Any, ...]
+    #: ``waiting`` its turn, ``running`` (walking or indexing), ``paused`` (queued for
+    #: ``resume``), or ended: ``done`` or ``failed``.
+    state: str = "waiting"
+    error: str | None = None
+    #: When it ended, on the indexer's clock.
+    ended_at: float | None = None
+    #: Its folders are still being walked (or wait to be): nothing is found yet.
     scanning: bool = True
     total_files: int = 0
     total_bytes: int = 0
@@ -146,6 +216,17 @@ class _RunProgress:
     done_bytes: int = 0
     #: Each file still to end, by path, at the size discovery found.
     left: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def roots(self) -> list[str]:
+        return [str(root) for root in self.job.roots]
+
+    def start(self) -> None:
+        """Its run begins (again): it waits its turn, then walks."""
+        self.state = "waiting"
+        self.scanning = True
+        self.total_files = self.total_bytes = self.done_files = self.done_bytes = 0
+        self.left = {}
 
     def found(self, files: Iterable[tuple[str, int]]) -> None:
         """The walk ended with ``files`` to index: ``(path, size)``."""
@@ -161,10 +242,8 @@ class _RunProgress:
             self.done_files += 1
             self.done_bytes += size
 
-    def as_dict(self) -> dict[str, Any]:
+    def progress(self) -> dict[str, Any]:
         return {
-            "roots": list(self.roots),
-            "state": "running",
             "scanning": self.scanning,
             "total_files": self.total_files,
             "total_bytes": self.total_bytes,
@@ -172,22 +251,19 @@ class _RunProgress:
             "done_bytes": self.done_bytes,
         }
 
+    def as_run(self) -> dict[str, Any]:
+        """Its ``status`` ``runs`` entry, while it waits or runs."""
+        return {"request": self.id, "roots": self.roots, "state": "running", **self.progress()}
 
-@dataclass(frozen=True, slots=True)
-class _PausedIndexJob:
-    """Parameters of an indexing run paused before completion."""
-
-    #: Its place in line, from when the request came in: requests run in ticket order.
-    ticket: int
-    #: Resolved when the request came in, so a folder later swapped for a link stays put.
-    roots: tuple[Path, ...]
-    #: ``None`` keeps each folder's registered (or inherited) exclusions.
-    excludes: tuple[str, ...] | None
-    steps: int | None
-    batch_size: int
-    pool: PoolMode
-    device: DeviceRequest
-    include_code: bool | None = None
+    def as_dict(self) -> dict[str, Any]:
+        """Its ``status`` ``requests`` entry."""
+        return {
+            "request": self.id,
+            "roots": self.roots,
+            "state": self.state,
+            **self.progress(),
+            "error": self.error,
+        }
 
 
 def _pool_vectors(vectors: Sequence[np.ndarray], pool: PoolMode) -> np.ndarray:
@@ -379,6 +455,37 @@ def _overlap(a: Iterable[Path], b: Iterable[Path]) -> bool:
     return any(x.is_relative_to(y) or y.is_relative_to(x) for x in a for y in others)
 
 
+def _read_mountinfo() -> str:
+    """This process's mount table, ``/proc/self/mountinfo``; empty where there is none."""
+    try:
+        return os.fsdecode(Path("/proc/self/mountinfo").read_bytes())
+    except OSError:
+        return ""
+
+
+def _unescape_mount_path(field: str) -> str:
+    r"""A mountinfo path field with its octal escapes (``\040`` for a space) undone."""
+    raw = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), os.fsencode(field))
+    return os.fsdecode(raw)
+
+
+def _fstype_of(path: Path, mountinfo: str) -> str | None:
+    """The type of the filesystem ``path`` lies on, by the longest mount point around it in
+    ``mountinfo`` (the later of equal ones, which mounts over the earlier), if any."""
+    best: tuple[int, str] | None = None
+    for line in mountinfo.splitlines():
+        before, sep, after = line.partition(" - ")
+        fields, tail = before.split(), after.split()
+        if not sep or len(fields) < 5 or not tail:
+            continue
+        mount_point = Path(_unescape_mount_path(fields[4]))
+        if path.is_relative_to(mount_point):
+            depth = len(mount_point.parts)
+            if best is None or depth >= best[0]:
+                best = (depth, tail[0])
+    return None if best is None else best[1]
+
+
 def _is_transient_device_error(exc: BaseException) -> bool:
     """GPU admission denials and CUDA out-of-memory (torch or CTranslate2) errors."""
     if isinstance(exc, ProtocolError):
@@ -410,15 +517,17 @@ class MediaIndexer:
         self._state = IndexingState()
         self._pause_event = asyncio.Event()
         self._pause_event.set()
-        self._paused_jobs: list[_PausedIndexJob] = []
-        self._active_index_runs = 0
-        self._runs: dict[int, _RunProgress] = {}
-        self._next_run = 0
-        # Requests run one at a time, in the order they came in: each holds a ticket from then
-        # until it ends, also while queued, and runs once it holds the lowest.
-        self._tickets: set[int] = set()
-        self._next_ticket = 0
+        #: Fixed for this indexer's life, which is the daemon's: request ids are unique within it.
+        self.instance = secrets.token_hex(8)
+        # Requests run one at a time, in the order they came in: each keeps its place, by id,
+        # from then until it ends, also while queued, and runs once it holds the lowest.
+        self._requests: dict[int, _Request] = {}
+        self._next_request = 1
         self._turn_changed = asyncio.Event()
+        # ``wait: false`` requests run here, referenced until they end.
+        self._background: set[asyncio.Task[None]] = set()
+        #: When requests end, for how long ``status`` keeps them.
+        self.clock: Callable[[], float] = time.monotonic
         self._control_barrier: Callable[[], Awaitable[None]] | None = None
 
     def add_root(
@@ -473,9 +582,24 @@ class MediaIndexer:
 
     def _busy_under(self, folder: Path) -> bool:
         """Whether a running or paused request indexes ``folder``, inside it, or around it."""
-        requested = [Path(root) for run in self._runs.values() for root in run.roots]
-        requested += [root for job in self._paused_jobs for root in job.roots]
-        return _overlap([folder], requested)
+        return _overlap([folder], [root for req in self._unfinished() for root in req.job.roots])
+
+    def _unfinished(self) -> list[_Request]:
+        """Requests not ended yet, in id order."""
+        return [req for req in self._requests.values() if req.state in _UNFINISHED]
+
+    def _in_state(self, *states: str) -> list[_Request]:
+        return [req for req in self._requests.values() if req.state in states]
+
+    @property
+    def _queued(self) -> list[_Request]:
+        """The queue ``resume`` runs, in order: the paused requests."""
+        return self._in_state("paused")
+
+    @property
+    def _active_index_runs(self) -> int:
+        """Requests waiting their turn or running."""
+        return len(self._in_state("waiting", "running"))
 
     def _effective_excludes(
         self, root: Path, excludes: Sequence[str] | None
@@ -504,16 +628,35 @@ class MediaIndexer:
 
     def _idle_state(self) -> str:
         """The state once no request runs: paused while paused or holding paused work."""
-        return "paused" if self._paused_jobs or not self._pause_event.is_set() else "idle"
+        return "paused" if self._queued or not self._pause_event.is_set() else "idle"
 
     def set_control_barrier(self, barrier: Callable[[], Awaitable[None]] | None) -> None:
         """Register an async boundary hook that services pending control RPCs."""
         self._control_barrier = barrier
 
-    def _enqueue_paused_job(self, job: _PausedIndexJob) -> None:
-        """Hold ``job``, paused, for ``resume`` at its ticket's place."""
+    def _enqueue_paused_job(self, req: _Request) -> None:
+        """Hold ``req``, paused, for ``resume`` at its place in line."""
         self._state.state = "paused"
-        bisect.insort(self._paused_jobs, job, key=lambda queued: queued.ticket)
+        req.state = "paused"
+
+    def _end(self, req: _Request, error: str | None) -> None:
+        """``req`` ended, ``failed`` with ``error`` or else ``done``; its turn passes on."""
+        req.state = "done" if error is None else "failed"
+        req.error = error
+        req.ended_at = self.clock()
+        self._forget_ended()
+
+    def _forget_ended(self) -> None:
+        """Forget ended requests after :data:`_ENDED_KEEP_S`, and beyond the latest
+        :data:`_ENDED_KEEP_MAX` to end. Unfinished ones stay."""
+        ended = sorted(
+            (req.ended_at, req.id) for req in self._requests.values() if req.ended_at is not None
+        )
+        cutoff = self.clock() - _ENDED_KEEP_S
+        excess = len(ended) - _ENDED_KEEP_MAX
+        for n, (ended_at, req_id) in enumerate(ended):
+            if n < excess or ended_at < cutoff:
+                del self._requests[req_id]
 
     def _layout_meta(self, pool: PoolMode) -> dict[str, Any]:
         """Shared layout-space metadata block included on all vector/score replies."""
@@ -534,7 +677,7 @@ class MediaIndexer:
         self._pause_event.set()
         if self._state.state == "paused":
             self._state.state = "running" if self._active_index_runs else "idle"
-        if not self._paused_jobs:
+        if not self._queued:
             return {"state": self._state.state, "resumed": False}
 
         total_indexed = 0
@@ -545,8 +688,8 @@ class MediaIndexer:
         last_meta = self._layout_meta(self.default_pool)
 
         try:
-            while self._paused_jobs:
-                res = await self._index(self._paused_jobs.pop(0))
+            while queue := self._queued:
+                res = await self._index(queue[0])
                 last_meta = {
                     "layout_space_id": res["layout_space_id"],
                     "model_id": res["model_id"],
@@ -561,7 +704,7 @@ class MediaIndexer:
                     break
         except BaseException:
             # What is still queued waits for the next resume, and newer requests behind it.
-            if self._paused_jobs:
+            if self._queued:
                 self.pause()
             raise
 
@@ -922,15 +1065,26 @@ class MediaIndexer:
         pool: PoolMode | None = None,
         device: DeviceRequest = "auto",
         include_code: bool | None = None,
+        wait: bool = True,
+        confirm_above_bytes: int | None = None,
+        confirmed_roots: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Incrementally index multimodal folders, committing progress per file.
 
         Requests run one at a time, in the order they came in: one waits for every older request
         to end, or to be queued, before it reads folder settings or walks.
+
+        With ``wait``, the reply comes once the request ends or pauses. Without, it comes at once
+        (see :meth:`_start`) and the request runs in the background the same way; ``status``
+        follows it by id. ``confirm_above_bytes`` asks for consent first, which
+        ``confirmed_roots`` gives; both need ``wait=False``.
         """
+        if wait and (confirm_above_bytes is not None or confirmed_roots is not None):
+            raise ProtocolError(
+                "invalid_request", "'confirm' and 'confirmed_roots' need \"wait\": false"
+            )
         resolved_roots = _resolve_roots(roots)
-        job = _PausedIndexJob(
-            ticket=self._next_ticket,
+        job = _IndexJob(
             roots=resolved_roots,
             excludes=None if excludes is None else tuple(excludes),
             steps=None if steps is None else max(1, int(steps)),
@@ -939,29 +1093,113 @@ class MediaIndexer:
             device=device,
             include_code=include_code,
         )
-        self._next_ticket += 1
-        self._tickets.add(job.ticket)
-        return await self._index(job)
+        if wait:
+            return await self._index(self._new_request(job))
+        return await self._start(job, confirm_above_bytes, confirmed_roots)
 
-    def _queue(self, job: _PausedIndexJob) -> dict[str, Any]:
-        """Hold ``job`` for ``resume``, untouched, and reply that it is paused. The reply comes
-        first: a job it fails for, such as one for a pool the backend lacks, is not held."""
+    def _new_request(self, job: _IndexJob) -> _Request:
+        """Record a request for ``job``, last in line."""
+        req = _Request(id=self._next_request, job=job, key=job.join_key())
+        self._next_request += 1
+        self._requests[req.id] = req
+        return req
+
+    def _joinable(self, job: _IndexJob) -> _Request | None:
+        """An unfinished request that indexes the same as ``job`` would."""
+        key = job.join_key()
+        return next((req for req in self._unfinished() if req.key == key), None)
+
+    async def _start(
+        self,
+        job: _IndexJob,
+        confirm_above_bytes: int | None,
+        confirmed_roots: Sequence[str] | None,
+    ) -> dict[str, Any]:
+        """A ``wait: false`` request: join an unfinished identical one, or ask for consent, or
+        start it in the background and name it at once."""
+        if (joined := self._joinable(job)) is not None:
+            return self._named(joined, joined=True)
+        if confirm_above_bytes is None:
+            return self._named(self._run_in_background(job), joined=False)
+        resolved = [str(root) for root in job.roots]
+        # Taken whenever consent may be asked, as ``estimate`` takes it, off the event loop.
+        estimate = await self.estimate(resolved, job.excludes, include_code=job.include_code)
+        pending = {key: estimate[key] for key in ("pending_files", "pending_bytes")}
+        # An identical request may have started while this one was estimated.
+        if (joined := self._joinable(job)) is not None:
+            return self._named(joined, joined=True, **pending)
+        if confirmed_roots is None or set(confirmed_roots) != set(resolved):
+            why = self._consent_reasons(job.roots, estimate["pending_bytes"], confirm_above_bytes)
+            if why:
+                return {"state": "needs_consent", "why": why, "roots": resolved, **pending}
+        return self._named(self._run_in_background(job), joined=False, **pending)
+
+    def _consent_reasons(
+        self, roots: Sequence[Path], pending_bytes: int, above_bytes: int
+    ) -> list[str]:
+        """Why indexing ``roots`` needs the user's consent: ``root`` (``/``), ``home`` (the
+        daemon user's home folder), ``network`` (a network filesystem), ``size`` (more than
+        ``above_bytes`` to index). Empty when it does not."""
+        home = Path(os.path.realpath(os.path.expanduser("~")))
+        mountinfo = _read_mountinfo()
+        why = []
+        if any(root == Path("/") for root in roots):
+            why.append("root")
+        if any(root == home for root in roots):
+            why.append("home")
+        if any(_fstype_of(root, mountinfo) in NETWORK_FSTYPES for root in roots):
+            why.append("network")
+        if pending_bytes > above_bytes:
+            why.append("size")
+        return why
+
+    def _run_in_background(self, job: _IndexJob) -> _Request:
+        """Record a request for ``job`` and run it as a ``wait: true`` one runs, on a task held
+        until it ends. Its outcome, an error too, is in its record."""
+        req = self._new_request(job)
+
+        async def run() -> None:
+            with suppress(Exception):
+                await self._index(req)
+
+        task = asyncio.create_task(run())
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        return req
+
+    @staticmethod
+    def _named(req: _Request, *, joined: bool, **pending: int) -> dict[str, Any]:
+        """The reply naming ``req``, as it is now: a new one has yet to take its first step, so
+        is ``waiting``."""
+        return {
+            "request": req.id,
+            "state": req.state,
+            "roots": req.roots,
+            "joined": joined,
+            **pending,
+        }
+
+    def _queue(self, req: _Request) -> dict[str, Any]:
+        """Hold ``req`` for ``resume``, untouched, and reply that it is paused. The reply comes
+        first: a request it fails for, such as one for a pool the backend lacks, is not held."""
+        pool = req.job.pool
         reply = {
             "state": "paused",
-            **self._layout_meta(job.pool),
+            **self._layout_meta(pool),
             "indexed": 0,
             "skipped": 0,
             "pruned": 0,
             "failed": 0,
-            "failed_files": self.store.count_failed_files(self.backend.layout_space_id(job.pool)),
+            "failed_files": self.store.count_failed_files(self.backend.layout_space_id(pool)),
             "remaining": 0,
             "errors": {},
         }
-        self._enqueue_paused_job(job)
+        self._enqueue_paused_job(req)
         return reply
 
-    async def _index(self, job: _PausedIndexJob) -> dict[str, Any]:
-        """Run ``job``: :meth:`index_folders` with its roots resolved and its ticket taken."""
+    async def _index(self, req: _Request) -> dict[str, Any]:
+        """Run ``req``, new or from the queue, until it ends or pauses, recording which."""
+        job = req.job
         excludes = job.excludes
         include_code = job.include_code
         device = job.device
@@ -969,36 +1207,32 @@ class MediaIndexer:
         batch_limit = job.batch_size
         max_steps = job.steps
 
-        self._active_index_runs += 1
+        # Listed from the start, so a client sees its folders taken in hand while they wait their
+        # turn and while they are walked.
+        req.start()
         self._state.state = "running"
         pending: list[tuple[str, Path, Path, str, int, int, bool]] = []
         skipped = 0
         pruned = 0
         root_fds: dict[str, int] = {}
-        # Listed from the start, so a client sees its folders taken in hand while they wait their
-        # turn and while they are walked.
-        run_id = self._next_run
-        self._next_run += 1
-        run = _RunProgress(roots=tuple(str(root) for root in job.roots))
-        self._runs[run_id] = run
+        error: str | None = None
 
-        # All of it runs under the cleanup that ends its turn: however early it fails, its
-        # ticket never holds up newer requests.
+        # All of it runs under the cleanup that ends its turn: however early it fails, it never
+        # holds up newer requests.
         try:
             if not self._pause_event.is_set():
-                return self._queue(job)
+                return self._queue(req)
             layout_id = self.backend.layout_space_id(use_pool)
             while True:
-                older = {ticket for ticket in self._tickets if ticket < job.ticket}
+                older = [other for other in self._unfinished() if other.id < req.id]
                 # Its turn comes once every older request has ended or been queued; while
                 # paused, it then queues behind them, without walking.
-                if not self._pause_event.is_set() and older <= {
-                    q.ticket for q in self._paused_jobs
-                }:
-                    return self._queue(job)
+                if not self._pause_event.is_set() and all(o.state == "paused" for o in older):
+                    return self._queue(req)
                 if not older:
                     break
                 await self._turn_changed.wait()
+            req.state = "running"
             for resolved_root in job.roots:
                 root_str = str(resolved_root)
                 eff_excludes = self._effective_excludes(resolved_root, excludes)
@@ -1051,7 +1285,7 @@ class MediaIndexer:
                     )
 
             self._state.total_estimated = skipped + len(pending)
-            run.found((str(item[1]), item[4]) for item in pending)
+            req.found((str(item[1]), item[4]) for item in pending)
             indexed = 0
             errors: dict[str, str] = {}
             steps_done = 0
@@ -1066,7 +1300,7 @@ class MediaIndexer:
                     break
                 window = pending[cursor : cursor + batch_limit]
                 # Files that ended already, before a lease held the chunk up, are not redone.
-                chunk = [item for item in window if str(item[1]) in run.left]
+                chunk = [item for item in window if str(item[1]) in req.left]
                 read_images: list[tuple[str, str, Path, Path, bytes, str, int, int, bool]] = []
                 read_others: list[tuple[str, str, Path, Path, str, bytes, str, int, int, bool]] = []
                 for (
@@ -1098,7 +1332,7 @@ class MediaIndexer:
                                 error=err_msg,
                                 pipeline_sig=self._pipeline_sig(kind),
                             )
-                        run.advance(path_str)
+                        req.advance(path_str)
                         continue
                     if kind == "image":
                         read_images.append(
@@ -1181,7 +1415,7 @@ class MediaIndexer:
                                 layout_space_id=layout_id,
                                 error=err_msg,
                             )
-                            run.advance(path_str)
+                            req.advance(path_str)
                             continue
                         img_opts = (
                             replace(self.document_options, deepseek_ocr_enabled=True)
@@ -1218,7 +1452,7 @@ class MediaIndexer:
                             root_fd=root_fds[root_str],
                             relative_path=rel_path,
                         )
-                        run.advance(path_str)
+                        req.advance(path_str)
                         if wrote:
                             indexed += 1
                             self._state.processed_in_run += 1
@@ -1265,7 +1499,7 @@ class MediaIndexer:
                                 break
                             err_msg = str(exc)
                             errors[path_str] = err_msg
-                            run.advance(path_str)
+                            req.advance(path_str)
                             if _is_transient_device_error(exc):
                                 # VRAM is transient, not a property of the file: retry next run.
                                 continue
@@ -1294,7 +1528,7 @@ class MediaIndexer:
                             root_fd=root_fds[root_str],
                             relative_path=rel_path,
                         )
-                        run.advance(path_str)
+                        req.advance(path_str)
                         if wrote:
                             indexed += 1
                             self._state.processed_in_run += 1
@@ -1310,13 +1544,12 @@ class MediaIndexer:
                     break
 
             # A chunk a lease held up may have ended some of its files already.
-            remaining = len(run.left)
+            remaining = len(req.left)
             if paused_mid_run and remaining > 0:
-                self._enqueue_paused_job(
-                    replace(
-                        job, steps=None if max_steps is None else max(1, max_steps - steps_done)
-                    )
+                req.job = replace(
+                    job, steps=None if max_steps is None else max(1, max_steps - steps_done)
                 )
+                self._enqueue_paused_job(req)
             result_state = "paused" if paused_mid_run else "idle"
             if not paused_mid_run and self._active_index_runs == 1:
                 # A pause taken during the walk stands, even with nothing left to index.
@@ -1333,14 +1566,18 @@ class MediaIndexer:
                 "remaining": remaining,
                 "errors": errors,
             }
+        except asyncio.CancelledError:
+            error = "cancelled"
+            raise
+        except BaseException as exc:
+            error = str(exc) or type(exc).__name__
+            raise
         finally:
             # Its turn ends here unless it waits in the queue, which keeps its place in line.
-            if all(queued.ticket != job.ticket for queued in self._paused_jobs):
-                self._tickets.discard(job.ticket)
+            if req.state != "paused":
+                self._end(req, error)
             self._turn_changed.set()
             self._turn_changed = asyncio.Event()
-            self._runs.pop(run_id, None)
-            self._active_index_runs = max(0, self._active_index_runs - 1)
             for fd in root_fds.values():
                 os.close(fd)
             if self._active_index_runs == 0 and self._state.state == "running":
@@ -1904,6 +2141,7 @@ class MediaIndexer:
 
     async def status(self) -> dict[str, Any]:
         """Return combined indexing, GPU lease, and backend status."""
+        self._forget_ended()
         folders = self.store.list_folders()
         default_layout = self.backend.layout_space_id(self.default_pool)
         failed_paths = self.store.list_file_failures(default_layout)
@@ -1917,8 +2155,10 @@ class MediaIndexer:
                 "failed_paths": failed_paths,
                 "total_estimated": self._state.total_estimated,
                 "roots": [root for root, _ in folders],
-                "runs": [run.as_dict() for run in self._runs.values()],
-                "queued": [[str(root) for root in job.roots] for job in self._paused_jobs],
+                "runs": [req.as_run() for req in self._in_state("waiting", "running")],
+                "queued": [req.roots for req in self._queued],
+                "requests": [req.as_dict() for req in self._requests.values()],
+                "instance": self.instance,
             },
             "gpu": await self.gpu.status_dict(),
             "backend": {

@@ -21,6 +21,7 @@ from media_index.protocol import (
     validate_bool,
     validate_device,
     validate_non_negative_float,
+    validate_non_negative_int,
     validate_pool,
     validate_positive_int,
     validate_search_mode,
@@ -412,6 +413,21 @@ class MediaIndexServer:
                 if raw_code is MISSING or raw_code is None
                 else validate_bool(raw_code, "include_code")
             )
+            wait = validate_bool(req.get("wait", MISSING), "wait", default=True)
+            raw_confirm = req.get("confirm", MISSING)
+            confirm_above_bytes: int | None = None
+            if raw_confirm is not MISSING:
+                if not isinstance(raw_confirm, dict):
+                    raise ProtocolError("invalid_request", "Field 'confirm' must be an object")
+                confirm_above_bytes = validate_non_negative_int(
+                    raw_confirm.get("above_bytes", MISSING), "confirm.above_bytes"
+                )
+            raw_confirmed = req.get("confirmed_roots", MISSING)
+            confirmed_roots = (
+                None
+                if raw_confirmed is MISSING
+                else validate_str_list(raw_confirmed, "confirmed_roots")
+            )
             return await self.indexer.index_folders(
                 roots,
                 excludes=kept_excludes,
@@ -420,6 +436,9 @@ class MediaIndexServer:
                 pool=pool,
                 device=device,
                 include_code=idx_include_code,
+                wait=wait,
+                confirm_above_bytes=confirm_above_bytes,
+                confirmed_roots=confirmed_roots,
             )
 
         if cmd == "vectors":
