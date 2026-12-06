@@ -1249,13 +1249,11 @@ class MediaIndexer:
                 "shutting_down", "media-index is shutting down and admits no new indexing"
             )
 
-    def start_admitting(self) -> None:
-        """Admit indexing again, as a server starting over this indexer does."""
-        self._closing = False
-
     def stop_admitting(self) -> None:
-        """Refuse new indexing from now on: ``index_folders``, ``resume``, and a request whose
-        consent estimate ends after this."""
+        """Refuse new indexing for the rest of this indexer's life: ``index_folders``,
+        ``resume``, and a request whose consent estimate ends after this. Nothing reopens it:
+        a daemon serves one listener and exits after stopping, and a listener started anew
+        could otherwise admit work while an earlier ``stop()`` still drains."""
         self._closing = True
 
     async def end_requests(self) -> None:

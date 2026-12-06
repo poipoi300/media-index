@@ -91,7 +91,7 @@ The reply comes at once; the request then runs in the background exactly as a `"
 `confirm` and `confirmed_roots` are refused (`invalid_request`) with `"wait": true`; without `confirm`, `confirmed_roots` is ignored.
 
 ### Shutdown
-When the daemon begins to stop, it first stops admitting indexing: from then on `index_folders` (either `wait`) and `resume` fail with code `shutting_down`, and so does a `"wait": false` request whose consent estimate ends after that. It then cancels every request waiting its turn or running, whatever started it (a `"wait": false` request, a `"wait": true` one, or `resume` running the queue), and waits for each to stop, its folder walk included, before it drains clients and closes the index. Each ends `failed` with `"cancelled"`; paused requests stay queued until the daemon exits.
+When the daemon begins to stop, it first stops admitting indexing: from then on `index_folders` (either `wait`) and `resume` fail with code `shutting_down`, and so does a `"wait": false` request whose consent estimate ends after that. It then cancels every request waiting its turn or running, whatever started it (a `"wait": false` request, a `"wait": true` one, or `resume` running the queue), and waits for each to stop, its folder walk included, before it drains clients and closes the index. Each ends `failed` with `"cancelled"`; paused requests stay queued until the daemon exits. A client whose connection the daemon closes before its reply is written sees the connection end (EOF) instead of a `shutting_down` error; treat either as the daemon going away and ask again once it is back (a new `instance`).
 
 ### `pause` / `resume`
 Request: `{"cmd": "pause"}` / `{"cmd": "resume"}`

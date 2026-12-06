@@ -124,7 +124,6 @@ class MediaIndexServer:
 
     async def start(self) -> None:
         """Bind privately (no umask across await) and start listening."""
-        self.indexer.start_admitting()
         sock = _bind_private_unix_socket(self.socket_path)
         self._listen_sock = sock
         self._owned_socket = True

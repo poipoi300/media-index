@@ -1063,3 +1063,13 @@ async def test_a_stopping_server_refuses_new_indexing(
     indexing = await _consistent(indexer)
     assert [(r["request"], r["state"]) for r in indexing["requests"]] == [(1, "paused")]
     assert indexing["indexed_files"] == 0
+    # A listener started over the same indexer afterwards does not reopen admission, so it can
+    # never admit work an earlier stop() is still draining.
+    again = MediaIndexServer(indexer, tmp_path / "again.sock")
+    await again.start()
+    try:
+        with pytest.raises(ProtocolError) as refused:
+            await indexer.index_folders([str(root)], wait=False)
+        assert refused.value.code == "shutting_down"
+    finally:
+        await again.stop()
