@@ -6,7 +6,8 @@ import json
 import os
 import sqlite3
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -262,6 +263,24 @@ class MediaIndexStore:
     def close(self) -> None:
         """Close the underlying SQLite connection."""
         self._conn.close()
+
+    @contextmanager
+    def _write_transaction(self) -> Iterator[float]:
+        """A transaction that holds SQLite's write lock from its start, committed when the block
+        ends and rolled back when it raises. Yields ``time.time()`` read once the lock is held:
+        the stamp its rows carry (see :meth:`write_cutoff`)."""
+        prev_isolation = self._conn.isolation_level
+        self._conn.isolation_level = None
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield time.time()
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+        finally:
+            self._conn.isolation_level = prev_isolation
 
     def _init_schema(self) -> None:
         prev_isolation = self._conn.isolation_level
@@ -654,7 +673,7 @@ class MediaIndexStore:
         pipeline_sig: str = "",
     ) -> None:
         """Persist a per-snapshot indexing failure so incremental batches advance past it."""
-        with self._conn:
+        with self._write_transaction() as now:
             self._conn.execute(
                 """
                 INSERT INTO file_failures (
@@ -677,7 +696,7 @@ class MediaIndexStore:
                     size,
                     mtime_ns,
                     error,
-                    time.time(),
+                    now,
                     pipeline_sig,
                 ),
             )
@@ -754,11 +773,11 @@ class MediaIndexStore:
 
         Acquires SQLite's ``BEGIN IMMEDIATE`` write lock before invoking
         ``validate_before_write`` so concurrent connections cannot interleave a
-        snapshot check with a newer replacement write.
+        snapshot check with a newer replacement write. Its rows are stamped once it holds the
+        lock (see :meth:`write_cutoff`).
         """
         vec_f32 = np.asarray(vector, dtype=np.float32)
         blob = vec_f32.tobytes()
-        now = time.time()
         p = Path(path)
         filename_cf = p.name.casefold()
         stem_cf = p.stem.casefold()
@@ -767,6 +786,7 @@ class MediaIndexStore:
         try:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                now = time.time()
                 if validate_before_write is not None and not validate_before_write():
                     self._conn.execute("ROLLBACK")
                     return False
@@ -1013,6 +1033,16 @@ class MediaIndexStore:
         finally:
             self._conn.isolation_level = prev_isolation
         return True
+
+    def write_cutoff(self) -> float:
+        """``time.time()`` read while holding SQLite's write lock, which is let go at once.
+
+        Each ``indexed_at`` and ``failed_at`` is read the same way, inside its writer's
+        transaction. One connection holds the lock at a time, so a row committed after this
+        returns is stamped no earlier, on a clock that does not step back, and one stamped
+        earlier was committed before this took the lock."""
+        with self._write_transaction() as now:
+            return now
 
     def paths_page(
         self, table: Literal["files", "file_failures"], root_path: str, after_rowid: int, limit: int

@@ -34,7 +34,9 @@ them needs to run anything in the background.
 
 ## Setup & Run
 
-Python 3.12+, managed with [uv](https://docs.astral.sh/uv/):
+Python 3.12.11+, 3.13.4+ or 3.14+, managed with [uv](https://docs.astral.sh/uv/). Earlier patch
+releases lack `os.path.ALLOW_MISSING`, which indexing needs to resolve folders without passing
+symlink loops through.
 
 ```sh
 # With PyTorch + Transformers layout encoder

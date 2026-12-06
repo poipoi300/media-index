@@ -9,7 +9,6 @@ import json
 import os
 import re
 import stat
-import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -353,23 +352,21 @@ def discover_images(root: Path, excludes: Sequence[str] = ()) -> tuple[list[Path
     return [abs_path for abs_path, _, _, _ in entries], scan_complete
 
 
-if not hasattr(os.path, "ALLOW_MISSING"):
-    raise ImportError(
-        "media-index needs os.path.realpath(strict=os.path.ALLOW_MISSING), which Python "
-        "3.12.11+ and 3.13.4+ have, to resolve folders without passing symlink loops through"
-    )
-
-
 def _resolve_roots(roots: Iterable[str]) -> tuple[Path, ...]:
     """The folders ``roots`` name, resolved, each once, in order. Missing parts are allowed; a
     symlink loop, a malformed path, or a ``~user`` naming no user is ``invalid_request``.
     ``Path.resolve`` will not do: 3.14's passes a loop through."""
+    if not hasattr(os.path, "ALLOW_MISSING"):
+        raise RuntimeError(
+            "media-index needs os.path.realpath(strict=os.path.ALLOW_MISSING), which Python "
+            "3.12.11+ and 3.13.4+ have, to resolve folders without passing symlink loops through"
+        )
     resolved: dict[Path, None] = {}
     for root in roots:
-        expanded = os.path.expanduser(root)
-        if expanded.startswith("~"):
-            raise ProtocolError("invalid_request", f"Cannot resolve {root!r}: no such user")
         try:
+            expanded = os.path.expanduser(root)
+            if expanded.startswith("~"):
+                raise ValueError("no such user")
             resolved[Path(os.path.realpath(expanded, strict=os.path.ALLOW_MISSING))] = None
         except (OSError, ValueError) as exc:
             raise ProtocolError("invalid_request", f"Cannot resolve {root!r}: {exc}") from exc
@@ -947,9 +944,9 @@ class MediaIndexer:
         return await self._index(job)
 
     def _queue(self, job: _PausedIndexJob) -> dict[str, Any]:
-        """Hold ``job`` for ``resume``, untouched, and reply that it is paused."""
-        self._enqueue_paused_job(job)
-        return {
+        """Hold ``job`` for ``resume``, untouched, and reply that it is paused. The reply comes
+        first: a job it fails for, such as one for a pool the backend lacks, is not held."""
+        reply = {
             "state": "paused",
             **self._layout_meta(job.pool),
             "indexed": 0,
@@ -960,6 +957,8 @@ class MediaIndexer:
             "remaining": 0,
             "errors": {},
         }
+        self._enqueue_paused_job(job)
+        return reply
 
     async def _index(self, job: _PausedIndexJob) -> dict[str, Any]:
         """Run ``job``: :meth:`index_folders` with its roots resolved and its ticket taken."""
@@ -1005,12 +1004,15 @@ class MediaIndexer:
                 eff_excludes = self._effective_excludes(resolved_root, excludes)
                 if eff_excludes is None:
                     continue
-                # Only rows written before the folder is opened may be pruned after the walk,
-                # never what a persisting embed writes meanwhile; a folder replaced before it
-                # is opened is the one walked. This is the clock that stamps ``indexed_at`` and
-                # ``failed_at``: should it step back during the walk, a row written meanwhile
-                # could be pruned, which costs only its re-indexing.
-                walk_began = time.time()
+                # Only rows written before the folder is opened may be pruned after the walk;
+                # a folder replaced before it is opened is the one walked. Each ``indexed_at``
+                # and ``failed_at`` is read while its writer holds SQLite's write lock, and so
+                # is this cutoff. One connection holds that lock at a time: a row committed
+                # after the cutoff took the lock after it, so is stamped no earlier and kept;
+                # one stamped earlier was committed before it, so before the walk. Should the
+                # clock step back during the walk, a row written meanwhile could be pruned,
+                # which costs only its re-indexing.
+                walk_began = self.store.write_cutoff()
                 try:
                     root_fds[root_str] = open_directory_fd(resolved_root)
                 except OSError:
@@ -1067,7 +1069,6 @@ class MediaIndexer:
                 chunk = [item for item in window if str(item[1]) in run.left]
                 read_images: list[tuple[str, str, Path, Path, bytes, str, int, int, bool]] = []
                 read_others: list[tuple[str, str, Path, Path, str, bytes, str, int, int, bool]] = []
-                read_failures = 0
                 for (
                     root_str,
                     file_path,
@@ -1097,7 +1098,6 @@ class MediaIndexer:
                                 error=err_msg,
                                 pipeline_sig=self._pipeline_sig(kind),
                             )
-                        read_failures += 1
                         run.advance(path_str)
                         continue
                     if kind == "image":
@@ -1130,7 +1130,6 @@ class MediaIndexer:
                             )
                         )
 
-                committed_in_chunk = read_failures
                 lease_arrived = False
                 if read_images:
                     async with self.gpu.inference_slot(effective_req) as device_used:
@@ -1182,7 +1181,6 @@ class MediaIndexer:
                                 layout_space_id=layout_id,
                                 error=err_msg,
                             )
-                            committed_in_chunk += 1
                             run.advance(path_str)
                             continue
                         img_opts = (
@@ -1220,7 +1218,6 @@ class MediaIndexer:
                             root_fd=root_fds[root_str],
                             relative_path=rel_path,
                         )
-                        committed_in_chunk += 1
                         run.advance(path_str)
                         if wrote:
                             indexed += 1
@@ -1268,7 +1265,6 @@ class MediaIndexer:
                                 break
                             err_msg = str(exc)
                             errors[path_str] = err_msg
-                            committed_in_chunk += 1
                             run.advance(path_str)
                             if _is_transient_device_error(exc):
                                 # VRAM is transient, not a property of the file: retry next run.
@@ -1298,14 +1294,12 @@ class MediaIndexer:
                             root_fd=root_fds[root_str],
                             relative_path=rel_path,
                         )
-                        committed_in_chunk += 1
                         run.advance(path_str)
                         if wrote:
                             indexed += 1
                             self._state.processed_in_run += 1
 
                 if paused_mid_run:
-                    cursor += committed_in_chunk
                     break
                 if lease_arrived:
                     continue
@@ -1315,7 +1309,8 @@ class MediaIndexer:
                 if max_steps is not None and steps_done >= max_steps:
                     break
 
-            remaining = max(0, len(pending) - cursor)
+            # A chunk a lease held up may have ended some of its files already.
+            remaining = len(run.left)
             if paused_mid_run and remaining > 0:
                 self._enqueue_paused_job(
                     replace(
