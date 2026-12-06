@@ -175,8 +175,12 @@ class MediaIndexServer:
         for writer in list(self._client_writers):
             with suppress(Exception):
                 writer.close()
+        # Background requests are the server's to end, before whoever owns the store closes it;
+        # once they have, a client waiting behind them drains, and any it started end too.
+        await self.indexer.cancel_background()
         if self._client_tasks:
             await asyncio.gather(*list(self._client_tasks), return_exceptions=True)
+        await self.indexer.cancel_background()
         if self._server is not None:
             with suppress(Exception):
                 await self._server.wait_closed()

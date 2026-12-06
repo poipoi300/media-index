@@ -128,7 +128,6 @@ async def _run_in_thread_shielded[T](fn: Callable[..., T], *args: Any, **kwargs:
 class IndexingState:
     """Mutable progress state reported by ``status``."""
 
-    state: str = "idle"  # "idle" | "running" | "paused"
     total_estimated: int = 0
     processed_in_run: int = 0
 
@@ -464,26 +463,61 @@ def _read_mountinfo() -> str:
 
 
 def _unescape_mount_path(field: str) -> str:
-    r"""A mountinfo path field with its octal escapes (``\040`` for a space) undone."""
-    raw = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), os.fsencode(field))
+    r"""A mountinfo path field with the kernel's escapes undone: ``\040`` (space), ``\011``
+    (tab), ``\012`` (newline) and ``\134`` (backslash), and only those."""
+    raw = re.sub(rb"\\(040|011|012|134)", lambda m: bytes([int(m[1], 8)]), os.fsencode(field))
     return os.fsdecode(raw)
 
 
-def _fstype_of(path: Path, mountinfo: str) -> str | None:
-    """The type of the filesystem ``path`` lies on, by the longest mount point around it in
-    ``mountinfo`` (the later of equal ones, which mounts over the earlier), if any."""
-    best: tuple[int, str] | None = None
-    for line in mountinfo.splitlines():
-        before, sep, after = line.partition(" - ")
-        fields, tail = before.split(), after.split()
-        if not sep or len(fields) < 5 or not tail:
+@dataclass(frozen=True, slots=True)
+class _Mount:
+    """One line of ``/proc/self/mountinfo``."""
+
+    id: int
+    parent: int
+    point: Path
+    fstype: str
+
+
+def _parse_mountinfo(mountinfo: str) -> list[_Mount]:
+    """The mounts ``mountinfo`` lists, in its order, read as the kernel writes them: one per
+    line, fields separated by single spaces, optional fields ending at a ``-`` field."""
+    mounts = []
+    for line in mountinfo.split("\n"):
+        fields = line.split(" ")
+        try:
+            end = fields.index("-", 6)
+            mounts.append(
+                _Mount(
+                    id=int(fields[0]),
+                    parent=int(fields[1]),
+                    point=Path(_unescape_mount_path(fields[4])),
+                    fstype=fields[end + 1],
+                )
+            )
+        except (ValueError, IndexError):
             continue
-        mount_point = Path(_unescape_mount_path(fields[4]))
-        if path.is_relative_to(mount_point):
-            depth = len(mount_point.parts)
-            if best is None or depth >= best[0]:
-                best = (depth, tail[0])
-    return None if best is None else best[1]
+    return mounts
+
+
+def _fstype_of(path: Path, mountinfo: str) -> str | None:
+    """The type of the filesystem ``path`` lies on, by the mounts in ``mountinfo``.
+
+    A path lookup crosses the first mount point it meets, then goes on within that mount, so
+    this follows mounts from the top by their parent ids, at each step into the child mounted
+    nearest the top of the path (the last of those on one point, which covers the others). A
+    mount covered by one made later on the same point or one around it is not reached."""
+    mounts = _parse_mountinfo(mountinfo)
+    ids = {mount.id for mount in mounts}
+    children = [mount for mount in mounts if mount.parent not in ids or mount.parent == mount.id]
+    current: _Mount | None = None
+    seen: set[int] = set()
+    while around := [m for m in children if path.is_relative_to(m.point) and m.id not in seen]:
+        nearest = min(len(m.point.parts) for m in around)
+        current = [m for m in around if len(m.point.parts) == nearest][-1]
+        seen.add(current.id)
+        children = [mount for mount in mounts if mount.parent == current.id]
+    return None if current is None else current.fstype
 
 
 def _is_transient_device_error(exc: BaseException) -> bool:
@@ -626,9 +660,19 @@ class MediaIndexer:
             return None
         return inherited
 
-    def _idle_state(self) -> str:
-        """The state once no request runs: paused while paused or holding paused work."""
-        return "paused" if self._queued or not self._pause_event.is_set() else "idle"
+    def _indexing_state(self) -> str:
+        """``status``'s indexing state: ``paused`` while paused, ``running`` while a request
+        waits its turn or runs, ``paused`` while requests wait for ``resume``, else ``idle``."""
+        if not self._pause_event.is_set():
+            return "paused"
+        if self._active_index_runs:
+            return "running"
+        return "paused" if self._queued else "idle"
+
+    def _pass_turn(self) -> None:
+        """Wake the requests waiting their turn, to see whether it has come."""
+        self._turn_changed.set()
+        self._turn_changed = asyncio.Event()
 
     def set_control_barrier(self, barrier: Callable[[], Awaitable[None]] | None) -> None:
         """Register an async boundary hook that services pending control RPCs."""
@@ -636,7 +680,6 @@ class MediaIndexer:
 
     def _enqueue_paused_job(self, req: _Request) -> None:
         """Hold ``req``, paused, for ``resume`` at its place in line."""
-        self._state.state = "paused"
         req.state = "paused"
 
     def _end(self, req: _Request, error: str | None) -> None:
@@ -669,16 +712,13 @@ class MediaIndexer:
     def pause(self) -> dict[str, Any]:
         """Pause any active indexing loop between items."""
         self._pause_event.clear()
-        self._state.state = "paused"
-        return {"state": self._state.state}
+        return {"state": self._indexing_state()}
 
     async def resume(self) -> dict[str, Any]:
         """Resume indexing; continues all interrupted jobs from their last committed file."""
         self._pause_event.set()
-        if self._state.state == "paused":
-            self._state.state = "running" if self._active_index_runs else "idle"
         if not self._queued:
-            return {"state": self._state.state, "resumed": False}
+            return {"state": self._indexing_state(), "resumed": False}
 
         total_indexed = 0
         total_skipped = 0
@@ -710,7 +750,7 @@ class MediaIndexer:
 
         return {
             # A pause taken during the last job's walk stands, though that job ended idle.
-            "state": self._state.state,
+            "state": self._indexing_state(),
             "resumed": True,
             **last_meta,
             "indexed": total_indexed,
@@ -734,7 +774,20 @@ class MediaIndexer:
         ``pending_files``/``pending_bytes`` are what ``index_folders`` would process now: new
         files, changed ones, and ones whose pipeline changed. Unchanged failures are not pending.
         """
-        layout_id = self.backend.layout_space_id(self.default_pool)
+        return await self._estimate(
+            _resolve_roots(roots), excludes, include_code=include_code, pool=self.default_pool
+        )
+
+    async def _estimate(
+        self,
+        resolved_roots: Sequence[Path],
+        excludes: Sequence[str] | None,
+        *,
+        include_code: bool | None,
+        pool: PoolMode,
+    ) -> dict[str, Any]:
+        """:meth:`estimate` of folders already resolved, pending for ``pool``'s layout."""
+        layout_id = self.backend.layout_space_id(pool)
         counts: dict[str, int] = {
             "image": 0,
             "pdf": 0,
@@ -747,7 +800,6 @@ class MediaIndexer:
         pending_files = 0
         pending_bytes = 0
         est_seconds = 0.0
-        resolved_roots = _resolve_roots(roots)
         for resolved in resolved_roots:
             eff_excludes = self._effective_excludes(resolved, excludes)
             if eff_excludes is None:
@@ -1122,8 +1174,11 @@ class MediaIndexer:
         if confirm_above_bytes is None:
             return self._named(self._run_in_background(job), joined=False)
         resolved = [str(root) for root in job.roots]
-        # Taken whenever consent may be asked, as ``estimate`` takes it, off the event loop.
-        estimate = await self.estimate(resolved, job.excludes, include_code=job.include_code)
+        # Taken whenever consent may be asked, as ``estimate`` takes it, off the event loop: of
+        # the folders the request resolved, for its pool, so it counts the work it would do.
+        estimate = await self._estimate(
+            job.roots, job.excludes, include_code=job.include_code, pool=job.pool
+        )
         pending = {key: estimate[key] for key in ("pending_files", "pending_bytes")}
         # An identical request may have started while this one was estimated.
         if (joined := self._joinable(job)) is not None:
@@ -1157,15 +1212,34 @@ class MediaIndexer:
         """Record a request for ``job`` and run it as a ``wait: true`` one runs, on a task held
         until it ends. Its outcome, an error too, is in its record."""
         req = self._new_request(job)
+        started = False
 
         async def run() -> None:
+            nonlocal started
+            started = True
             with suppress(Exception):
                 await self._index(req)
 
+        def finished(task: asyncio.Task[None]) -> None:
+            self._background.discard(task)
+            if not started:
+                # Cancelled before its first step, so :meth:`_index` never ran to end it.
+                self._end(req, "cancelled")
+                self._pass_turn()
+
         task = asyncio.create_task(run())
         self._background.add(task)
-        task.add_done_callback(self._background.discard)
+        task.add_done_callback(finished)
         return req
+
+    async def cancel_background(self) -> None:
+        """Cancel the ``wait: false`` requests still running and wait until they have ended,
+        each walk they await too, so nothing reads or writes after this returns."""
+        while self._background:
+            tasks = list(self._background)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     @staticmethod
     def _named(req: _Request, *, joined: bool, **pending: int) -> dict[str, Any]:
@@ -1210,7 +1284,6 @@ class MediaIndexer:
         # Listed from the start, so a client sees its folders taken in hand while they wait their
         # turn and while they are walked.
         req.start()
-        self._state.state = "running"
         pending: list[tuple[str, Path, Path, str, int, int, bool]] = []
         skipped = 0
         pruned = 0
@@ -1295,7 +1368,6 @@ class MediaIndexer:
             while cursor < len(pending):
                 effective_req = await self._chunk_device(device)
                 if effective_req is None:
-                    self._state.state = "paused"
                     paused_mid_run = True
                     break
                 window = pending[cursor : cursor + batch_limit]
@@ -1400,7 +1472,6 @@ class MediaIndexer:
                         else:
                             await asyncio.sleep(0)
                         if not self._pause_event.is_set():
-                            self._state.state = "paused"
                             paused_mid_run = True
                             break
                         vec = vectors.get(path_str)
@@ -1475,7 +1546,6 @@ class MediaIndexer:
                         else:
                             await asyncio.sleep(0)
                         if not self._pause_event.is_set():
-                            self._state.state = "paused"
                             paused_mid_run = True
                             break
                         try:
@@ -1545,18 +1615,10 @@ class MediaIndexer:
 
             # A chunk a lease held up may have ended some of its files already.
             remaining = len(req.left)
-            if paused_mid_run and remaining > 0:
-                req.job = replace(
-                    job, steps=None if max_steps is None else max(1, max_steps - steps_done)
-                )
-                self._enqueue_paused_job(req)
-            result_state = "paused" if paused_mid_run else "idle"
-            if not paused_mid_run and self._active_index_runs == 1:
-                # A pause taken during the walk stands, even with nothing left to index.
-                self._state.state = self._idle_state()
-
-            return {
-                "state": result_state,
+            # The reply comes first, as in ``_queue``: should it fail, the request ends failed
+            # instead of waiting in the queue.
+            reply = {
+                "state": "paused" if paused_mid_run else "idle",
                 **self._layout_meta(use_pool),
                 "indexed": indexed,
                 "skipped": skipped,
@@ -1566,6 +1628,12 @@ class MediaIndexer:
                 "remaining": remaining,
                 "errors": errors,
             }
+            if paused_mid_run and remaining > 0:
+                req.job = replace(
+                    job, steps=None if max_steps is None else max(1, max_steps - steps_done)
+                )
+                self._enqueue_paused_job(req)
+            return reply
         except asyncio.CancelledError:
             error = "cancelled"
             raise
@@ -1576,12 +1644,11 @@ class MediaIndexer:
             # Its turn ends here unless it waits in the queue, which keeps its place in line.
             if req.state != "paused":
                 self._end(req, error)
-            self._turn_changed.set()
-            self._turn_changed = asyncio.Event()
+            # Its counters stay; what it had left is walked again should it resume.
+            req.left = {}
+            self._pass_turn()
             for fd in root_fds.values():
                 os.close(fd)
-            if self._active_index_runs == 0 and self._state.state == "running":
-                self._state.state = self._idle_state()
 
     async def _prune_stale(self, root_str: str, live: set[str], before: float) -> int:
         """Forget the files indexed and failures recorded under ``root_str`` that the walk did
@@ -2147,7 +2214,7 @@ class MediaIndexer:
         failed_paths = self.store.list_file_failures(default_layout)
         return {
             "indexing": {
-                "state": self._state.state,
+                "state": self._indexing_state(),
                 "indexed_files": self.store.count_indexed_files(),
                 "indexed_units": self.store.count_indexed_units(),
                 "counts_by_kind": self.store.counts_by_kind(),

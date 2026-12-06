@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import sqlite3
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -59,12 +61,19 @@ def _notes(root: Path, words: list[int]) -> list[Path]:
 
 
 def _mountinfo(*mounts: tuple[str, str]) -> str:
-    """A ``/proc/self/mountinfo`` listing ``(mount point, fstype)`` in order."""
-    return "".join(
-        f"{n} 1 0:{n} / {point.replace(' ', chr(92) + '040')} rw,relatime shared:{n}"
-        f" - {fstype} source rw\n"
-        for n, (point, fstype) in enumerate(mounts, start=20)
-    )
+    """A ``/proc/self/mountinfo`` listing ``(mount point, fstype)``, mounted in this order: each
+    on the mount that was at its mount point then (the last of the deepest around it), and the
+    first on one outside the listing. Paths are escaped as the kernel escapes them."""
+    lines = []
+    placed: list[tuple[int, Path]] = []
+    for n, (point, fstype) in enumerate(mounts, start=20):
+        around = [(len(mp.parts), i, mid) for i, (mid, mp) in enumerate(placed)]
+        around = [entry for entry in around if Path(point).is_relative_to(placed[entry[1]][1])]
+        parent = max(around)[2] if around else 1
+        placed.append((n, Path(point)))
+        escaped = "".join(f"\\{ord(c):03o}" if c in " \t\n\\" else c for c in point)
+        lines.append(f"{n} {parent} 0:{n} / {escaped} rw,relatime shared:{n} - {fstype} src rw\n")
+    return "".join(lines)
 
 
 class _HeldWalk:
@@ -75,10 +84,13 @@ class _HeldWalk:
         self.release = threading.Event()
         self.then: Callable[[], None] = lambda: None
         self.calls = 0
+        #: The last walk's arguments: its folder and the descriptor it reads through.
+        self.args: tuple[Any, ...] = ()
         real = indexer_module._discover_files_anchored
 
         def held(*args: Any, **kwargs: Any) -> Any:
             self.calls += 1
+            self.args = args
             found = real(*args, **kwargs)
             self.walked.set()
             # A safety net only: every test releases the walk itself.
@@ -111,8 +123,8 @@ async def _requests(indexer: MediaIndexer) -> dict[int, dict[str, Any]]:
 
 
 async def _consistent(indexer: MediaIndexer) -> dict[str, Any]:
+    """``status`` indexing, checked: ``runs`` and ``queued`` are ``requests`` seen another way."""
     indexing: dict[str, Any] = (await indexer.status())["indexing"]
-    indexing = (await indexer.status())["indexing"]
     requests = indexing["requests"]
     assert [req["request"] for req in requests] == sorted(req["request"] for req in requests)
     active = [req for req in requests if req["state"] in ("waiting", "running")]
@@ -246,7 +258,7 @@ async def test_a_request_started_while_another_was_estimated_is_joined(
     root = tmp_path / "notes"
     _notes(root, [10])
     indexer = _indexer(store)
-    real = indexer.estimate
+    real = indexer._estimate
     gate = asyncio.Event()
     estimating: list[bool] = []
 
@@ -255,7 +267,7 @@ async def test_a_request_started_while_another_was_estimated_is_joined(
         await gate.wait()
         return await real(*args, **kwargs)
 
-    monkeypatch.setattr(indexer, "estimate", gated)
+    monkeypatch.setattr(indexer, "_estimate", gated)
     asks = [
         asyncio.ensure_future(
             indexer.index_folders([str(root)], wait=False, confirm_above_bytes=_LOTS)
@@ -367,7 +379,8 @@ def test_a_folders_filesystem_is_the_longest_mount_point_around_it() -> None:
         ("/mnt/a b", "cifs"),
     )
     assert indexer_module._fstype_of(Path("/srv/x"), mounts) == "tmpfs"
-    assert indexer_module._fstype_of(Path("/srv/data/x"), mounts) == "xfs"
+    # The tmpfs mounted over /srv hides the xfs at /srv/data beneath it.
+    assert indexer_module._fstype_of(Path("/srv/data/x"), mounts) == "tmpfs"
     assert indexer_module._fstype_of(Path("/srvx"), mounts) == "ext4"
     assert indexer_module._fstype_of(Path("/mnt/a b/c"), mounts) == "cifs"
     assert indexer_module._fstype_of(Path("/x"), "garbage\n") is None
@@ -730,3 +743,211 @@ def test_the_client_sends_wait_and_consent_only_when_asked(
         {"above_bytes": 30_000_000_000},
         ["/b"],
     )
+
+
+@pytest.mark.usefixtures("local_mounts")
+async def test_the_consent_estimate_counts_the_work_of_the_requests_own_pool(
+    store: MediaIndexStore, tmp_path: Path
+) -> None:
+    root = tmp_path / "notes"
+    [note] = _notes(root, [10])
+    indexer = _indexer(store)
+    await indexer.index_folders([str(root)], pool="mean")
+    # Indexed for "mean", the note is still to index for "max".
+    reply = await indexer.index_folders([str(root)], wait=False, pool="max", confirm_above_bytes=0)
+    assert (reply["state"], reply["why"], reply["pending_bytes"]) == (
+        "needs_consent",
+        ["size"],
+        note.stat().st_size,
+    )
+    # Nothing new started: only the first request is listed.
+    assert list(await _requests(indexer)) == [1]
+
+
+@pytest.mark.usefixtures("local_mounts")
+async def test_the_consent_estimate_walks_the_folders_the_request_resolved(
+    store: MediaIndexStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, big = tmp_path / "notes", tmp_path / "big"
+    _notes(root, [])
+    _notes(big, [10, 20])
+    indexer = _indexer(store)
+    real = indexer_module._resolve_roots
+    resolved: list[Any] = []
+
+    def resolve_then_swap(roots: Any) -> Any:
+        resolved.append(real(roots))
+        if len(resolved) == 1:
+            # Once resolved, the folder becomes a link to another: the request must not
+            # follow it, so neither may its estimate.
+            root.rename(tmp_path / "moved")
+            root.symlink_to(big)
+        return resolved[-1]
+
+    monkeypatch.setattr(indexer_module, "_resolve_roots", resolve_then_swap)
+    reply = await indexer.index_folders([str(root)], wait=False, confirm_above_bytes=0)
+    assert len(resolved) == 1
+    assert (reply["state"], reply["pending_files"], reply["pending_bytes"]) == ("waiting", 0, 0)
+    await _settled(indexer)
+    assert (await _requests(indexer))[1]["total_files"] == 0
+    assert (await indexer.status())["indexing"]["indexed_files"] == 0
+
+
+async def test_stopping_the_server_cancels_and_drains_background_requests(
+    store: MediaIndexStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "notes"
+    _notes(root, [10])
+    indexer = _indexer(store)
+    server = MediaIndexServer(indexer, tmp_path / "unused.sock")
+    held = _HeldWalk(monkeypatch)
+    fd_ok: list[bool] = []
+
+    def check_fd() -> None:
+        # The walk still reads through its folder's descriptor after it is released.
+        os.fstat(held.args[1])
+        fd_ok.append(True)
+
+    held.then = check_fd
+    try:
+        reply = await indexer.index_folders([str(root)], wait=False)
+        await held.walking()
+        stopping = asyncio.ensure_future(server.stop())
+        await asyncio.sleep(0.05)
+        # Stopping waits for the walk, which the request's descriptor serves.
+        assert not stopping.done()
+        held.release.set()
+        await stopping
+        assert fd_ok == [True]
+        assert indexer._background == set()
+        ended = (await _requests(indexer))[reply["request"]]
+        assert (ended["state"], ended["error"]) == ("failed", "cancelled")
+    finally:
+        held.release.set()
+
+
+async def test_a_request_cancelled_before_its_first_step_ends_and_frees_its_turn(
+    store: MediaIndexStore, tmp_path: Path
+) -> None:
+    root = tmp_path / "notes"
+    _notes(root, [10])
+    indexer = _indexer(store)
+    reply = await indexer.index_folders([str(root)], wait=False)
+    [task] = indexer._background
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    ended = (await _requests(indexer))[reply["request"]]
+    assert (ended["state"], ended["error"]) == ("failed", "cancelled")
+    res = await asyncio.wait_for(indexer.index_folders([str(root)]), 5)
+    assert res["indexed"] == 1
+
+
+def test_mountinfo_is_read_by_its_literal_delimiters() -> None:
+    nbsp = "/mnt/a\u00a0b"
+    mounts = _mountinfo(
+        ("/", "ext4"),
+        (nbsp, "nfs"),
+        ("/mnt/t\tx", "cifs"),
+        ("/mnt/back\\101", "9p"),
+    )
+    # A non-breaking space is part of the path, not a field separator.
+    assert indexer_module._fstype_of(Path(nbsp) / "x", mounts) == "nfs"
+    assert indexer_module._fstype_of(Path("/mnt/t\tx/y"), mounts) == "cifs"
+    assert indexer_module._fstype_of(Path("/mnt/back\\101/y"), mounts) == "9p"
+    # Optional fields may be absent or several.
+    bare = "20 1 0:20 / / rw - ext4 src rw\n21 20 0:21 / /srv rw shared:1 master:2 - nfs4 s rw\n"
+    assert indexer_module._fstype_of(Path("/srv/x"), bare) == "nfs4"
+    assert indexer_module._fstype_of(Path("/etc"), bare) == "ext4"
+
+
+def test_a_share_mounted_over_a_local_mount_hides_it() -> None:
+    mounts = _mountinfo(
+        ("/", "ext4"),
+        ("/mnt/share/local", "ext4"),
+        ("/mnt/share", "nfs"),
+        ("/mnt/share/deeper", "xfs"),
+    )
+    assert indexer_module._fstype_of(Path("/mnt/share/local/x"), mounts) == "nfs"
+    # A mount made on the share afterwards is visible.
+    assert indexer_module._fstype_of(Path("/mnt/share/deeper/x"), mounts) == "xfs"
+    # Overmounted on the same point: the later one is seen.
+    over = _mountinfo(("/", "ext4"), ("/data", "nfs"), ("/data", "ext4"))
+    assert indexer_module._fstype_of(Path("/data/x"), over) == "ext4"
+
+
+async def test_a_pause_reply_that_fails_ends_the_request_failed(
+    store: MediaIndexStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "notes"
+    _notes(root, [10, 20, 30])
+    indexer = _indexer(store)
+    paused: list[bool] = []
+
+    async def between_files() -> None:
+        [run] = (await indexer.status())["indexing"]["runs"]
+        if run["done_files"] == 1 and not paused:
+            paused.append(True)
+            indexer.pause()
+
+    indexer.set_control_barrier(between_files)
+    real = store.count_failed_files
+
+    def count_failed_files(layout_space_id: str) -> int:
+        if paused and not indexer._pause_event.is_set():
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(layout_space_id)
+
+    monkeypatch.setattr(store, "count_failed_files", count_failed_files)
+    with pytest.raises(sqlite3.OperationalError):
+        await indexer.index_folders([str(root)], batch_size=1)
+    ended = (await _requests(indexer))[1]
+    assert (ended["state"], ended["error"]) == ("failed", "disk I/O error")
+    assert (await _consistent(indexer))["queued"] == []
+    await indexer.resume()
+    res = await asyncio.wait_for(indexer.index_folders([str(root)]), 5)
+    assert res["indexed"] == 2
+
+
+async def test_an_ended_or_paused_request_keeps_only_its_counters(
+    store: MediaIndexStore, tmp_path: Path
+) -> None:
+    root = tmp_path / "notes"
+    _notes(root, [10, 20, 30])
+    indexer = _indexer(store)
+    res = await indexer.index_folders([str(root)], steps=1, batch_size=1)
+    assert (res["state"], res["remaining"]) == ("idle", 2)
+    one_step = indexer._requests[1]
+    assert (one_step.state, one_step.done_files, one_step.total_files) == ("done", 1, 3)
+    assert one_step.left == {}
+
+    paused: list[bool] = []
+
+    async def between_files() -> None:
+        [run] = (await indexer.status())["indexing"]["runs"]
+        if run["done_files"] == 1 and not paused:
+            paused.append(True)
+            indexer.pause()
+
+    indexer.set_control_barrier(between_files)
+    assert (await indexer.index_folders([str(root)], batch_size=1))["state"] == "paused"
+    held = indexer._requests[2]
+    assert (held.state, held.done_files, held.total_files) == ("paused", 1, 2)
+    assert held.left == {}
+
+
+async def test_status_reports_a_request_running_as_soon_as_it_is_accepted(
+    store: MediaIndexStore, tmp_path: Path
+) -> None:
+    root = tmp_path / "notes"
+    _notes(root, [10])
+    indexer = _indexer(store)
+    await indexer.index_folders([str(root)], wait=False)
+    indexing = await _consistent(indexer)
+    assert (indexing["state"], len(indexing["runs"])) == ("running", 1)
+    await _settled(indexer)
+    assert (await indexer.status())["indexing"]["state"] == "idle"
+    indexer.pause()
+    await indexer.index_folders([str(root)], wait=False)
+    assert (await indexer.status())["indexing"]["state"] == "paused"
+    await _settled(indexer)
+    assert (await _consistent(indexer))["state"] == "paused"
