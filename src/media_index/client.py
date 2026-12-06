@@ -97,23 +97,24 @@ class MediaIndexClient:
         self,
         roots: Sequence[str],
         *,
-        excludes: Sequence[str] = (),
+        excludes: Sequence[str] | None = None,
         steps: int | None = None,
         batch_size: int = 32,
         pool: PoolMode = "mean",
         device: DeviceRequest = "auto",
     ) -> dict[str, Any]:
-        return self.request(
-            {
-                "cmd": "index_folders",
-                "roots": list(roots),
-                "excludes": list(excludes),
-                "steps": steps,
-                "batch_size": batch_size,
-                "pool": pool,
-                "device": device,
-            }
-        )
+        """Index ``roots``; without ``excludes``, each folder keeps its registered exclusions."""
+        payload: dict[str, Any] = {
+            "cmd": "index_folders",
+            "roots": list(roots),
+            "steps": steps,
+            "batch_size": batch_size,
+            "pool": pool,
+            "device": device,
+        }
+        if excludes is not None:
+            payload["excludes"] = list(excludes)
+        return self.request(payload)
 
     def vectors(
         self,

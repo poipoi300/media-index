@@ -32,7 +32,7 @@ Request: `{"cmd": "status"}`
 
 Response fields:
 - `indexing`: `{"state": "idle"|"running"|"paused", "indexed_files": int, "indexed_units": int, "counts_by_kind": {kind: int}, "failed_files": int, "failed_paths": {path: error}, "total_estimated": int, "roots": [str], "runs": [run], "queued": [[str]]}`
-- `runs`: one entry per `index_folders` request still running, from the moment it starts, `{"roots": [str], "state": "running", "scanning": bool, "total_files": int, "total_bytes": int, "done_files": int, "done_bytes": int}`. `roots` are the resolved folders the request names. While `scanning`, it still walks them and `total_*` are 0; then `total_*` are the files it found to index (new, changed, or re-piped, as `estimate`'s `pending_*`) at the sizes the walk found, and `done_*` those it has finished, indexed or failed, counted at those sizes. A run leaves the list when its request ends on the server, including when it pauses; a client closing its connection does not end it.
+- `runs`: one entry per `index_folders` request still running, from the moment it starts (including while it waits for an overlapping request), `{"roots": [str], "state": "running", "scanning": bool, "total_files": int, "total_bytes": int, "done_files": int, "done_bytes": int}`. `roots` are the resolved folders the request names. While `scanning`, it still waits its turn or walks them and `total_*` are 0; then `total_*` are the files it found to index (new, changed, or re-piped, as `estimate`'s `pending_*`) at the sizes the walk found, and `done_*` those it has finished, indexed or failed, counted at those sizes. A run leaves the list when its request ends on the server, including when it pauses; a client closing its connection does not end it.
 - `queued`: the resolved roots of each paused request waiting for `resume`, in the order `resume` runs them.
 - `gpu`: `{"gpu_resident": bool, "driver_vram_free_bytes": int | null, "peak_vram_mib": int, "active_gpu_rpcs": int, "active_leases": [{"lease_id", "client", "purpose", "expires_in_s", "active_job"}]}`
 - `backend`: `{"model_id": str, "representation": str, "dim": int, "default_layout_space_id": str}`
@@ -48,14 +48,14 @@ Response fields:
 ### `estimate`
 Request: `{"cmd": "estimate", "roots": ["/abs/dir", ...], "excludes": ["sub"], "include_code": false}`
 
-Without `excludes`, each root uses its registered exclusions, or, inside a registered folder, that folder's (as absolute paths); a root that one of those inherited exclusions covers counts nothing. `index_folders` treats `excludes` the same way.
+Roots are resolved and each counted once; a root that cannot be resolved (a symlink loop) fails the request with `invalid_request`. Without `excludes`, each root uses its registered exclusions, or, inside a registered folder, that folder's (as absolute paths); a root that one of those inherited exclusions covers counts nothing. `index_folders` treats `roots` and `excludes` the same way.
 
 Response: `{"counts": {"image": int, "pdf": int, "document": int, "audio": int, "video": int}, "total_files": int, "total_bytes": int, "pending_files": int, "pending_bytes": int, "estimated_seconds": float}`. `pending_*` are the files `index_folders` would process now: new files, changed ones (size or mtime), and ones whose pipeline changed; an unchanged file that failed under the same pipeline is not pending. `estimated_seconds` is a flat per-file guess by kind.
 
 ### `index_folders`
 Request: `{"cmd": "index_folders", "roots": ["/abs/dir", ...], "excludes": [], "steps": int | null, "batch_size": 32, "include_code": false}`
 
-Each root is registered with the exclusions it was indexed with: `excludes` when given, else as for `estimate`, so indexing a registered folder again without `excludes` keeps its own. While paused, the request is queued (`status` lists it under `queued`) and replies `"state": "paused"` at once; `resume` runs it.
+Each root is registered with the exclusions it was indexed with: `excludes` when given, else as for `estimate`, so indexing a registered folder again without `excludes` keeps its own. A request whose folders overlap those of one already running (the same folder, one inside it, or one around it) waits for that one to end before it reads folder settings or walks; `status` lists it as a `scanning` run meanwhile. While paused, the request is queued (`status` lists it under `queued`, with the folders resolved when it came in) and replies `"state": "paused"` at once, also when the pause comes while it waits its turn; `resume` runs it.
 
 Indexes up to `steps` batches (or until complete when `steps` is omitted/null) across images (with fast OCR), PDFs (born-digital per page, fast OCR for scanned pages), documents (chunked stretches with character offsets), audio (overlapping 30 s windows), and video (60 s visual segments + 30 s audio windows).
 Persists progress per file so pause/kill/resume never loses more than the in-flight item.

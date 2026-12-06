@@ -168,11 +168,11 @@ class FolderConfig:
 
 @dataclass(frozen=True, slots=True)
 class RootSnapshot:
-    """A root's indexed files (path to ``indexed_at``) and failure records ((path, layout) to
-    ``failed_at``) at one moment."""
+    """A root's indexed files (path and ``indexed_at``) and failure records ((path, layout) and
+    ``failed_at``) before a walk."""
 
-    files: dict[str, float]
-    failures: dict[tuple[str, str], float]
+    files: list[tuple[str, float]]
+    failures: list[tuple[tuple[str, str], float]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1022,22 +1022,40 @@ class MediaIndexStore:
             self._conn.isolation_level = prev_isolation
         return True
 
-    def root_snapshot(self, root_path: str) -> RootSnapshot:
-        """What is indexed or recorded as failed under ``root_path`` now, for a later prune."""
-        files = self._conn.execute(
-            "SELECT path, indexed_at FROM files WHERE root_path = ?", (root_path,)
+    def indexed_page(
+        self, root_path: str, after_rowid: int, limit: int
+    ) -> list[tuple[int, str, float]]:
+        """Up to ``limit`` files indexed under ``root_path`` past ``after_rowid``, in rowid order:
+        ``(rowid, path, indexed_at)``."""
+        rows = self._conn.execute(
+            """
+            SELECT rowid, path, indexed_at FROM files
+            WHERE root_path = ? AND rowid > ? ORDER BY rowid LIMIT ?
+            """,
+            (root_path, after_rowid, limit),
         ).fetchall()
-        failures = self._conn.execute(
-            "SELECT path, layout_space_id, failed_at FROM file_failures WHERE root_path = ?",
-            (root_path,),
+        return [(int(row["rowid"]), str(row["path"]), float(row["indexed_at"])) for row in rows]
+
+    def failures_page(
+        self, root_path: str, after_rowid: int, limit: int
+    ) -> list[tuple[int, tuple[str, str], float]]:
+        """Up to ``limit`` failure records under ``root_path`` past ``after_rowid``, in rowid
+        order: ``(rowid, (path, layout_space_id), failed_at)``."""
+        rows = self._conn.execute(
+            """
+            SELECT rowid, path, layout_space_id, failed_at FROM file_failures
+            WHERE root_path = ? AND rowid > ? ORDER BY rowid LIMIT ?
+            """,
+            (root_path, after_rowid, limit),
         ).fetchall()
-        return RootSnapshot(
-            files={str(row["path"]): float(row["indexed_at"]) for row in files},
-            failures={
-                (str(row["path"]), str(row["layout_space_id"])): float(row["failed_at"])
-                for row in failures
-            },
-        )
+        return [
+            (
+                int(row["rowid"]),
+                (str(row["path"]), str(row["layout_space_id"])),
+                float(row["failed_at"]),
+            )
+            for row in rows
+        ]
 
     def prune_unchanged(
         self,

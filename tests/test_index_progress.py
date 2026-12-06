@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
+import sqlite3
 import threading
 from collections.abc import Callable
 from itertools import pairwise
@@ -11,9 +13,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from PIL import Image
 
+from media_index import cli
 from media_index import indexer as indexer_module
 from media_index.backend import StubImageBackend
+from media_index.client import MediaIndexClient
 from media_index.gpu_manager import GpuResourceManager
 from media_index.indexer import MediaIndexer
 from media_index.protocol import ProtocolError
@@ -184,7 +189,7 @@ class _HeldWalk:
         raise AssertionError("the walk never started")
 
 
-async def test_an_older_walk_never_prunes_what_a_newer_request_indexed(
+async def test_a_walk_never_prunes_what_a_persisting_embed_indexed_meanwhile(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "notes"
@@ -192,19 +197,17 @@ async def test_an_older_walk_never_prunes_what_a_newer_request_indexed(
     store = MediaIndexStore(tmp_path / "index.db")
     try:
         indexer = _indexer(store)
-        held = _HeldWalk(monkeypatch, first_only=True)
-        older = asyncio.ensure_future(indexer.index_folders([str(root)]))
-        await held.walking()
-        # A file the older walk missed, indexed by a newer request meanwhile.
-        late = root / "late.md"
-        late.write_text("# Late\n\nlorem ipsum", encoding="utf-8")
-        await indexer.index_folders([str(root)])
-        assert store.get_file_meta(
-            str(late.resolve()), indexer.backend.layout_space_id(indexer.default_pool)
-        )
-        held.release.set()
-        await older
         layout = indexer.backend.layout_space_id(indexer.default_pool)
+        held = _HeldWalk(monkeypatch)
+        walk = asyncio.ensure_future(indexer.index_folders([str(root)]))
+        await held.walking()
+        # A file the walk missed, persisted by an embed request meanwhile.
+        late = root / "late.png"
+        Image.new("RGB", (16, 16), color=(200, 10, 10)).save(late)
+        await indexer.embed_images([str(late)], persist=True)
+        assert store.get_file_meta(str(late.resolve()), layout) is not None
+        held.release.set()
+        await walk
         assert store.get_file_meta(str(late.resolve()), layout) is not None
     finally:
         held.release.set()
@@ -250,8 +253,13 @@ async def test_progress_counts_each_file_at_the_size_its_walk_found(
         indexer = _indexer(store)
         held = _HeldWalk(monkeypatch)
         held.release.set()
-        # Both files grow after the walk measured them.
-        held.then = lambda: [p.write_text(p.read_text() + "dolor " * 500) for p in paths] and None
+
+        def grow() -> None:
+            # Both files grow after the walk measured them.
+            for path in paths:
+                path.write_text(path.read_text() + "dolor " * 500)
+
+        held.then = grow
         seen: list[dict[str, Any]] = []
 
         async def between_files() -> None:
@@ -353,6 +361,263 @@ async def test_a_folder_being_indexed_or_queued_cannot_be_removed(
         await indexer.resume()
         assert (await indexer.status())["indexing"]["queued"] == []
         assert indexer.remove_root(str(root))["removed_folders"] == 1
+    finally:
+        held.release.set()
+        store.close()
+
+
+@pytest.mark.parametrize("via_resume", [False, True], ids=["direct", "resume"])
+@pytest.mark.parametrize(
+    ("older", "newer"), [(["sub"], []), ([], ["sub"])], ids=["unexcluded", "excluded"]
+)
+async def test_overlapping_requests_run_one_after_the_other(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    older: list[str],
+    newer: list[str],
+    via_resume: bool,
+) -> None:
+    root = tmp_path / "notes"
+    _notes(root, [10])
+    (root / "sub").mkdir()
+    hidden = root / "sub" / "x.md"
+    hidden.write_text("# Sub\n\nlorem ipsum", encoding="utf-8")
+    store = MediaIndexStore(tmp_path / "index.db")
+    try:
+        indexer = _indexer(store)
+        layout = indexer.backend.layout_space_id(indexer.default_pool)
+        await indexer.index_folders([str(root)], excludes=newer)
+        held = _HeldWalk(monkeypatch, first_only=True)
+        first = asyncio.ensure_future(indexer.index_folders([str(root)], excludes=older))
+        await held.walking()
+        if via_resume:
+            indexer.pause()
+            queued = await indexer.index_folders([str(root)], excludes=newer)
+            assert queued["state"] == "paused"
+            second = asyncio.ensure_future(indexer.resume())
+        else:
+            second = asyncio.ensure_future(indexer.index_folders([str(root)], excludes=newer))
+        await asyncio.sleep(0.1)
+        # The newer request is listed, but waits for the older one before it reads the folder.
+        assert not second.done()
+        runs = (await indexer.status())["indexing"]["runs"]
+        assert [run["scanning"] for run in runs] == [True, True]
+        held.release.set()
+        await first
+        await second
+        # The folder ends as the newer request left it.
+        assert (store.get_file_meta(str(hidden.resolve()), layout) is not None) == (not newer)
+        cfg = store.get_folder_config(str(root.resolve()))
+        assert cfg is not None and cfg.excludes == tuple(newer)
+    finally:
+        held.release.set()
+        store.close()
+
+
+async def test_a_request_waiting_for_an_overlapping_one_can_be_cancelled_or_paused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "notes"
+    _notes(root, [10])
+    store = MediaIndexStore(tmp_path / "index.db")
+    try:
+        indexer = _indexer(store)
+        await indexer.index_folders([str(root)])
+        held = _HeldWalk(monkeypatch)
+        first = asyncio.ensure_future(indexer.index_folders([str(root)]))
+        await held.walking()
+        cancelled = asyncio.ensure_future(indexer.index_folders([str(root)]))
+        waiting = asyncio.ensure_future(indexer.index_folders([str(root)]))
+        await asyncio.sleep(0.05)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+        assert len((await indexer.status())["indexing"]["runs"]) == 2
+        with pytest.raises(ProtocolError):
+            indexer.remove_root(str(root))
+        indexer.pause()
+        held.release.set()
+        await first
+        # Its turn comes while paused: it queues without walking.
+        assert (await waiting)["state"] == "paused"
+        assert held.calls == 1
+        status = (await indexer.status())["indexing"]
+        assert (status["runs"], status["queued"]) == ([], [[str(root.resolve())]])
+        await indexer.resume()
+        assert held.calls == 2
+        assert (await indexer.status())["indexing"]["state"] == "idle"
+    finally:
+        held.release.set()
+        store.close()
+
+
+async def test_pruning_reads_a_folders_index_a_page_at_a_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(indexer_module, "_PRUNE_BATCH", 2)
+    root = tmp_path / "notes"
+    paths = _notes(root, [1] * 6)
+    store = MediaIndexStore(tmp_path / "index.db")
+    try:
+        indexer = _indexer(store)
+        await indexer.index_folders([str(root)])
+        for path in paths:
+            path.unlink()
+        # Index rows read between two turns of the event loop.
+        read: list[int] = [0]
+
+        def counting_row(cursor: sqlite3.Cursor, row: tuple[Any, ...]) -> sqlite3.Row:
+            if {d[0] for d in cursor.description} & {"indexed_at", "failed_at"}:
+                read[-1] += 1
+            return sqlite3.Row(cursor, row)
+
+        store._conn.row_factory = counting_row
+        stop = False
+
+        async def turns() -> None:
+            while not stop:
+                read.append(0)
+                await asyncio.sleep(0)
+
+        ticker = asyncio.ensure_future(turns())
+        res = await indexer.index_folders([str(root)])
+        stop = True
+        await ticker
+        assert res["pruned"] == 6
+        assert max(read) <= 2
+    finally:
+        store.close()
+
+
+async def test_a_queued_folder_that_becomes_a_symlink_loop_breaks_nothing(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    _notes(real, [10])
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    other = tmp_path / "other"
+    other.mkdir()
+    store = MediaIndexStore(tmp_path / "index.db")
+    try:
+        indexer = _indexer(store)
+        indexer.add_root(str(other))
+        indexer.pause()
+        await indexer.index_folders([str(link)])
+        link.unlink()
+        link.symlink_to(link)
+        # The queue holds the folder the request named when it came in.
+        assert (await indexer.status())["indexing"]["queued"] == [[str(real.resolve())]]
+        assert indexer.remove_root(str(other))["removed_folders"] == 1
+        assert (await indexer.resume())["indexed"] == 1
+        # A request naming the loop fails before it takes any part in the indexing state.
+        with pytest.raises(ProtocolError) as bad:
+            await indexer.index_folders([str(link)])
+        assert bad.value.code == "invalid_request"
+        await indexer.index_folders([str(real)])
+        status = (await indexer.status())["indexing"]
+        assert (status["state"], status["runs"], status["queued"]) == ("idle", [], [])
+    finally:
+        store.close()
+
+
+async def test_a_folder_named_twice_is_walked_once(tmp_path: Path) -> None:
+    root = tmp_path / "notes"
+    _notes(root, [10, 20])
+    twice = [str(root), str(root / ".." / "notes")]
+    store = MediaIndexStore(tmp_path / "index.db")
+    try:
+        indexer = _indexer(store)
+        assert (await indexer.estimate(twice))["total_files"] == 2
+        seen: list[dict[str, Any]] = []
+
+        async def between_files() -> None:
+            seen.extend((await indexer.status())["indexing"]["runs"])
+
+        indexer.set_control_barrier(between_files)
+        res = await indexer.index_folders(twice, batch_size=1)
+        assert res["indexed"] == 2
+        assert [run["done_files"] for run in seen] == [0, 1]
+    finally:
+        store.close()
+
+
+def test_the_client_and_cli_leave_out_exclusions_they_were_not_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = MediaIndexClient(tmp_path / "unused.sock")
+    sent: list[dict[str, Any]] = []
+
+    def request(payload: dict[str, Any]) -> dict[str, Any]:
+        sent.append(payload)
+        return {}
+
+    monkeypatch.setattr(client, "request", request)
+    client.index_folders(["/a"])
+    client.index_folders(["/a"], excludes=[])
+    assert "excludes" not in sent[0]
+    assert sent[1]["excludes"] == []
+
+    given: list[Any] = []
+
+    class _Indexer:
+        async def index_folders(self, roots: list[str], **kwargs: Any) -> dict[str, Any]:
+            given.append(kwargs["excludes"])
+            return {}
+
+    store = MediaIndexStore(tmp_path / "index.db")
+    monkeypatch.setattr(cli, "_build_runtime", lambda *a, **k: (store, _Indexer()))
+    monkeypatch.setattr(cli, "_resolve_asr", lambda _v: None)
+    monkeypatch.setattr(cli, "_resolve_captioner", lambda _v: None)
+    cli.main(["--db", str(tmp_path / "index.db"), "index", str(tmp_path)])
+    cli.main(["--db", str(tmp_path / "index.db"), "index", str(tmp_path), "--exclude", "x"])
+    assert given == [None, ["x"]]
+
+
+async def test_estimate_walks_the_folder_it_chose_exclusions_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = tmp_path / "parent"
+    allowed = parent / "allowed"
+    private = parent / "private"
+    for folder in (allowed, private):
+        folder.mkdir(parents=True)
+        (folder / "note.md").write_text("# Note\n\nlorem ipsum", encoding="utf-8")
+    store = MediaIndexStore(tmp_path / "index.db")
+    try:
+        indexer = _indexer(store)
+        indexer.add_root(str(parent), excludes=["private"])
+        chosen = indexer._effective_excludes
+
+        def then_swap(root: Path, excludes: Any) -> Any:
+            # The folder becomes a link to its excluded sibling once its exclusions are chosen.
+            result = chosen(root, excludes)
+            shutil.rmtree(allowed)
+            allowed.symlink_to(private)
+            return result
+
+        monkeypatch.setattr(indexer, "_effective_excludes", then_swap)
+        assert (await indexer.estimate([str(allowed)]))["total_files"] == 0
+    finally:
+        store.close()
+
+
+async def test_resuming_during_a_walk_reports_the_running_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "notes"
+    _notes(root, [10])
+    store = MediaIndexStore(tmp_path / "index.db")
+    try:
+        indexer = _indexer(store)
+        held = _HeldWalk(monkeypatch)
+        task = asyncio.ensure_future(indexer.index_folders([str(root)]))
+        await held.walking()
+        indexer.pause()
+        await indexer.resume()
+        status = (await indexer.status())["indexing"]
+        assert (status["state"], len(status["runs"])) == ("running", 1)
+        held.release.set()
+        await task
+        assert (await indexer.status())["indexing"]["state"] == "idle"
     finally:
         held.release.set()
         store.close()

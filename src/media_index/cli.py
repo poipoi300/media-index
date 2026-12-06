@@ -245,7 +245,12 @@ def main(argv: list[str] | None = None) -> int:
 
     idx_p = sub.add_parser("index", help="Index multimodal folders in foreground")
     idx_p.add_argument("roots", nargs="+", help="Folder paths to index")
-    idx_p.add_argument("--exclude", action="append", default=[], help="Subfolder path to exclude")
+    idx_p.add_argument(
+        "--exclude",
+        action="append",
+        default=None,
+        help="Subfolder path to exclude (default: the folder's registered exclusions)",
+    )
     idx_p.add_argument("--include-code", action="store_true", help="Opt in to indexing code files")
     idx_p.add_argument("--steps", type=int, default=None)
     idx_p.add_argument("--batch-size", type=int, default=32)
