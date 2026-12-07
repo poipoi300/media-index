@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import io
 import json
@@ -626,6 +627,22 @@ class _FileSnapshot:
             self._tmpdir = None
 
 
+class _SnapshotStorageError(OSError):
+    """Transient temp-directory/snapshot storage error (not a defect of the source file)."""
+
+    def __init__(self, exc: OSError) -> None:
+        if exc.errno is not None:
+            if exc.filename2 is not None:
+                super().__init__(exc.errno, exc.strerror, exc.filename, None, exc.filename2)
+            elif exc.filename is not None:
+                super().__init__(exc.errno, exc.strerror, exc.filename)
+            else:
+                super().__init__(exc.errno, exc.strerror)
+        else:
+            super().__init__(*exc.args)
+        self.__cause__ = exc
+
+
 def _safe_utf8_text(text: str) -> str:
     """Replace lone surrogate code points so text encoders always receive valid UTF-8."""
     return text.encode("utf-8", errors="replace").decode("utf-8")
@@ -640,34 +657,72 @@ def _create_stable_media_snapshot(
     """Stream-copy ``path`` into a private 0600 temp snapshot while hashing every byte.
 
     Every supported file size is copied and hashed from the exact same regular-file fd so
-    decoders never reopen the live user path.
+    decoders never reopen the live user path. Failures creating, opening, writing, flushing,
+    or closing the private temp snapshot raise :class:`_SnapshotStorageError` so callers
+    never cache transient temp-storage issues (such as ``ENOSPC``) as source-file defects.
     """
     fd = open_regular_file_fd(path, root_fd=root_fd, relative_path=relative_path)
     tmpdir_obj: tempfile.TemporaryDirectory[str] | None = None
+    snap_path: Path | None = None
+    snap_fd = -1
     try:
         st = os.fstat(fd)
         hasher = hashlib.sha256()
         total = 0
-        tmpdir_obj = tempfile.TemporaryDirectory(prefix="mi-snap-")
-        snap_path = Path(tmpdir_obj.name) / path.name
-        snap_fd = os.open(
-            str(snap_path),
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
-            0o600,
-        )
         try:
-            with (
-                os.fdopen(fd, "rb", closefd=False) as src_fh,
-                os.fdopen(snap_fd, "wb", closefd=False) as dst_fh,
-            ):
-                while chunk := src_fh.read(_MEDIA_SNAPSHOT_CHUNK_BYTES):
+            tmpdir_obj = tempfile.TemporaryDirectory(prefix="mi-snap-")
+            snap_path = Path(tmpdir_obj.name) / path.name
+            snap_fd = os.open(
+                str(snap_path),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+            )
+        except OSError as exc:
+            raise _SnapshotStorageError(exc) from exc
+
+        with os.fdopen(fd, "rb", closefd=False) as src_fh:
+            try:
+                dst_fh = os.fdopen(snap_fd, "wb", closefd=False)
+            except OSError as exc:
+                raise _SnapshotStorageError(exc) from exc
+            unwinding = False
+            try:
+                while True:
+                    # Keep source reads outside the snapshot-error wrapper so genuine source
+                    # I/O errors propagate as plain OSError.
+                    chunk = src_fh.read(_MEDIA_SNAPSHOT_CHUNK_BYTES)
+                    if not chunk:
+                        break
                     hasher.update(chunk)
-                    dst_fh.write(chunk)
+                    try:
+                        dst_fh.write(chunk)
+                    except OSError as exc:
+                        raise _SnapshotStorageError(exc) from exc
                     total += len(chunk)
-        finally:
-            os.close(snap_fd)
+                try:
+                    dst_fh.flush()
+                except OSError as exc:
+                    raise _SnapshotStorageError(exc) from exc
+            except BaseException:
+                unwinding = True
+                raise
+            finally:
+                try:
+                    dst_fh.close()
+                except OSError as exc:
+                    if not unwinding:
+                        raise _SnapshotStorageError(exc) from exc
+
+        close_snap_fd = snap_fd
+        snap_fd = -1
+        try:
+            os.close(close_snap_fd)
+        except OSError as exc:
+            raise _SnapshotStorageError(exc) from exc
+
         os.close(fd)
         fd = -1
+        assert snap_path is not None
         snap = _FileSnapshot(
             decode_path=snap_path,
             raw_bytes=b"",
@@ -679,8 +734,15 @@ def _create_stable_media_snapshot(
         tmpdir_obj = None
         return snap
     except BaseException:
+        if snap_fd >= 0:
+            with suppress(OSError):
+                os.close(snap_fd)
         if fd >= 0:
-            os.close(fd)
+            with suppress(OSError):
+                os.close(fd)
+        if snap_path is not None:
+            with suppress(OSError):
+                snap_path.unlink(missing_ok=True)
         if tmpdir_obj is not None:
             tmpdir_obj.cleanup()
         raise
@@ -702,19 +764,43 @@ def _open_modality_snapshot(
             mtime_ns=mtime_ns,
         )
     tmpdir_obj: tempfile.TemporaryDirectory[str] | None = None
+    snap_path: Path | None = None
+    snap_fd = -1
     try:
-        tmpdir_obj = tempfile.TemporaryDirectory(prefix="mi-snap-")
-        snap_path = Path(tmpdir_obj.name) / path.name
-        snap_fd = os.open(
-            str(snap_path),
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
-            0o600,
-        )
         try:
-            with os.fdopen(snap_fd, "wb", closefd=False) as dst_fh:
+            tmpdir_obj = tempfile.TemporaryDirectory(prefix="mi-snap-")
+            snap_path = Path(tmpdir_obj.name) / path.name
+            snap_fd = os.open(
+                str(snap_path),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+            )
+            dst_fh = os.fdopen(snap_fd, "wb", closefd=False)
+        except OSError as exc:
+            raise _SnapshotStorageError(exc) from exc
+        unwinding = False
+        try:
+            try:
                 dst_fh.write(raw_b)
+                dst_fh.flush()
+            except OSError as exc:
+                raise _SnapshotStorageError(exc) from exc
+        except BaseException:
+            unwinding = True
+            raise
         finally:
-            os.close(snap_fd)
+            try:
+                dst_fh.close()
+            except OSError as exc:
+                if not unwinding:
+                    raise _SnapshotStorageError(exc) from exc
+        close_snap_fd = snap_fd
+        snap_fd = -1
+        try:
+            os.close(close_snap_fd)
+        except OSError as exc:
+            raise _SnapshotStorageError(exc) from exc
+        assert snap_path is not None
         snap = _FileSnapshot(
             decode_path=snap_path,
             raw_bytes=raw_b,
@@ -726,6 +812,12 @@ def _open_modality_snapshot(
         tmpdir_obj = None
         return snap
     except BaseException:
+        if snap_fd >= 0:
+            with suppress(OSError):
+                os.close(snap_fd)
+        if snap_path is not None:
+            with suppress(OSError):
+                snap_path.unlink(missing_ok=True)
         if tmpdir_obj is not None:
             tmpdir_obj.cleanup()
         raise
@@ -2095,7 +2187,9 @@ class MediaIndexer:
                                 except OSError as exc:
                                     err_msg = str(exc)
                                     errors[path_str] = err_msg
-                                    if not isinstance(exc, FileNotFoundError):
+                                    if not isinstance(
+                                        exc, (FileNotFoundError, _SnapshotStorageError)
+                                    ) and exc.errno not in (errno.EMFILE, errno.ENFILE):
                                         self.store.record_file_failure(
                                             path=path_str,
                                             root_path=root_str,
@@ -2321,9 +2415,9 @@ class MediaIndexer:
     ) -> bool:
         """Revalidate live root ownership and file snapshot inside SQLite's write lock.
 
-        Shared by ``index_folders``, ``embed_images(persist=True)``, and v2 path commands so
-        an older encode cannot overwrite metadata or evict a newer layout vector, even across
-        multiple database connections or when a replacement preserves size and mtime.
+        Shared by ``index_folders`` and ``embed_images(persist=True)`` so an older encode
+        cannot overwrite metadata or evict a newer layout vector, even across multiple
+        database connections or when a replacement preserves size and mtime.
         """
         width: int | None = None
         height: int | None = None
@@ -2992,6 +3086,32 @@ class MediaIndexer:
     ) -> str:
         return f"{space_id}|pool={pool}|mod={modality}|ext={extraction_key}"
 
+    def _v2_variant_extraction_key(self, extraction_key: str, *, pool: PoolMode) -> str:
+        """Variant key scoping persisted v2 vectors and units by extraction pipeline and pool."""
+        return f"{extraction_key}|pool={pool}"
+
+    @staticmethod
+    def _unit_record_from_row(row: UnitVectorRow, idx: int) -> UnitRecord:
+        mv = (
+            MultiVectorRecord.from_bytes(row.multi_vector_blob, dim=row.dim)
+            if row.multi_vector_blob is not None
+            else None
+        )
+        return UnitRecord(
+            unit_id=row.unit_id,
+            kind=row.kind,
+            unit_index=idx,
+            page=row.page,
+            box=row.box,
+            start_sec=row.start_sec,
+            end_sec=row.end_sec,
+            text=row.text,
+            transcript=row.transcript,
+            caption=row.caption,
+            vector=row.vector,
+            multi_vector=mv,
+        )
+
     async def _encode_path_checks(
         self,
         indexed_checks: Sequence[tuple[int, _PathCheck]],
@@ -3027,6 +3147,26 @@ class MediaIndexer:
             lookup_encoder_tag = self._encoder_provenance("custom_single")
         else:
             lookup_encoder_tag = "default"
+
+        async def _maybe_collect_image_bytes(
+            chk: _PathCheck, stored_units: Sequence[UnitVectorRow]
+        ) -> None:
+            assert chk.resolved is not None and chk.sha256 is not None
+            if (
+                chk.modality == "image"
+                and collect_image_bytes
+                and raw_image_bytes is not None
+                and chk.resolved not in raw_image_bytes
+                and any(u.box is None for u in stored_units)
+            ):
+                try:
+                    img_raw, cur_digest, _, _ = await _run_in_thread_shielded(
+                        read_regular_file_bytes, chk.resolved
+                    )
+                    if cur_digest == chk.sha256:
+                        raw_image_bytes[chk.resolved] = img_raw
+                except OSError:
+                    pass
 
         # 1) Group by (modality, space_id, extraction_key) for cache lookups & deduplication.
         by_group: dict[tuple[str, str, str], list[tuple[int, _PathCheck]]] = {}
@@ -3091,10 +3231,71 @@ class MediaIndexer:
             for idx, chk in group:
                 assert chk.resolved is not None and chk.sha256 is not None
                 resolved_str = str(chk.resolved)
-                can_query_perm = not _has_surrogates(resolved_str)
-                if can_query_perm:
+
+                # 1a) Check v2's dedicated variant-scoped tables first.
+                variant_keys = [self._v2_variant_extraction_key(ext_key, pool=use_pool)]
+                if modality in ("document", "pdf") and "|name=" not in ext_key:
+                    n_ext = self._extraction_key(
+                        modality,
+                        chk.resolved,
+                        file_size=chk.size,
+                        include_name=True,
+                        encoder_tag=lookup_encoder_tag,
+                    )
+                    variant_keys.append(self._v2_variant_extraction_key(n_ext, pool=use_pool))
+
+                hit_v2_variant = False
+                for v_key in variant_keys:
                     if need_units:
-                        stored_units = self.store.load_units_for_file(
+                        loaded = self.store.load_v2_variant_units(
+                            sha256=chk.sha256,
+                            layout_space_id=space_id,
+                            extraction_key=v_key,
+                            path=resolved_str,
+                            require_real_decode=True,
+                        )
+                        if (
+                            loaded is not None
+                            and int(loaded[0].shape[0]) == spec.dimension
+                            and all(
+                                u.vector is None or int(u.vector.shape[0]) == spec.dimension
+                                for u in loaded[1]
+                            )
+                        ):
+                            file_vec, stored_units = loaded
+                            await _maybe_collect_image_bytes(chk, stored_units)
+                            results[idx] = _EncodedPathResult(
+                                vector=file_vec,
+                                unit_count=len(stored_units),
+                                units=list(stored_units),
+                            )
+                            hit_v2_variant = True
+                            break
+                    else:
+                        v_perm = self.store.get_v2_variant_vector(
+                            sha256=chk.sha256,
+                            layout_space_id=space_id,
+                            extraction_key=v_key,
+                            require_real_decode=True,
+                        )
+                        if v_perm is not None and int(v_perm[0].shape[0]) == spec.dimension:
+                            results[idx] = _EncodedPathResult(
+                                vector=v_perm[0], unit_count=v_perm[1]
+                            )
+                            hit_v2_variant = True
+                            break
+                if hit_v2_variant:
+                    continue
+
+                # 1b) Read-only reuse of a matching default-variant v1 row when absent from v2.
+                can_reuse_v1 = (
+                    not _has_surrogates(resolved_str)
+                    and space_id == default_layout_id
+                    and lookup_encoder_tag == "default"
+                )
+                if can_reuse_v1:
+                    if need_units:
+                        v1_units = self.store.load_units_for_file(
                             path=resolved_str,
                             layout_space_id=space_id,
                             expected_sha256=chk.sha256,
@@ -3102,35 +3303,57 @@ class MediaIndexer:
                             extraction_key=ext_key,
                             require_real_decode=True,
                         )
-                        if stored_units and all(
+                        if v1_units and all(
                             u.vector is None or int(u.vector.shape[0]) == spec.dimension
-                            for u in stored_units
+                            for u in v1_units
                         ):
-                            if (
-                                modality == "image"
-                                and collect_image_bytes
-                                and raw_image_bytes is not None
-                                and chk.resolved not in raw_image_bytes
-                                and any(u.box is None for u in stored_units)
+                            v1_file = (
+                                self.store.get_file_vector_by_sha256(
+                                    path=resolved_str,
+                                    layout_space_id=space_id,
+                                    expected_sha256=chk.sha256,
+                                    pipeline_sig=pipeline_sig,
+                                    extraction_key=ext_key,
+                                    require_real_decode=True,
+                                )
+                                if persist
+                                else None
+                            )
+                            if not persist or (
+                                v1_file is not None and int(v1_file[0].shape[0]) == spec.dimension
                             ):
-                                try:
-                                    img_raw, cur_digest, _, _ = await _run_in_thread_shielded(
-                                        read_regular_file_bytes, chk.resolved
+                                if persist:
+                                    assert v1_file is not None
+                                    self._admit()
+                                    self.store.upsert_v2_variant(
+                                        sha256=chk.sha256,
+                                        layout_space_id=space_id,
+                                        extraction_key=variant_keys[0],
+                                        vector=v1_file[0],
+                                        units=[
+                                            self._unit_record_from_row(u, pos)
+                                            for pos, u in enumerate(v1_units)
+                                        ],
+                                        source_path=resolved_str,
+                                        model_id=spec.model_id,
+                                        representation=self.backend.representation,
+                                        decode_fallback=False,
                                     )
-                                    if cur_digest == chk.sha256:
-                                        raw_image_bytes[chk.resolved] = img_raw
-                                except OSError:
-                                    pass
-                            first_vec = next(
-                                (u.vector for u in stored_units if u.vector is not None),
-                                np.zeros(spec.dimension, dtype=np.float32),
-                            )
-                            results[idx] = _EncodedPathResult(
-                                vector=first_vec,
-                                unit_count=len(stored_units),
-                                units=list(stored_units),
-                            )
-                            continue
+                                await _maybe_collect_image_bytes(chk, v1_units)
+                                file_vec = (
+                                    v1_file[0]
+                                    if v1_file is not None
+                                    else next(
+                                        (u.vector for u in v1_units if u.vector is not None),
+                                        np.zeros(spec.dimension, dtype=np.float32),
+                                    )
+                                )
+                                results[idx] = _EncodedPathResult(
+                                    vector=file_vec,
+                                    unit_count=len(v1_units),
+                                    units=list(v1_units),
+                                )
+                                continue
                     else:
                         perm = self.store.get_file_vector_by_sha256(
                             path=resolved_str,
@@ -3141,8 +3364,43 @@ class MediaIndexer:
                             require_real_decode=True,
                         )
                         if perm is not None and int(perm[0].shape[0]) == spec.dimension:
-                            results[idx] = _EncodedPathResult(vector=perm[0], unit_count=perm[1])
-                            continue
+                            if persist:
+                                v1_units = self.store.load_units_for_file(
+                                    path=resolved_str,
+                                    layout_space_id=space_id,
+                                    expected_sha256=chk.sha256,
+                                    pipeline_sig=pipeline_sig,
+                                    extraction_key=ext_key,
+                                    require_real_decode=True,
+                                )
+                                if v1_units and all(
+                                    u.vector is None or int(u.vector.shape[0]) == spec.dimension
+                                    for u in v1_units
+                                ):
+                                    self._admit()
+                                    self.store.upsert_v2_variant(
+                                        sha256=chk.sha256,
+                                        layout_space_id=space_id,
+                                        extraction_key=variant_keys[0],
+                                        vector=perm[0],
+                                        units=[
+                                            self._unit_record_from_row(u, pos)
+                                            for pos, u in enumerate(v1_units)
+                                        ],
+                                        source_path=resolved_str,
+                                        model_id=spec.model_id,
+                                        representation=self.backend.representation,
+                                        decode_fallback=False,
+                                    )
+                                    results[idx] = _EncodedPathResult(
+                                        vector=perm[0], unit_count=len(v1_units)
+                                    )
+                                    continue
+                            else:
+                                results[idx] = _EncodedPathResult(
+                                    vector=perm[0], unit_count=perm[1]
+                                )
+                                continue
 
                 if not persist and not need_units:
                     eph = ephemeral.get(chk.sha256)
@@ -3310,13 +3568,6 @@ class MediaIndexer:
                         ]
                 if persist:
                     self._admit()
-                    if _has_surrogates(str(chk.resolved)):
-                        failures[idx] = (
-                            "error",
-                            f"Cannot persist non-UTF-8 path in SQLite: {chk.raw}",
-                        )
-                        continue
-                    root_path = self.store.resolve_root_for_path(chk.resolved)
                     persist_ext_key = self._extraction_key(
                         modality,
                         chk.resolved,
@@ -3324,18 +3575,18 @@ class MediaIndexer:
                         include_name=used_filename_fallback,
                         encoder_tag=encoder_tag,
                     )
-                    self._commit_indexed_file(
-                        path=chk.resolved,
-                        root_path=root_path,
-                        raw_bytes=snap.raw_bytes,
-                        digest=chk.sha256,
-                        size=chk.size,
-                        mtime_ns=chk.mtime_ns,
-                        kind=modality,
-                        layout_id=space_id,
-                        vec=vec_f32,
+                    variant_ext_key = self._v2_variant_extraction_key(
+                        persist_ext_key, pool=use_pool
+                    )
+                    self.store.upsert_v2_variant(
+                        sha256=chk.sha256,
+                        layout_space_id=space_id,
+                        extraction_key=variant_ext_key,
+                        vector=vec_f32,
                         units=p_units,
-                        extraction_key=persist_ext_key,
+                        source_path=str(chk.resolved),
+                        model_id=spec.model_id,
+                        representation=self.backend.representation,
                         decode_fallback=False,
                     )
                 if store_image_bytes_for_loc and raw_image_bytes is not None:

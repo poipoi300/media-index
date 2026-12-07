@@ -419,6 +419,41 @@ class MediaIndexStore:
                 )
                 self._conn.execute(
                     """
+                    CREATE TABLE IF NOT EXISTS v2_variant_vectors (
+                        file_sha256 TEXT NOT NULL,
+                        layout_space_id TEXT NOT NULL,
+                        extraction_key TEXT NOT NULL,
+                        dim INTEGER NOT NULL,
+                        vector_blob BLOB NOT NULL,
+                        unit_count INTEGER NOT NULL,
+                        decode_fallback INTEGER NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL,
+                        PRIMARY KEY (file_sha256, layout_space_id, extraction_key)
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS v2_variant_units (
+                        file_sha256 TEXT NOT NULL,
+                        layout_space_id TEXT NOT NULL,
+                        extraction_key TEXT NOT NULL,
+                        unit_index INTEGER NOT NULL,
+                        unit_json TEXT NOT NULL,
+                        dim INTEGER NOT NULL,
+                        vector_blob BLOB,
+                        multi_vector_blob BLOB,
+                        PRIMARY KEY (file_sha256, layout_space_id, extraction_key, unit_index),
+                        FOREIGN KEY (file_sha256, layout_space_id, extraction_key)
+                            REFERENCES v2_variant_vectors(
+                                file_sha256, layout_space_id, extraction_key
+                            )
+                            ON DELETE CASCADE
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
                     CREATE VIRTUAL TABLE IF NOT EXISTS fts_units USING fts5(
                         unit_id UNINDEXED,
                         path UNINDEXED,
@@ -1763,3 +1798,260 @@ class MediaIndexStore:
                 )
             )
         return out
+
+    def upsert_v2_variant(
+        self,
+        *,
+        sha256: str,
+        layout_space_id: str,
+        extraction_key: str,
+        vector: np.ndarray,
+        units: Sequence[UnitRecord],
+        source_path: str = "",
+        model_id: str = "",
+        representation: str = "single_vector",
+        decode_fallback: bool = False,
+    ) -> None:
+        """Persist one v2 extraction variant atomically without mutating v1 tables.
+
+        File vector, unit metadata, unit vectors, and multi-vectors are all scoped under the
+        unified ``(file_sha256, layout_space_id, extraction_key)`` identity so distinct pools,
+        custom encoders, or extraction settings never overwrite v1 rows or each other.
+        """
+        if not units:
+            raise ValueError("v2 variant persistence requires at least one unit")
+        vec_f32 = np.asarray(vector, dtype=np.float32)
+        blob = vec_f32.tobytes()
+        dim = int(vec_f32.shape[0])
+        unit_count = len(units)
+
+        unit_rows: list[tuple[object, ...]] = []
+        for pos, unit in enumerate(units):
+            if source_path and unit.unit_id.startswith(source_path):
+                unit_suffix = unit.unit_id[len(source_path) :]
+                path_prefixed = True
+            else:
+                unit_suffix = unit.unit_id
+                path_prefixed = False
+
+            u_vec_blob: bytes | None = None
+            u_mv_blob: bytes | None = None
+            u_dim = dim
+            u_repr = representation
+            if unit.multi_vector is not None:
+                u_mv_blob = unit.multi_vector.to_bytes()
+                u_dim = unit.multi_vector.dim
+                u_repr = "multi_vector_int8"
+            if unit.vector is not None:
+                u_f32 = np.asarray(unit.vector, dtype=np.float32)
+                u_vec_blob = u_f32.tobytes()
+                if u_mv_blob is None:
+                    u_dim = int(u_f32.shape[0])
+            elif u_mv_blob is None:
+                u_vec_blob = blob
+
+            unit_meta = {
+                "unit_suffix": unit_suffix,
+                "path_prefixed": path_prefixed,
+                "kind": unit.kind,
+                "unit_index": unit.unit_index,
+                "page": unit.page,
+                "box": list(unit.box) if unit.box is not None else None,
+                "start_sec": unit.start_sec,
+                "end_sec": unit.end_sec,
+                "char_start": unit.char_start,
+                "char_end": unit.char_end,
+                "text": unit.text,
+                "transcript": unit.transcript,
+                "features_json": unit.features_json,
+                "caption": unit.caption,
+                "model_id": model_id,
+                "representation": u_repr,
+            }
+            unit_rows.append(
+                (
+                    sha256,
+                    layout_space_id,
+                    extraction_key,
+                    pos,
+                    json.dumps(unit_meta, ensure_ascii=True),
+                    u_dim,
+                    u_vec_blob,
+                    u_mv_blob,
+                )
+            )
+
+        with self._write_transaction() as now:
+            self._conn.execute(
+                """
+                DELETE FROM v2_variant_units
+                WHERE file_sha256 = ? AND layout_space_id = ? AND extraction_key = ?
+                """,
+                (sha256, layout_space_id, extraction_key),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO v2_variant_vectors (
+                    file_sha256, layout_space_id, extraction_key, dim, vector_blob,
+                    unit_count, decode_fallback, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(file_sha256, layout_space_id, extraction_key) DO UPDATE SET
+                    dim = excluded.dim,
+                    vector_blob = excluded.vector_blob,
+                    unit_count = excluded.unit_count,
+                    decode_fallback = excluded.decode_fallback,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    sha256,
+                    layout_space_id,
+                    extraction_key,
+                    dim,
+                    blob,
+                    unit_count,
+                    int(decode_fallback),
+                    now,
+                ),
+            )
+            self._conn.executemany(
+                """
+                INSERT INTO v2_variant_units (
+                    file_sha256, layout_space_id, extraction_key, unit_index,
+                    unit_json, dim, vector_blob, multi_vector_blob
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                unit_rows,
+            )
+
+    def get_v2_variant_vector(
+        self,
+        *,
+        sha256: str,
+        layout_space_id: str,
+        extraction_key: str,
+        require_real_decode: bool = True,
+    ) -> tuple[np.ndarray, int] | None:
+        """Return ``(vector, unit_count)`` for a persisted v2 variant with matching unit rows."""
+        clauses = [
+            "file_sha256 = ?",
+            "layout_space_id = ?",
+            "extraction_key = ?",
+            "unit_count > 0",
+        ]
+        params: list[object] = [sha256, layout_space_id, extraction_key]
+        if require_real_decode:
+            clauses.append("decode_fallback = 0")
+        row = self._conn.execute(
+            f"""
+            SELECT vector_blob, unit_count
+            FROM v2_variant_vectors
+            WHERE {" AND ".join(clauses)}
+            """,
+            params,
+        ).fetchone()
+        if row is None:
+            return None
+        unit_count = int(row["unit_count"])
+        cnt_row = self._conn.execute(
+            """
+            SELECT COUNT(*) AS n
+            FROM v2_variant_units
+            WHERE file_sha256 = ? AND layout_space_id = ? AND extraction_key = ?
+            """,
+            (sha256, layout_space_id, extraction_key),
+        ).fetchone()
+        if cnt_row is None or int(cnt_row["n"]) != unit_count:
+            return None
+        vec = np.frombuffer(row["vector_blob"], dtype=np.float32).copy()
+        return vec, unit_count
+
+    def load_v2_variant_units(
+        self,
+        *,
+        sha256: str,
+        layout_space_id: str,
+        extraction_key: str,
+        path: str = "",
+        require_real_decode: bool = True,
+    ) -> tuple[np.ndarray, list[UnitVectorRow]] | None:
+        """Load persisted file vector and unit rows for one exact v2 extraction variant."""
+        clauses = [
+            "file_sha256 = ?",
+            "layout_space_id = ?",
+            "extraction_key = ?",
+            "unit_count > 0",
+        ]
+        params: list[object] = [sha256, layout_space_id, extraction_key]
+        if require_real_decode:
+            clauses.append("decode_fallback = 0")
+        head = self._conn.execute(
+            f"""
+            SELECT vector_blob, unit_count
+            FROM v2_variant_vectors
+            WHERE {" AND ".join(clauses)}
+            """,
+            params,
+        ).fetchone()
+        if head is None:
+            return None
+        expected_units = int(head["unit_count"])
+        rows = self._conn.execute(
+            """
+            SELECT unit_json, dim, vector_blob, multi_vector_blob
+            FROM v2_variant_units
+            WHERE file_sha256 = ? AND layout_space_id = ? AND extraction_key = ?
+            ORDER BY unit_index
+            """,
+            (sha256, layout_space_id, extraction_key),
+        ).fetchall()
+        if len(rows) != expected_units:
+            return None
+
+        file_vec = np.frombuffer(head["vector_blob"], dtype=np.float32).copy()
+        out: list[UnitVectorRow] = []
+        for row in rows:
+            meta = json.loads(str(row["unit_json"]))
+            unit_suffix = str(meta.get("unit_suffix", ""))
+            path_prefixed = bool(meta.get("path_prefixed", False))
+            unit_id = f"{path}{unit_suffix}" if (path_prefixed and path) else unit_suffix
+            raw_box = meta.get("box")
+            box: tuple[float, float, float, float] | None = None
+            if isinstance(raw_box, list) and len(raw_box) == 4:
+                box = (
+                    float(raw_box[0]),
+                    float(raw_box[1]),
+                    float(raw_box[2]),
+                    float(raw_box[3]),
+                )
+            vec_blob = row["vector_blob"]
+            vec = np.frombuffer(vec_blob, dtype=np.float32).copy() if vec_blob is not None else None
+            mv_blob = (
+                bytes(row["multi_vector_blob"]) if row["multi_vector_blob"] is not None else None
+            )
+            page_val = meta.get("page")
+            start_val = meta.get("start_sec")
+            end_val = meta.get("end_sec")
+            out.append(
+                UnitVectorRow(
+                    unit_id=unit_id,
+                    path=path,
+                    root_path="",
+                    kind=str(meta.get("kind", "")),
+                    page=int(page_val) if page_val is not None else None,
+                    box=box,
+                    start_sec=float(start_val) if start_val is not None else None,
+                    end_sec=float(end_val) if end_val is not None else None,
+                    text=str(meta.get("text", "")),
+                    transcript=str(meta.get("transcript", "")),
+                    caption=str(meta.get("caption", "")),
+                    layout_space_id=layout_space_id,
+                    model_id=str(meta.get("model_id", "")),
+                    representation=str(meta.get("representation", "single_vector")),
+                    dim=int(row["dim"]),
+                    vector=vec,
+                    multi_vector_blob=mv_blob,
+                )
+            )
+        return file_vec, out

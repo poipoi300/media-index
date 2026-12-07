@@ -176,8 +176,9 @@ Request:
 Parameters:
 - `paths` (`list[string]`, required): File paths to process; response `items` preserve exact
   input order.
-- `persist` (`bool`, default `false`): When `true`, commits embedded files and units to the
-  permanent SQLite index; when `false`, leaves permanent folders untouched.
+- `persist` (`bool`, default `false`): When `true`, commits embedded vectors and units to
+  variant-scoped persistent SQLite tables (isolated from v1 folder index tables); when
+  `false`, leaves persistent storage untouched and uses ephemeral caching only.
 - `device` (`"auto" | "cpu" | "gpu"`, default `"auto"`): Requested compute device.
 - `pool` (`"mean" | "max"`, default daemon pool): Pooling mode.
 - `known_digests` (`dict[string, string] | null`, default `null`): Map of path to previously

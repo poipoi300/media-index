@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import gc
 import hashlib
 import json
@@ -12,6 +13,7 @@ import tempfile
 import wave
 import weakref
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -576,12 +578,22 @@ async def test_json_cap_guides_to_binary_and_persistent_connection_framing(tmp_p
             writer.close()
             await writer.wait_closed()
 
-        # vectors(binary=True) matches persisted vectors bit-for-bit.
+        # vectors(binary=True) matches permanently indexed v1 vectors bit-for-bit, while
+        # v2 embed_paths(persist=True) stays isolated in v2 variant tables.
         await aclient.embed_paths(paths[:5], persist=True, binary=True)
+        empty_v1 = await aclient.vectors_binary(roots=[str(img_dir)])
+        assert empty_v1.header["items"] == []
+
+        await aclient.request({"cmd": "embed_images", "paths": paths[:5], "persist": True})
         vec_bin = await aclient.vectors_binary(roots=[str(img_dir)])
         assert vec_bin.header["protocol_version"] == PROTOCOL_VERSION_V2
         assert len(vec_bin.header["items"]) == 5
         assert vec_bin.header["total_binary_bytes"] == 5 * 128 * 4
+        for item in vec_bin.header["items"]:
+            idx = paths.index(item["path"])
+            v_bin = vec_bin.vector_for(item)
+            assert v_bin is not None
+            assert np.array_equal(v_bin, bin_resp.streams["s0"][idx])
     finally:
         await server.stop()
         store.close()
@@ -1217,7 +1229,7 @@ async def test_r7_v1_persisted_file_without_units_does_not_satisfy_v2_persistent
     img = tmp_path / "photo.png"
     _write_png(img, (40, 180, 90))
     backend = StubImageBackend(dim=32)
-    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    store, indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
     await server.start()
     try:
         aclient = AsyncMediaIndexClient(sock_path)
@@ -1235,16 +1247,30 @@ async def test_r7_v1_persisted_file_without_units_does_not_satisfy_v2_persistent
             is None
         )
 
-        # v2 embed_paths(persist=True) must populate units and report actual unit_count.
+        # v2 embed_paths(persist=True) must not accept the 0-unit v1 row; it populates v2
+        # variant storage with 1 unit while leaving v1 tables untouched.
         v2 = await aclient.embed_paths([str(img)], persist=True, binary=True)
         item = v2.header["items"][0]
         assert item["status"] == "ok"
         assert item["unit_count"] == 1
-        stored_units = store.load_units_for_file(
-            path=str(resolved), layout_space_id=space_id, expected_sha256=sha
+        assert (
+            store.load_units_for_file(
+                path=str(resolved), layout_space_id=space_id, expected_sha256=sha
+            )
+            is None
         )
-        assert stored_units is not None
-        assert len(stored_units) == 1
+        variant_key = indexer._v2_variant_extraction_key(
+            indexer._extraction_key("image", resolved, file_size=img.stat().st_size),
+            pool="mean",
+        )
+        loaded = store.load_v2_variant_units(
+            sha256=sha,
+            layout_space_id=space_id,
+            extraction_key=variant_key,
+            path=str(resolved),
+        )
+        assert loaded is not None
+        assert len(loaded[1]) == 1
     finally:
         await server.stop()
         store.close()
@@ -1378,7 +1404,7 @@ async def test_r10_search_paths_persist_does_not_cache_query_specific_image_box(
             return None
 
     backend = _QueryDependentLocalizerBackend()
-    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    store, indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
     await server.start()
     try:
         aclient = AsyncMediaIndexClient(sock_path)
@@ -1386,15 +1412,29 @@ async def test_r10_search_paths_persist_does_not_cache_query_specific_image_box(
         assert len(left_res["hits"]) == 1
         assert left_res["hits"][0]["box"] == [0.0, 0.0, 0.4, 1.0]
 
-        # Persisted unit in SQLite must NOT freeze the first query's dynamic box.
+        # Persisted v2 variant unit in SQLite must NOT freeze the first query's dynamic box
+        # and must not mutate v1's units table.
+        resolved = img.resolve()
         sha = hashlib.sha256(img.read_bytes()).hexdigest()
-        stored_units = store.load_units_for_file(
-            path=str(img.resolve()),
-            layout_space_id=backend.layout_space_id("mean"),
-            expected_sha256=sha,
+        space_id = backend.layout_space_id("mean")
+        assert (
+            store.load_units_for_file(
+                path=str(resolved), layout_space_id=space_id, expected_sha256=sha
+            )
+            is None
         )
-        assert stored_units is not None and len(stored_units) == 1
-        assert stored_units[0].box is None
+        variant_key = indexer._v2_variant_extraction_key(
+            indexer._extraction_key("image", resolved, file_size=img.stat().st_size),
+            pool="mean",
+        )
+        loaded = store.load_v2_variant_units(
+            sha256=sha,
+            layout_space_id=space_id,
+            extraction_key=variant_key,
+            path=str(resolved),
+        )
+        assert loaded is not None and len(loaded[1]) == 1
+        assert loaded[1][0].box is None
 
         # A subsequent different query must receive its own dynamically computed box.
         right_res = await aclient.search_paths([str(img)], "right object", persist=True)
@@ -2521,6 +2561,362 @@ async def test_r23_four_unchanged_corrupt_wav_copies_all_report_decode_error(
             assert st["status"] == "error"
             assert "Failed to decode audio file" in st["error"]
             assert "File changed during encoding" not in st["error"]
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_r24_v2_max_persist_does_not_overwrite_v1_mean_unit_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R24: v2 max persist=True must never overwrite v1 mean unit metadata or scores."""
+    folder = tmp_path / "audio_r24"
+    folder.mkdir()
+    wav = folder / "signal.wav"
+    _write_wav(wav, freq_hz=440.0, duration_s=0.25)
+
+    active_variant: dict[str, Any] = {
+        "start_sec": 0.0,
+        "end_sec": 0.25,
+        "text": "alpha morning birdsong meadow",
+    }
+    extract_calls = 0
+
+    def _variant_extract_audio(path: Path, *args: Any, **kwargs: Any) -> Any:
+        nonlocal extract_calls
+        extract_calls += 1
+        units = real_extract_audio_units(path, *args, **kwargs)
+        assert units
+        return [
+            replace(
+                units[0],
+                start_sec=float(active_variant["start_sec"]),
+                end_sec=float(active_variant["end_sec"]),
+                transcript=str(active_variant["text"]),
+                caption="",
+                document=str(active_variant["text"]),
+            )
+        ]
+
+    monkeypatch.setattr(indexer_mod, "extract_audio_units", _variant_extract_audio)
+
+    backend = StubImageBackend(dim=32)
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    await server.start()
+    try:
+        aclient = AsyncMediaIndexClient(sock_path)
+
+        # 1) Index audio with v1 mean -> snippet A, time_range [0.0, 0.25].
+        idx_res = await aclient.request(
+            {"cmd": "index_folders", "roots": [str(folder)], "pool": "mean"}
+        )
+        assert idx_res["ok"] is True
+        assert idx_res["indexed"] == 1
+        assert extract_calls == 1
+
+        v1_before = await aclient.request(
+            {
+                "cmd": "search",
+                "query": "alpha morning",
+                "pool": "mean",
+                "mode": "semantic",
+                "roots": [str(folder)],
+            }
+        )
+        assert v1_before["ok"] is True
+        assert len(v1_before["hits"]) == 1
+        hit_before = v1_before["hits"][0]
+        assert hit_before["time_range"] == [0.0, 0.25]
+        assert "alpha morning birdsong meadow" in hit_before["snippet"]
+        score_before = hit_before["score"]
+
+        # 2) Run v2 search_paths(persist=True) with pool='max' producing snippet B & [0.1, 0.2].
+        active_variant.update(
+            {
+                "start_sec": 0.1,
+                "end_sec": 0.2,
+                "text": "beta midnight thunderstorm echo",
+            }
+        )
+        v2_max = await aclient.search_paths(
+            [str(wav)],
+            "beta midnight",
+            pool="max",
+            persist=True,
+            top_k=5,
+        )
+        assert v2_max["ok"] is True
+        assert extract_calls == 2
+        assert len(v2_max["hits"]) == 1
+        assert v2_max["hits"][0]["time_range"] == [0.1, 0.2]
+        assert "beta" in v2_max["hits"][0]["snippet"].lower()
+
+        # 3) Repeat v2 max search -> hits v2 persisted variant cache without re-extracting.
+        v2_max_cached = await aclient.search_paths(
+            [str(wav)],
+            "beta midnight",
+            pool="max",
+            persist=False,
+            top_k=5,
+        )
+        assert v2_max_cached["ok"] is True
+        assert extract_calls == 2
+        assert len(v2_max_cached["hits"]) == 1
+        assert v2_max_cached["hits"][0]["time_range"] == [0.1, 0.2]
+        assert "beta" in v2_max_cached["hits"][0]["snippet"].lower()
+
+        # 4) v1 mean search STILL returns snippet A + [0.0, 0.25] with its exact original score.
+        v1_after = await aclient.request(
+            {
+                "cmd": "search",
+                "query": "alpha morning",
+                "pool": "mean",
+                "mode": "semantic",
+                "roots": [str(folder)],
+            }
+        )
+        assert v1_after["ok"] is True
+        assert len(v1_after["hits"]) == 1
+        hit_after = v1_after["hits"][0]
+        assert hit_after["time_range"] == [0.0, 0.25]
+        assert "alpha morning birdsong meadow" in hit_after["snippet"]
+        assert hit_after["score"] == score_before
+
+        # v1 FTS must also remain untouched (no snippet B leaked into v1 fts_units).
+        v1_fts_beta = await aclient.request(
+            {
+                "cmd": "search",
+                "query": "beta midnight",
+                "pool": "mean",
+                "mode": "fts",
+                "roots": [str(folder)],
+            }
+        )
+        assert v1_fts_beta["ok"] is True
+        assert v1_fts_beta["hits"] == []
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_r25_v2_custom_encoder_default_space_does_not_replace_v1_file_vector(
+    tmp_path: Path,
+) -> None:
+    """R25: v2 custom encoder sharing default space_id never replaces v1 file_vectors."""
+    folder = tmp_path / "audio_r25"
+    folder.mkdir()
+    wav_one = folder / "one.wav"
+    wav_two = folder / "two.wav"
+    _write_wav(wav_one, freq_hz=440.0, duration_s=0.2)
+    _write_wav(wav_two, freq_hz=880.0, duration_s=0.2)
+
+    class _CustomSharedSpaceBackend(StubImageBackend):
+        def __init__(self) -> None:
+            super().__init__(dim=32, model_id="shared-default-r25", simulate_gpu=False)
+            self.batch_calls = 0
+
+        def encode_modality_batch(
+            self,
+            modality: str,
+            items: Sequence[tuple[str, Path, bytes]],
+            *,
+            pool: PoolMode = "mean",
+            device: DeviceUsed = "cpu",
+        ) -> tuple[dict[str, tuple[np.ndarray, list[UnitRecord]]], dict[str, str]] | None:
+            _ = device
+            if modality != "audio":
+                return None
+            self.batch_calls += 1
+            vec = self.encode_texts(["custom r25 sentinel vector"], pool=pool)[0]
+            out: dict[str, tuple[np.ndarray, list[UnitRecord]]] = {}
+            for key, decode_path, _ in items:
+                out[key] = (
+                    vec,
+                    [
+                        UnitRecord(
+                            unit_id=f"{decode_path}#audio=0",
+                            kind="audio",
+                            unit_index=0,
+                            start_sec=0.1,
+                            end_sec=0.2,
+                            text="custom r25 unit",
+                            vector=vec,
+                        )
+                    ],
+                )
+            return out, {}
+
+    shared_store = MediaIndexStore(tmp_path / "shared_db" / "index.db")
+    try:
+        v1_backend = StubImageBackend(dim=32, model_id="shared-default-r25", simulate_gpu=False)
+        custom_backend = _CustomSharedSpaceBackend()
+        assert custom_backend.layout_space_id("mean") == v1_backend.layout_space_id("mean")
+        expected_custom_vec = custom_backend.encode_texts(
+            ["custom r25 sentinel vector"], pool="mean"
+        )[0]
+
+        # 1) Index wav_one with v1 default encoder.
+        _, _idx1, srv1, sd1, sp1 = _make_server(tmp_path / "s1", v1_backend, store=shared_store)
+        await srv1.start()
+        try:
+            c1 = AsyncMediaIndexClient(sp1)
+            # Only wav_one exists initially so we can test both v1-then-v2 and v2-then-v1.
+            wav_two_bytes = wav_two.read_bytes()
+            wav_two.unlink()
+            idx_one = await c1.request(
+                {"cmd": "index_folders", "roots": [str(folder)], "pool": "mean"}
+            )
+            assert idx_one["ok"] is True
+            assert idx_one["indexed"] == 1
+            v1_vecs_before = await c1.request({"cmd": "vectors", "pool": "mean"})
+            v1_one_vec = np.asarray(
+                v1_vecs_before["vectors"][str(wav_one.resolve())], dtype=np.float32
+            )
+            assert not np.allclose(v1_one_vec, expected_custom_vec)
+        finally:
+            await srv1.stop()
+            sd1.cleanup()
+
+        # 2) Run v2 embed_paths(persist=True) with custom encoder on wav_one AND new wav_two.
+        wav_two.write_bytes(wav_two_bytes)
+        _, _idx2, srv2, sd2, sp2 = _make_server(tmp_path / "s2", custom_backend, store=shared_store)
+        await srv2.start()
+        try:
+            c2 = AsyncMediaIndexClient(sp2)
+            emb = await c2.embed_paths(
+                [str(wav_one), str(wav_two)], persist=True, pool="mean", binary=True
+            )
+            assert custom_backend.batch_calls == 1
+            for item in emb.header["items"]:
+                assert item["status"] == "ok"
+                vec = emb.vector_for(item)
+                assert vec is not None
+                assert np.allclose(vec, expected_custom_vec)
+
+            # Second v2 call hits the persisted v2 variant cache without re-encoding.
+            emb_cached = await c2.embed_paths(
+                [str(wav_one), str(wav_two)], persist=False, pool="mean", binary=True
+            )
+            assert custom_backend.batch_calls == 1
+            for item in emb_cached.header["items"]:
+                assert item["status"] == "ok"
+                vec = emb_cached.vector_for(item)
+                assert vec is not None
+                assert np.allclose(vec, expected_custom_vec)
+        finally:
+            await srv2.stop()
+            sd2.cleanup()
+
+        # 3) Back on v1 default backend: wav_one STILL has its original v1 vector, wav_two is
+        # NOT falsely present in v1 vectors, and v1 index_folders indexes wav_two cleanly!
+        _, _idx3, srv3, sd3, sp3 = _make_server(tmp_path / "s3", v1_backend, store=shared_store)
+        await srv3.start()
+        try:
+            c3 = AsyncMediaIndexClient(sp3)
+            v1_vecs_mid = await c3.request({"cmd": "vectors", "pool": "mean"})
+            assert str(wav_one.resolve()) in v1_vecs_mid["vectors"]
+            assert str(wav_two.resolve()) not in v1_vecs_mid["vectors"]
+            assert np.allclose(
+                np.asarray(v1_vecs_mid["vectors"][str(wav_one.resolve())], dtype=np.float32),
+                v1_one_vec,
+            )
+
+            idx_two = await c3.request(
+                {"cmd": "index_folders", "roots": [str(folder)], "pool": "mean"}
+            )
+            assert idx_two["ok"] is True
+            assert idx_two["skipped"] == 1
+            assert idx_two["indexed"] == 1
+
+            v1_vecs_after = await c3.request({"cmd": "vectors", "pool": "mean"})
+            assert np.allclose(
+                np.asarray(v1_vecs_after["vectors"][str(wav_one.resolve())], dtype=np.float32),
+                v1_one_vec,
+            )
+            v1_two_vec = np.asarray(
+                v1_vecs_after["vectors"][str(wav_two.resolve())], dtype=np.float32
+            )
+            assert not np.allclose(v1_two_vec, expected_custom_vec)
+        finally:
+            await srv3.stop()
+            sd3.cleanup()
+    finally:
+        shared_store.close()
+
+
+async def test_r26_snapshot_enospc_not_cached_as_source_file_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R26: ENOSPC writing temp media snapshot fails run 1 without caching file_failures."""
+    folder = tmp_path / "audio_r26"
+    folder.mkdir()
+    wav = folder / "valid.wav"
+    _write_wav(wav, freq_hz=440.0, duration_s=0.2)
+
+    snap_tmp = tmp_path / "snap_tmp"
+    snap_tmp.mkdir()
+
+    real_fdopen = os.fdopen
+    inject_enospc = True
+
+    class _EnospcWriter:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def write(self, data: bytes) -> int:
+            _ = data
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def flush(self) -> None:
+            self._inner.flush()
+
+        def close(self) -> None:
+            self._inner.close()
+
+    def _faulty_fdopen(fd: int, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        fh = real_fdopen(fd, mode, *args, **kwargs)
+        if inject_enospc and mode == "wb":
+            return _EnospcWriter(fh)
+        return fh
+
+    backend = StubImageBackend(dim=32)
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    monkeypatch.setattr(tempfile, "tempdir", str(snap_tmp))
+    monkeypatch.setattr(os, "fdopen", _faulty_fdopen)
+    await server.start()
+    try:
+        aclient = AsyncMediaIndexClient(sock_path)
+        resolved_str = str(wav.resolve())
+
+        # Run 1: temp snapshot hits ENOSPC -> reported in run errors, NOT persisted in
+        # file_failures, and partial temp file/dir is cleaned up.
+        run1 = await aclient.request({"cmd": "index_folders", "roots": [str(folder)]})
+        assert run1["ok"] is True
+        assert run1["indexed"] == 0
+        assert run1["failed"] == 1
+        assert run1["failed_files"] == 0
+        assert resolved_str in run1["errors"]
+        assert "No space left on device" in run1["errors"][resolved_str]
+        assert store.get_file_failure(resolved_str, backend.layout_space_id("mean")) is None
+        assert list(snap_tmp.iterdir()) == []
+
+        # Run 2: disk space recovers -> valid WAV is indexed and returned by vectors.
+        inject_enospc = False
+        run2 = await aclient.request({"cmd": "index_folders", "roots": [str(folder)]})
+        assert run2["ok"] is True
+        assert run2["indexed"] == 1
+        assert run2["skipped"] == 0
+        assert run2["failed"] == 0
+        assert run2["failed_files"] == 0
+
+        vecs = await aclient.request({"cmd": "vectors"})
+        assert vecs["ok"] is True
+        assert resolved_str in vecs["vectors"]
+        assert len(vecs["vectors"][resolved_str]) == 32
     finally:
         await server.stop()
         store.close()
