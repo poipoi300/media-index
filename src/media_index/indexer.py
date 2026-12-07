@@ -25,7 +25,12 @@ from media_index.audio import (
     extract_audio_units,
     extract_video_segments,
 )
-from media_index.backend import EmbeddingBackend, open_directory_fd, read_regular_file_bytes
+from media_index.backend import (
+    EmbeddingBackend,
+    hash_regular_file_sha256,
+    open_directory_fd,
+    read_regular_file_bytes,
+)
 from media_index.documents import (
     DocumentExtractionOptions,
     extract_document_units,
@@ -35,19 +40,32 @@ from media_index.gpu_manager import GpuResourceManager
 from media_index.multivector import (
     MultiVectorRecord,
     ThreeStageMultiVectorIndex,
+    gated_noise_floor_maxsim,
     l2_normalize_rows,
+    normalized_maxsim,
 )
 from media_index.protocol import (
+    FILE_MODALITIES,
+    MAX_JSON_RESPONSE_BYTES,
+    MODALITIES,
+    PROTOCOL_VERSION_V2,
+    SUPPORTED_PROTOCOL_VERSIONS,
+    V2_CAPABILITIES,
+    BinaryResponse,
+    BinaryStreamBuilder,
     DeviceRequest,
     DeviceUsed,
+    EmbeddingSpaceSpec,
     PoolMode,
     ProtocolError,
     SearchHit,
     SearchMode,
+    V2SearchHit,
 )
 from media_index.store import (
     MediaIndexStore,
     UnitRecord,
+    UnitVectorRow,
     classify_file_kind,
     is_skipped_dir,
     is_supported_image,
@@ -527,6 +545,216 @@ def _is_transient_device_error(exc: BaseException) -> bool:
     return type(exc).__name__ == "OutOfMemoryError" or (
         isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
     )
+
+
+#: Max bytes of newly generated vectors persisted to ``ephemeral_vectors`` per v2 call.
+_MAX_EPHEMERAL_CACHE_BATCH_BYTES = 32 * 1024 * 1024
+#: Maximum image/modality items read into memory per encoding chunk in v2 path commands.
+_PATH_ENCODE_BATCH_SIZE = 256
+
+
+@dataclass(slots=True)
+class _PathCheck:
+    """Result of resolving, validating, classifying, and hashing one caller-supplied path."""
+
+    raw: str
+    resolved: Path | None = None
+    modality: str | None = None
+    status: str = "ok"
+    sha256: str | None = None
+    size: int = 0
+    mtime_ns: int = 0
+    error: str | None = None
+
+
+def _lookup_known_digest(
+    known_digests: dict[str, str],
+    raw: str,
+    resolved: Path,
+) -> str | None:
+    """Look up caller-supplied known digest by raw path first, falling back to resolved path."""
+    if raw in known_digests:
+        return known_digests[raw]
+    return known_digests.get(str(resolved))
+
+
+def _inspect_and_hash_paths(
+    paths: Sequence[str],
+    *,
+    modalities_filter: frozenset[str] | None = None,
+    compute_hash: bool = True,
+) -> list[_PathCheck]:
+    """Resolve, stat, classify, and stream-hash caller paths off the event loop."""
+    out: list[_PathCheck] = []
+    hash_cache: dict[Path, tuple[str, int, int]] = {}
+    for raw in paths:
+        try:
+            expanded = os.path.expanduser(raw)
+            if expanded.startswith("~"):
+                raise ValueError("no such user")
+            resolved = Path(os.path.realpath(expanded, strict=os.path.ALLOW_MISSING))
+        except (OSError, ValueError) as exc:
+            out.append(_PathCheck(raw=raw, status="error", error=str(exc)))
+            continue
+
+        try:
+            lst = resolved.lstat()
+        except FileNotFoundError as exc:
+            out.append(_PathCheck(raw=raw, resolved=resolved, status="missing", error=str(exc)))
+            continue
+        except OSError as exc:
+            out.append(_PathCheck(raw=raw, resolved=resolved, status="error", error=str(exc)))
+            continue
+
+        if not stat.S_ISREG(lst.st_mode):
+            out.append(
+                _PathCheck(
+                    raw=raw,
+                    resolved=resolved,
+                    status="error",
+                    error=f"Not a regular file: {resolved}",
+                )
+            )
+            continue
+
+        modality = classify_file_kind(resolved, include_code=False)
+        if modality is None or modality not in FILE_MODALITIES:
+            out.append(
+                _PathCheck(
+                    raw=raw,
+                    resolved=resolved,
+                    status="unsupported",
+                    error=f"Unsupported file type: {resolved.suffix or resolved.name}",
+                )
+            )
+            continue
+
+        if modalities_filter is not None and modality not in modalities_filter:
+            out.append(
+                _PathCheck(
+                    raw=raw,
+                    resolved=resolved,
+                    modality=modality,
+                    status="filtered",
+                    error=f"Modality {modality!r} excluded by modalities filter",
+                )
+            )
+            continue
+
+        if not compute_hash:
+            out.append(
+                _PathCheck(
+                    raw=raw,
+                    resolved=resolved,
+                    modality=modality,
+                    status="ok",
+                    size=lst.st_size,
+                    mtime_ns=lst.st_mtime_ns,
+                )
+            )
+            continue
+
+        cached = hash_cache.get(resolved)
+        if cached is None:
+            try:
+                cached = hash_regular_file_sha256(resolved)
+            except FileNotFoundError as exc:
+                out.append(
+                    _PathCheck(
+                        raw=raw,
+                        resolved=resolved,
+                        modality=modality,
+                        status="missing",
+                        error=str(exc),
+                    )
+                )
+                continue
+            except OSError as exc:
+                out.append(
+                    _PathCheck(
+                        raw=raw,
+                        resolved=resolved,
+                        modality=modality,
+                        status="error",
+                        error=str(exc),
+                    )
+                )
+                continue
+            hash_cache[resolved] = cached
+
+        digest, size, mtime_ns = cached
+        out.append(
+            _PathCheck(
+                raw=raw,
+                resolved=resolved,
+                modality=modality,
+                status="ok",
+                sha256=digest,
+                size=size,
+                mtime_ns=mtime_ns,
+            )
+        )
+    return out
+
+
+def _lexical_match_and_snippet(
+    query: str,
+    *,
+    filename: str,
+    stem: str,
+    text: str,
+    transcript: str = "",
+    caption: str = "",
+) -> tuple[float, str | None]:
+    """Compute a [0, 1] lexical match score and highlighted ``<mark>`` snippet for one unit."""
+    q_stripped = query.strip()
+    body = " ".join(part.strip() for part in (text, transcript, caption) if part.strip())
+    if not q_stripped:
+        return 0.0, (body[:220].strip() or None)
+
+    q_cf = q_stripped.casefold()
+    if filename.casefold() == q_cf or stem.casefold() == q_cf:
+        return 1.0, f"<mark>{filename}</mark>"
+
+    raw_tokens = [
+        "".join(ch for ch in tok if ch.isalnum() or ch in ("_", "-")) for tok in q_stripped.split()
+    ]
+    tokens = [tok for tok in dict.fromkeys(raw_tokens) if tok]
+    if not tokens:
+        return 0.0, (body[:220].strip() or None)
+
+    if body:
+        body_cf = body.casefold()
+        matched = [tok for tok in tokens if tok.casefold() in body_cf]
+        if matched:
+            lex_score = (
+                0.92 if len(matched) == len(tokens) else 0.55 + 0.25 * (len(matched) / len(tokens))
+            )
+            pattern = re.compile(
+                "|".join(re.escape(tok) for tok in sorted(matched, key=len, reverse=True)),
+                flags=re.IGNORECASE,
+            )
+            first = pattern.search(body)
+            start = max(0, (first.start() if first is not None else 0) - 60)
+            window = body[start : start + 220].strip()
+            highlighted = pattern.sub(lambda m: f"<mark>{m.group(0)}</mark>", window)
+            if start > 0:
+                highlighted = f"…{highlighted}"
+            if start + 220 < len(body):
+                highlighted = f"{highlighted}…"
+            return lex_score, highlighted
+
+    fn_cf = filename.casefold()
+    matched_fn = [tok for tok in tokens if tok.casefold() in fn_cf]
+    if matched_fn:
+        lex_score = 0.72 if len(matched_fn) == len(tokens) else 0.55
+        pattern = re.compile(
+            "|".join(re.escape(tok) for tok in sorted(matched_fn, key=len, reverse=True)),
+            flags=re.IGNORECASE,
+        )
+        return lex_score, pattern.sub(lambda m: f"<mark>{m.group(0)}</mark>", filename)
+
+    return 0.0, (body[:220].strip() or None)
 
 
 class MediaIndexer:
@@ -2263,4 +2491,1304 @@ class MediaIndexer:
                 "dim": self.backend.dim,
                 "default_layout_space_id": default_layout,
             },
+        }
+
+    def embedding_space_specs(self, pool: PoolMode | None = None) -> dict[str, EmbeddingSpaceSpec]:
+        """Resolve canonical per-modality embedding spaces for protocol v2.
+
+        Backends may optionally expose ``embedding_spaces(pool)`` mapping modality names
+        to ``EmbeddingSpaceSpec`` to declare distinct embedding spaces per modality.
+        Any modality not overridden shares the backend's default layout space.
+        """
+        use_pool = pool or self.default_pool
+        default_spec = EmbeddingSpaceSpec(
+            space_id=self.backend.layout_space_id(use_pool),
+            model_id=self.backend.model_id,
+            dimension=self.backend.dim,
+            dtype="float32",
+        )
+        specs: dict[str, EmbeddingSpaceSpec] = {mod: default_spec for mod in MODALITIES}
+        custom_fn = getattr(self.backend, "embedding_spaces", None)
+        if callable(custom_fn):
+            overrides = custom_fn(use_pool)
+            for mod, raw_spec in overrides.items():
+                if mod not in specs:
+                    continue
+                if isinstance(raw_spec, EmbeddingSpaceSpec):
+                    specs[mod] = raw_spec
+                elif isinstance(raw_spec, dict):
+                    specs[mod] = EmbeddingSpaceSpec(
+                        space_id=str(raw_spec["space_id"]),
+                        model_id=str(raw_spec["model_id"]),
+                        dimension=int(raw_spec["dimension"]),
+                        dtype="float32",
+                    )
+        return specs
+
+    def hello(
+        self,
+        *,
+        client: str | None = None,
+        protocol_version: int | None = None,
+        pool: PoolMode | None = None,
+    ) -> dict[str, Any]:
+        """Protocol v2 handshake advertising capabilities and per-modality embedding spaces."""
+        _ = (client, protocol_version)
+        specs = self.embedding_space_specs(pool)
+        embedding_spaces: dict[str, dict[str, Any]] = {}
+        for mod in MODALITIES:
+            spec = specs[mod]
+            shared_with = [
+                other
+                for other in MODALITIES
+                if other != mod and specs[other].space_id == spec.space_id
+            ]
+            embedding_spaces[mod] = {
+                "space_id": spec.space_id,
+                "model_id": spec.model_id,
+                "dimension": spec.dimension,
+                "dtype": spec.dtype,
+                "shared_with": shared_with,
+            }
+        return {
+            "protocol_version": PROTOCOL_VERSION_V2,
+            "supported_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
+            "capabilities": list(V2_CAPABILITIES),
+            "embedding_spaces": embedding_spaces,
+        }
+
+    def vectors_binary(
+        self,
+        *,
+        roots: Sequence[str] | None = None,
+        pool: PoolMode | None = None,
+    ) -> BinaryResponse:
+        """Return permanently indexed layout vectors as v2 binary float32 streams."""
+        use_pool = pool or self.default_pool
+        layout_id = self.backend.layout_space_id(use_pool)
+        rows = self.store.load_vectors(layout_space_id=layout_id, roots=roots)
+        builder = BinaryStreamBuilder()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            dim = int(row.vector.shape[0])
+            stream_id, vector_offset = builder.add(row.layout_space_id, row.kind, dim, row.vector)
+            items.append(
+                {
+                    "path": row.path,
+                    "modality": row.kind,
+                    "space_id": row.layout_space_id,
+                    "dim": dim,
+                    "stream_id": stream_id,
+                    "vector_offset": vector_offset,
+                }
+            )
+        streams, descriptors, total_bytes = builder.build()
+        return BinaryResponse(
+            payload={
+                **self._layout_meta(use_pool),
+                "items": items,
+                "binary_streams": descriptors,
+                "total_binary_bytes": total_bytes,
+            },
+            streams=streams,
+            total_binary_bytes=total_bytes,
+            protocol_version=PROTOCOL_VERSION_V2,
+        )
+
+    def _cache_space_key(self, space_id: str, modality: str) -> str:
+        sig = self._pipeline_sig(modality)
+        return f"{space_id}|{sig}" if sig else space_id
+
+    async def _encode_path_checks(
+        self,
+        indexed_checks: Sequence[tuple[int, _PathCheck]],
+        *,
+        specs: dict[str, EmbeddingSpaceSpec],
+        use_pool: PoolMode,
+        device: DeviceRequest,
+        persist: bool,
+    ) -> tuple[dict[int, tuple[np.ndarray, int]], dict[int, tuple[str, str]], DeviceUsed]:
+        """Encode validated path checks, reusing caches and respecting backend space overrides."""
+        results: dict[int, tuple[np.ndarray, int]] = {}
+        failures: dict[int, tuple[str, str]] = {}
+        device_used: DeviceUsed = "cpu"
+        if not indexed_checks:
+            return results, failures, device_used
+
+        default_layout_id = self.backend.layout_space_id(use_pool)
+        encode_modality_batch = getattr(self.backend, "encode_modality_batch", None)
+        encode_modality = getattr(self.backend, "encode_modality", None)
+
+        # Group by (modality, space_id) for batched cache lookups.
+        by_group: dict[tuple[str, str], list[tuple[int, _PathCheck]]] = {}
+        for idx, chk in indexed_checks:
+            assert chk.modality is not None
+            spec = specs[chk.modality]
+            by_group.setdefault((chk.modality, spec.space_id), []).append((idx, chk))
+
+        # Deduplicate encoding misses by (modality, space_id, sha256) within this request.
+        misses_by_key: dict[tuple[str, str, str], list[tuple[int, _PathCheck]]] = {}
+        for (modality, space_id), group in by_group.items():
+            spec = specs[modality]
+            pipeline_sig = self._pipeline_sig(modality)
+            cache_space = self._cache_space_key(space_id, modality)
+            ephemeral = (
+                {}
+                if persist
+                else self.store.get_ephemeral_vectors_with_counts(
+                    (chk.sha256 for _, chk in group if chk.sha256 is not None),
+                    cache_space,
+                )
+            )
+            for idx, chk in group:
+                assert chk.resolved is not None and chk.sha256 is not None
+                perm = self.store.get_file_vector_by_sha256(
+                    path=str(chk.resolved),
+                    layout_space_id=space_id,
+                    expected_sha256=chk.sha256,
+                    pipeline_sig=pipeline_sig,
+                )
+                if perm is not None and int(perm[0].shape[0]) == spec.dimension:
+                    results[idx] = perm
+                    continue
+                if not persist:
+                    eph = ephemeral.get(chk.sha256)
+                    if eph is not None and int(eph[0].shape[0]) == spec.dimension:
+                        results[idx] = eph
+                        continue
+                misses_by_key.setdefault((modality, space_id, chk.sha256), []).append((idx, chk))
+
+        if not misses_by_key:
+            return results, failures, device_used
+
+        ephemeral_to_store: list[tuple[str, str, np.ndarray, int]] = []
+        ephemeral_bytes = 0
+
+        def _stage_ephemeral(
+            digest: str, cache_space: str, vec: np.ndarray, unit_count: int
+        ) -> None:
+            nonlocal ephemeral_bytes
+            vec_bytes = int(vec.size) * 4
+            if ephemeral_bytes + vec_bytes <= _MAX_EPHEMERAL_CACHE_BATCH_BYTES:
+                ephemeral_to_store.append((digest, cache_space, vec, unit_count))
+                ephemeral_bytes += vec_bytes
+
+        # Split unique misses into custom-modality, image, and non-image queues.
+        custom_queues: dict[tuple[str, str], list[list[tuple[int, _PathCheck]]]] = {}
+        image_queue: list[list[tuple[int, _PathCheck]]] = []
+        non_image_queue: list[list[tuple[int, _PathCheck]]] = []
+
+        for (modality, space_id, _digest), group in misses_by_key.items():
+            use_custom = (
+                space_id != default_layout_id
+                or callable(encode_modality_batch)
+                or callable(encode_modality)
+            )
+            if use_custom and (callable(encode_modality_batch) or callable(encode_modality)):
+                custom_queues.setdefault((modality, space_id), []).append(group)
+            elif modality == "image":
+                image_queue.append(group)
+            else:
+                non_image_queue.append(group)
+
+        # 1) Custom modality encoders (e.g. distinct-space audio/video encoders or test stubs).
+        for (modality, space_id), groups in custom_queues.items():
+            spec = specs[modality]
+            cache_space = self._cache_space_key(space_id, modality)
+            if callable(encode_modality_batch):
+                for start in range(0, len(groups), _PATH_ENCODE_BATCH_SIZE):
+                    batch_groups = groups[start : start + _PATH_ENCODE_BATCH_SIZE]
+                    batch_inputs: list[tuple[str, Path, bytes]] = []
+                    active_groups: list[tuple[str, list[tuple[int, _PathCheck]], bytes]] = []
+                    for bi, group in enumerate(batch_groups):
+                        _, rep = group[0]
+                        assert rep.resolved is not None
+                        key = str(bi)
+                        try:
+                            if modality in ("audio", "video"):
+                                raw_b = b""
+                            else:
+                                raw_b, new_digest, new_size, new_mtime = read_regular_file_bytes(
+                                    rep.resolved
+                                )
+                                for _, c in group:
+                                    c.sha256 = new_digest
+                                    c.size = new_size
+                                    c.mtime_ns = new_mtime
+                        except FileNotFoundError as exc:
+                            for idx, _ in group:
+                                failures[idx] = ("missing", str(exc))
+                            continue
+                        except OSError as exc:
+                            for idx, _ in group:
+                                failures[idx] = ("error", str(exc))
+                            continue
+                        batch_inputs.append((key, rep.resolved, raw_b))
+                        active_groups.append((key, group, raw_b))
+                    if not batch_inputs:
+                        continue
+                    async with self.gpu.inference_slot(
+                        device, with_audio=modality in ("audio", "video")
+                    ) as chosen:
+                        device_used = chosen
+                        batch_result = await _run_in_thread_shielded(
+                            encode_modality_batch,
+                            modality,
+                            batch_inputs,
+                            pool=use_pool,
+                            device=chosen,
+                        )
+                    if batch_result is None:
+                        target_queue = image_queue if modality == "image" else non_image_queue
+                        target_queue.extend(group for _, group, _ in active_groups)
+                        continue
+                    encoded_map, err_map = batch_result
+                    for key, group, raw_b in active_groups:
+                        if key in err_map:
+                            for idx, _ in group:
+                                failures[idx] = ("error", str(err_map[key]))
+                            continue
+                        entry = encoded_map.get(key)
+                        if entry is None:
+                            for idx, _ in group:
+                                failures[idx] = ("error", "Backend returned no vector")
+                            continue
+                        if isinstance(entry, tuple):
+                            vec, units = entry
+                            unit_count = max(1, len(units))
+                        else:
+                            vec = entry
+                            units = []
+                            unit_count = 1
+                        vec_f32 = np.asarray(vec, dtype=np.float32)
+                        if vec_f32.ndim != 1 or int(vec_f32.shape[0]) != spec.dimension:
+                            for idx, _ in group:
+                                failures[idx] = (
+                                    "error",
+                                    f"Vector dim mismatch: expected {spec.dimension}, "
+                                    f"got {vec_f32.shape}",
+                                )
+                            continue
+                        rep = group[0][1]
+                        assert rep.sha256 is not None
+                        _stage_ephemeral(rep.sha256, cache_space, vec_f32, unit_count)
+                        for idx, chk in group:
+                            results[idx] = (vec_f32, unit_count)
+                            if persist:
+                                self._admit()
+                                assert chk.resolved is not None and chk.sha256 is not None
+                                root_path = self.store.resolve_root_for_path(chk.resolved)
+                                self._commit_indexed_file(
+                                    path=chk.resolved,
+                                    root_path=root_path,
+                                    raw_bytes=raw_b,
+                                    digest=chk.sha256,
+                                    size=chk.size,
+                                    mtime_ns=chk.mtime_ns,
+                                    kind=modality,
+                                    layout_id=space_id,
+                                    vec=vec_f32,
+                                    units=units,
+                                )
+            else:
+                assert callable(encode_modality)
+                for group in groups:
+                    _, rep = group[0]
+                    assert rep.resolved is not None
+                    try:
+                        if modality in ("audio", "video"):
+                            raw_b = b""
+                        else:
+                            raw_b, new_digest, new_size, new_mtime = read_regular_file_bytes(
+                                rep.resolved
+                            )
+                            for _, c in group:
+                                c.sha256 = new_digest
+                                c.size = new_size
+                                c.mtime_ns = new_mtime
+                    except FileNotFoundError as exc:
+                        for idx, _ in group:
+                            failures[idx] = ("missing", str(exc))
+                        continue
+                    except OSError as exc:
+                        for idx, _ in group:
+                            failures[idx] = ("error", str(exc))
+                        continue
+                    try:
+                        async with self.gpu.inference_slot(
+                            device, with_audio=modality in ("audio", "video")
+                        ) as chosen:
+                            device_used = chosen
+                            out = await _run_in_thread_shielded(
+                                encode_modality,
+                                modality,
+                                rep.resolved,
+                                raw_b,
+                                pool=use_pool,
+                                device=chosen,
+                            )
+                    except ProtocolError:
+                        raise
+                    except Exception as exc:
+                        for idx, _ in group:
+                            failures[idx] = ("error", str(exc))
+                        continue
+                    if out is None:
+                        if modality == "image":
+                            image_queue.append(group)
+                        else:
+                            non_image_queue.append(group)
+                        continue
+                    vec, units = out
+                    vec_f32 = np.asarray(vec, dtype=np.float32)
+                    unit_count = max(1, len(units))
+                    assert rep.sha256 is not None
+                    _stage_ephemeral(rep.sha256, cache_space, vec_f32, unit_count)
+                    for idx, chk in group:
+                        results[idx] = (vec_f32, unit_count)
+                        if persist:
+                            self._admit()
+                            assert chk.resolved is not None and chk.sha256 is not None
+                            root_path = self.store.resolve_root_for_path(chk.resolved)
+                            self._commit_indexed_file(
+                                path=chk.resolved,
+                                root_path=root_path,
+                                raw_bytes=raw_b,
+                                digest=chk.sha256,
+                                size=chk.size,
+                                mtime_ns=chk.mtime_ns,
+                                kind=modality,
+                                layout_id=space_id,
+                                vec=vec_f32,
+                                units=units,
+                            )
+
+        # 2) Standard image batch encoding.
+        if image_queue:
+            img_spec = specs["image"]
+            img_cache_space = self._cache_space_key(img_spec.space_id, "image")
+            for start in range(0, len(image_queue), _PATH_ENCODE_BATCH_SIZE):
+                batch_groups = image_queue[start : start + _PATH_ENCODE_BATCH_SIZE]
+                batch_items: list[tuple[str, bytes]] = []
+                active: list[tuple[str, list[tuple[int, _PathCheck]], bytes]] = []
+                for bi, group in enumerate(batch_groups):
+                    _, rep = group[0]
+                    assert rep.resolved is not None
+                    key = str(bi)
+                    try:
+                        raw_b, new_digest, new_size, new_mtime = read_regular_file_bytes(
+                            rep.resolved
+                        )
+                    except FileNotFoundError as exc:
+                        for idx, _ in group:
+                            failures[idx] = ("missing", str(exc))
+                        continue
+                    except OSError as exc:
+                        for idx, _ in group:
+                            failures[idx] = ("error", str(exc))
+                        continue
+                    for _, c in group:
+                        c.sha256 = new_digest
+                        c.size = new_size
+                        c.mtime_ns = new_mtime
+                    batch_items.append((key, raw_b))
+                    active.append((key, group, raw_b))
+                if not batch_items:
+                    continue
+                async with self.gpu.inference_slot(device) as chosen:
+                    device_used = chosen
+                    encoded, enc_errors = await _run_in_thread_shielded(
+                        self.backend.encode_image_bytes,
+                        batch_items,
+                        pool=use_pool,
+                        device=chosen,
+                    )
+                    image_mvs = (
+                        await _run_in_thread_shielded(
+                            _image_multi_vectors,
+                            self.backend,
+                            [raw_b for _, raw_b in batch_items],
+                            chosen,
+                        )
+                        if persist
+                        else [None] * len(batch_items)
+                    )
+                for (key, group, raw_b), mv in zip(active, image_mvs, strict=True):
+                    if key in enc_errors:
+                        for idx, _ in group:
+                            failures[idx] = ("error", enc_errors[key])
+                        continue
+                    vec = encoded.get(key)
+                    if vec is None:
+                        for idx, _ in group:
+                            failures[idx] = ("error", "Backend returned no vector")
+                        continue
+                    vec_f32 = np.asarray(vec, dtype=np.float32)
+                    rep = group[0][1]
+                    assert rep.sha256 is not None
+                    _stage_ephemeral(rep.sha256, img_cache_space, vec_f32, 1)
+                    ocr_unit = (
+                        await _run_in_thread_shielded(
+                            extract_image_ocr_unit, raw_b, options=self.document_options
+                        )
+                        if persist
+                        else None
+                    )
+                    for idx, chk in group:
+                        results[idx] = (vec_f32, 1)
+                        if persist:
+                            self._admit()
+                            assert chk.resolved is not None and chk.sha256 is not None
+                            assert ocr_unit is not None
+                            path_str = str(chk.resolved)
+                            root_path = self.store.resolve_root_for_path(chk.resolved)
+                            units = [
+                                UnitRecord(
+                                    unit_id=f"{path_str}#image=0",
+                                    kind="image",
+                                    unit_index=0,
+                                    box=ocr_unit.box,
+                                    char_start=ocr_unit.char_start,
+                                    char_end=ocr_unit.char_end,
+                                    text=ocr_unit.text,
+                                    vector=vec_f32,
+                                    multi_vector=mv,
+                                )
+                            ]
+                            self._commit_indexed_file(
+                                path=chk.resolved,
+                                root_path=root_path,
+                                raw_bytes=raw_b,
+                                digest=chk.sha256,
+                                size=chk.size,
+                                mtime_ns=chk.mtime_ns,
+                                kind="image",
+                                layout_id=img_spec.space_id,
+                                vec=vec_f32,
+                                units=units,
+                            )
+
+        # 3) Standard non-image modalities (pdf, document, audio, video).
+        for group in non_image_queue:
+            _, rep = group[0]
+            assert rep.resolved is not None and rep.modality is not None
+            modality = rep.modality
+            spec = specs[modality]
+            cache_space = self._cache_space_key(spec.space_id, modality)
+            try:
+                if modality in ("audio", "video"):
+                    raw_b = b""
+                else:
+                    raw_b, new_digest, new_size, new_mtime = read_regular_file_bytes(rep.resolved)
+                    for _, c in group:
+                        c.sha256 = new_digest
+                        c.size = new_size
+                        c.mtime_ns = new_mtime
+            except FileNotFoundError as exc:
+                for idx, _ in group:
+                    failures[idx] = ("missing", str(exc))
+                continue
+            except OSError as exc:
+                for idx, _ in group:
+                    failures[idx] = ("error", str(exc))
+                continue
+
+            root_path = self.store.resolve_root_for_path(rep.resolved)
+            try:
+                async with self.gpu.inference_slot(
+                    device, with_audio=modality in ("audio", "video")
+                ) as chosen:
+                    device_used = chosen
+                    file_vec, unit_records = await self._build_non_image_units(
+                        path=rep.resolved,
+                        root_str=root_path,
+                        kind=modality,
+                        raw_bytes=raw_b,
+                        use_pool=use_pool,
+                        device_used=chosen,
+                        deepseek_ocr=False,
+                    )
+            except ProtocolError:
+                raise
+            except Exception as exc:
+                for idx, _ in group:
+                    failures[idx] = ("error", str(exc))
+                continue
+
+            vec_f32 = np.asarray(file_vec, dtype=np.float32)
+            unit_count = max(1, len(unit_records))
+            assert rep.sha256 is not None
+            _stage_ephemeral(rep.sha256, cache_space, vec_f32, unit_count)
+            for idx, chk in group:
+                results[idx] = (vec_f32, unit_count)
+                if persist:
+                    self._admit()
+                    assert chk.resolved is not None and chk.sha256 is not None
+                    p_root = self.store.resolve_root_for_path(chk.resolved)
+                    p_units = (
+                        unit_records
+                        if chk.resolved == rep.resolved
+                        else [
+                            replace(
+                                u,
+                                unit_id=u.unit_id.replace(str(rep.resolved), str(chk.resolved), 1),
+                            )
+                            for u in unit_records
+                        ]
+                    )
+                    self._commit_indexed_file(
+                        path=chk.resolved,
+                        root_path=p_root,
+                        raw_bytes=raw_b,
+                        digest=chk.sha256,
+                        size=chk.size,
+                        mtime_ns=chk.mtime_ns,
+                        kind=modality,
+                        layout_id=spec.space_id,
+                        vec=vec_f32,
+                        units=p_units,
+                    )
+
+        if ephemeral_to_store:
+            self.store.put_ephemeral_vectors(ephemeral_to_store)
+
+        return results, failures, device_used
+
+    async def embed_paths(
+        self,
+        paths: Sequence[str],
+        *,
+        persist: bool = False,
+        device: DeviceRequest = "auto",
+        pool: PoolMode | None = None,
+        known_digests: dict[str, str] | None = None,
+        binary: bool = False,
+        max_json_bytes: int = MAX_JSON_RESPONSE_BYTES,
+    ) -> dict[str, Any] | BinaryResponse:
+        """Embed mixed-modality paths with SHA-256 change detection and optional binary output."""
+        self._admit()
+        self.gpu.validate_device_capability(device)
+        use_pool = pool or self.default_pool
+        specs = self.embedding_space_specs(use_pool)
+        digests_map = known_digests or {}
+
+        checks = await _run_in_thread_shielded(_inspect_and_hash_paths, list(paths))
+
+        to_encode: list[tuple[int, _PathCheck]] = []
+        unchanged_indices: set[int] = set()
+        for idx, chk in enumerate(checks):
+            if chk.status != "ok":
+                continue
+            assert chk.resolved is not None and chk.sha256 is not None
+            known = _lookup_known_digest(digests_map, chk.raw, chk.resolved)
+            if known is not None and known == chk.sha256:
+                unchanged_indices.add(idx)
+                continue
+            to_encode.append((idx, chk))
+
+        encoded_map, encode_failures, device_used = await self._encode_path_checks(
+            to_encode,
+            specs=specs,
+            use_pool=use_pool,
+            device=device,
+            persist=persist,
+        )
+
+        if not binary:
+            # Lower-bound pre-check before allocating giant Python float lists for inline JSON.
+            lower_bound_bytes = sum(int(vec.size) * 4 for vec, _ in encoded_map.values())
+            if lower_bound_bytes > max_json_bytes:
+                raise ProtocolError(
+                    "response_too_large",
+                    f"Inline JSON vector response would exceed {max_json_bytes} bytes; "
+                    're-run with "binary": true to stream raw float32 vectors.',
+                )
+
+        builder = BinaryStreamBuilder() if binary else None
+        items: list[dict[str, Any]] = []
+        for idx, chk in enumerate(checks):
+            if chk.status != "ok":
+                item: dict[str, Any] = {
+                    "path": chk.raw,
+                    "status": chk.status,
+                    "modality": chk.modality,
+                    "space_id": specs[chk.modality].space_id if chk.modality in specs else None,
+                    "sha256": chk.sha256,
+                    "dim": specs[chk.modality].dimension if chk.modality in specs else None,
+                    "unit_count": 0,
+                    "stream_id": None,
+                    "vector_offset": None,
+                    "error": chk.error or "Failed to inspect path",
+                }
+                items.append(item)
+                continue
+
+            assert chk.modality is not None
+            spec = specs[chk.modality]
+            if idx in unchanged_indices:
+                items.append(
+                    {
+                        "path": chk.raw,
+                        "status": "unchanged",
+                        "modality": chk.modality,
+                        "space_id": spec.space_id,
+                        "sha256": chk.sha256,
+                        "dim": spec.dimension,
+                        "unit_count": 0,
+                        "stream_id": None,
+                        "vector_offset": None,
+                    }
+                )
+                continue
+
+            if idx in encode_failures:
+                err_status, err_msg = encode_failures[idx]
+                items.append(
+                    {
+                        "path": chk.raw,
+                        "status": err_status,
+                        "modality": chk.modality,
+                        "space_id": spec.space_id,
+                        "sha256": chk.sha256,
+                        "dim": spec.dimension,
+                        "unit_count": 0,
+                        "stream_id": None,
+                        "vector_offset": None,
+                        "error": err_msg,
+                    }
+                )
+                continue
+
+            vec, unit_count = encoded_map[idx]
+            if binary:
+                assert builder is not None
+                stream_id, vector_offset = builder.add(
+                    spec.space_id, chk.modality, spec.dimension, vec
+                )
+                items.append(
+                    {
+                        "path": chk.raw,
+                        "status": "ok",
+                        "modality": chk.modality,
+                        "space_id": spec.space_id,
+                        "sha256": chk.sha256,
+                        "dim": spec.dimension,
+                        "unit_count": unit_count,
+                        "stream_id": stream_id,
+                        "vector_offset": vector_offset,
+                    }
+                )
+            else:
+                items.append(
+                    {
+                        "path": chk.raw,
+                        "status": "ok",
+                        "modality": chk.modality,
+                        "space_id": spec.space_id,
+                        "sha256": chk.sha256,
+                        "dim": spec.dimension,
+                        "unit_count": unit_count,
+                        "stream_id": None,
+                        "vector_offset": None,
+                        "vector": vec.astype(float).tolist(),
+                    }
+                )
+
+        if binary:
+            assert builder is not None
+            streams, descriptors, total_bytes = builder.build()
+            return BinaryResponse(
+                payload={
+                    "device_used": device_used,
+                    "items": items,
+                    "binary_streams": descriptors,
+                    "total_binary_bytes": total_bytes,
+                },
+                streams=streams,
+                total_binary_bytes=total_bytes,
+                protocol_version=PROTOCOL_VERSION_V2,
+            )
+
+        return {
+            "device_used": device_used,
+            "items": items,
+            "binary_streams": [],
+            "total_binary_bytes": 0,
+        }
+
+    async def score_paths(
+        self,
+        paths: Sequence[str],
+        queries: Sequence[str],
+        *,
+        device: DeviceRequest = "auto",
+        pool: PoolMode | None = None,
+        known_digests: dict[str, str] | None = None,
+        persist: bool = False,
+    ) -> dict[str, Any]:
+        """Score mixed-modality paths against text queries, rejecting incompatible spaces."""
+        self._admit()
+        self.gpu.validate_device_capability(device)
+        use_pool = pool or self.default_pool
+        specs = self.embedding_space_specs(use_pool)
+        text_spec = specs["text"]
+        digests_map = known_digests or {}
+
+        checks = await _run_in_thread_shielded(_inspect_and_hash_paths, list(paths))
+
+        to_encode: list[tuple[int, _PathCheck]] = []
+        unchanged_indices: set[int] = set()
+        incompatible_reasons: dict[int, str] = {}
+
+        for idx, chk in enumerate(checks):
+            if chk.status != "ok":
+                continue
+            assert chk.modality is not None and chk.resolved is not None and chk.sha256 is not None
+            item_spec = specs[chk.modality]
+            if item_spec.space_id != text_spec.space_id:
+                incompatible_reasons[idx] = (
+                    f"Modality {chk.modality!r} uses embedding space {item_spec.space_id!r}, "
+                    f"which is incompatible with text query space {text_spec.space_id!r}"
+                )
+                continue
+            known = _lookup_known_digest(digests_map, chk.raw, chk.resolved)
+            if known is not None and known == chk.sha256:
+                unchanged_indices.add(idx)
+                continue
+            to_encode.append((idx, chk))
+
+        encoded_map, encode_failures, device_used = await self._encode_path_checks(
+            to_encode,
+            specs=specs,
+            use_pool=use_pool,
+            device=device,
+            persist=persist,
+        )
+
+        scoring_mode = "cosine"
+        scores_by_idx: dict[int, list[float]] = {}
+        if encoded_map:
+            if not queries:
+                for idx in encoded_map:
+                    scores_by_idx[idx] = []
+            else:
+                vec_map = {str(idx): vec for idx, (vec, _) in encoded_map.items()}
+                async with self.gpu.inference_slot(device) as chosen:
+                    device_used = chosen
+                    scoring_mode, raw_scores = await _run_in_thread_shielded(
+                        self.backend.score_texts_against_vectors,
+                        vec_map,
+                        list(queries),
+                        pool=use_pool,
+                        device=chosen,
+                    )
+                for key, vals in raw_scores.items():
+                    scores_by_idx[int(key)] = vals
+
+        items: list[dict[str, Any]] = []
+        for idx, chk in enumerate(checks):
+            if chk.status != "ok":
+                items.append(
+                    {
+                        "path": chk.raw,
+                        "modality": chk.modality,
+                        "space_id": specs[chk.modality].space_id if chk.modality in specs else None,
+                        "status": chk.status,
+                        "sha256": chk.sha256,
+                        "scores": None,
+                        "error": chk.error or "Failed to inspect path",
+                    }
+                )
+                continue
+
+            assert chk.modality is not None
+            spec = specs[chk.modality]
+            if idx in incompatible_reasons:
+                items.append(
+                    {
+                        "path": chk.raw,
+                        "modality": chk.modality,
+                        "space_id": spec.space_id,
+                        "status": "incompatible_space",
+                        "sha256": chk.sha256,
+                        "scores": None,
+                        "error": incompatible_reasons[idx],
+                    }
+                )
+                continue
+
+            if idx in unchanged_indices:
+                items.append(
+                    {
+                        "path": chk.raw,
+                        "modality": chk.modality,
+                        "space_id": spec.space_id,
+                        "status": "unchanged",
+                        "sha256": chk.sha256,
+                        "scores": None,
+                    }
+                )
+                continue
+
+            if idx in encode_failures:
+                err_status, err_msg = encode_failures[idx]
+                items.append(
+                    {
+                        "path": chk.raw,
+                        "modality": chk.modality,
+                        "space_id": spec.space_id,
+                        "status": err_status,
+                        "sha256": chk.sha256,
+                        "scores": None,
+                        "error": err_msg,
+                    }
+                )
+                continue
+
+            items.append(
+                {
+                    "path": chk.raw,
+                    "modality": chk.modality,
+                    "space_id": spec.space_id,
+                    "status": "ok",
+                    "sha256": chk.sha256,
+                    "scores": scores_by_idx.get(idx, []),
+                }
+            )
+
+        return {
+            "query_space_id": text_spec.space_id,
+            "model_id": text_spec.model_id,
+            "dim": text_spec.dimension,
+            "scoring_mode": scoring_mode,
+            "device_used": device_used,
+            "queries": list(queries),
+            "items": items,
+        }
+
+    async def search_paths(
+        self,
+        paths: Sequence[str],
+        query: str,
+        *,
+        top_k: int = 50,
+        min_score: float | None = None,
+        device: DeviceRequest = "auto",
+        pool: PoolMode | None = None,
+        modalities: Sequence[str] | None = None,
+        persist: bool = False,
+    ) -> dict[str, Any]:
+        """Search an explicit mixed-modality path set and return provenance-tagged hits."""
+        self._admit()
+        self.gpu.validate_device_capability(device)
+        use_pool = pool or self.default_pool
+        specs = self.embedding_space_specs(use_pool)
+        text_spec = specs["text"]
+        max_hits = max(1, min(int(top_k), 1000))
+        mod_filter = frozenset(modalities) if modalities is not None else None
+
+        checks = await _run_in_thread_shielded(
+            _inspect_and_hash_paths,
+            list(paths),
+            modalities_filter=mod_filter,
+        )
+
+        statuses: list[dict[str, Any]] = []
+        searchable: list[_PathCheck] = []
+        for chk in checks:
+            if chk.status != "ok":
+                statuses.append(
+                    {
+                        "path": chk.raw,
+                        "modality": chk.modality,
+                        "space_id": specs[chk.modality].space_id if chk.modality in specs else None,
+                        "status": chk.status,
+                        "sha256": chk.sha256,
+                        "error": chk.error or "Skipped",
+                    }
+                )
+                continue
+            assert chk.modality is not None
+            item_spec = specs[chk.modality]
+            if item_spec.space_id != text_spec.space_id:
+                statuses.append(
+                    {
+                        "path": chk.raw,
+                        "modality": chk.modality,
+                        "space_id": item_spec.space_id,
+                        "status": "incompatible_space",
+                        "sha256": chk.sha256,
+                        "error": (
+                            f"Modality {chk.modality!r} uses embedding space "
+                            f"{item_spec.space_id!r}, which is incompatible with text query "
+                            f"space {text_spec.space_id!r}"
+                        ),
+                    }
+                )
+                continue
+            searchable.append(chk)
+
+        device_used: DeviceUsed = "cpu"
+        if not searchable or not query.strip():
+            return {
+                "query": query,
+                "query_space_id": text_spec.space_id,
+                "device_used": device_used,
+                "hits": [],
+                "statuses": statuses,
+            }
+
+        # Collect per-file units: (check, list[UnitRecord | UnitVectorRow]).
+        extracted_files: list[tuple[_PathCheck, list[UnitRecord | UnitVectorRow]]] = []
+        localize_image_fn = getattr(self.backend, "localize_image", None)
+        encode_modality_fn = getattr(self.backend, "encode_modality", None)
+
+        for chk in searchable:
+            assert chk.resolved is not None and chk.modality is not None and chk.sha256 is not None
+            modality = chk.modality
+            spec = specs[modality]
+            pipeline_sig = self._pipeline_sig(modality)
+            stored_units = self.store.load_units_for_file(
+                path=str(chk.resolved),
+                layout_space_id=spec.space_id,
+                expected_sha256=chk.sha256,
+                pipeline_sig=pipeline_sig,
+            )
+            if stored_units:
+                extracted_files.append((chk, list(stored_units)))
+                continue
+
+            try:
+                if modality in ("audio", "video"):
+                    raw_b = b""
+                else:
+                    raw_b, new_digest, new_size, new_mtime = read_regular_file_bytes(chk.resolved)
+                    chk.sha256 = new_digest
+                    chk.size = new_size
+                    chk.mtime_ns = new_mtime
+            except FileNotFoundError as exc:
+                statuses.append(
+                    {
+                        "path": chk.raw,
+                        "modality": modality,
+                        "space_id": spec.space_id,
+                        "status": "missing",
+                        "sha256": chk.sha256,
+                        "error": str(exc),
+                    }
+                )
+                continue
+            except OSError as exc:
+                statuses.append(
+                    {
+                        "path": chk.raw,
+                        "modality": modality,
+                        "space_id": spec.space_id,
+                        "status": "error",
+                        "sha256": chk.sha256,
+                        "error": str(exc),
+                    }
+                )
+                continue
+
+            custom_handled = False
+            if callable(encode_modality_fn):
+                try:
+                    async with self.gpu.inference_slot(
+                        device, with_audio=modality in ("audio", "video")
+                    ) as chosen:
+                        device_used = chosen
+                        custom_out = await _run_in_thread_shielded(
+                            encode_modality_fn,
+                            modality,
+                            chk.resolved,
+                            raw_b,
+                            pool=use_pool,
+                            device=chosen,
+                        )
+                except ProtocolError:
+                    raise
+                except Exception as exc:
+                    statuses.append(
+                        {
+                            "path": chk.raw,
+                            "modality": modality,
+                            "space_id": spec.space_id,
+                            "status": "error",
+                            "sha256": chk.sha256,
+                            "error": str(exc),
+                        }
+                    )
+                    continue
+                if custom_out is not None:
+                    file_vec, custom_units = custom_out
+                    units_list = list(custom_units) or [
+                        UnitRecord(
+                            unit_id=f"{chk.resolved}#{modality}=0",
+                            kind=modality,
+                            unit_index=0,
+                            vector=np.asarray(file_vec, dtype=np.float32),
+                        )
+                    ]
+                    if persist:
+                        self._admit()
+                        root_path = self.store.resolve_root_for_path(chk.resolved)
+                        self._commit_indexed_file(
+                            path=chk.resolved,
+                            root_path=root_path,
+                            raw_bytes=raw_b,
+                            digest=chk.sha256,
+                            size=chk.size,
+                            mtime_ns=chk.mtime_ns,
+                            kind=modality,
+                            layout_id=spec.space_id,
+                            vec=np.asarray(file_vec, dtype=np.float32),
+                            units=units_list,
+                        )
+                    extracted_files.append((chk, list(units_list)))
+                    custom_handled = True
+
+            if custom_handled:
+                continue
+
+            if modality == "image":
+                try:
+                    async with self.gpu.inference_slot(device) as chosen:
+                        device_used = chosen
+                        encoded, enc_errors = await _run_in_thread_shielded(
+                            self.backend.encode_image_bytes,
+                            [(chk.raw, raw_b)],
+                            pool=use_pool,
+                            device=chosen,
+                        )
+                        if chk.raw in enc_errors or chk.raw not in encoded:
+                            raise RuntimeError(enc_errors.get(chk.raw, "Failed to encode image"))
+                        vec = encoded[chk.raw]
+                        mv_list = await _run_in_thread_shielded(
+                            _image_multi_vectors, self.backend, [raw_b], chosen
+                        )
+                        ocr_unit = await _run_in_thread_shielded(
+                            extract_image_ocr_unit, raw_b, options=self.document_options
+                        )
+                        box = ocr_unit.box
+                        if box is None and callable(localize_image_fn):
+                            box = await _run_in_thread_shielded(
+                                localize_image_fn, raw_b, query, device=chosen
+                            )
+                except ProtocolError:
+                    raise
+                except Exception as exc:
+                    statuses.append(
+                        {
+                            "path": chk.raw,
+                            "modality": modality,
+                            "space_id": spec.space_id,
+                            "status": "error",
+                            "sha256": chk.sha256,
+                            "error": str(exc),
+                        }
+                    )
+                    continue
+
+                img_unit = UnitRecord(
+                    unit_id=f"{chk.resolved}#image=0",
+                    kind="image",
+                    unit_index=0,
+                    box=box,
+                    char_start=ocr_unit.char_start,
+                    char_end=ocr_unit.char_end,
+                    text=ocr_unit.text,
+                    vector=vec,
+                    multi_vector=mv_list[0],
+                )
+                if persist:
+                    self._admit()
+                    root_path = self.store.resolve_root_for_path(chk.resolved)
+                    self._commit_indexed_file(
+                        path=chk.resolved,
+                        root_path=root_path,
+                        raw_bytes=raw_b,
+                        digest=chk.sha256,
+                        size=chk.size,
+                        mtime_ns=chk.mtime_ns,
+                        kind="image",
+                        layout_id=spec.space_id,
+                        vec=vec,
+                        units=[img_unit],
+                    )
+                extracted_files.append((chk, [img_unit]))
+            else:
+                root_path = self.store.resolve_root_for_path(chk.resolved)
+                try:
+                    async with self.gpu.inference_slot(
+                        device, with_audio=modality in ("audio", "video")
+                    ) as chosen:
+                        device_used = chosen
+                        file_vec, unit_records = await self._build_non_image_units(
+                            path=chk.resolved,
+                            root_str=root_path,
+                            kind=modality,
+                            raw_bytes=raw_b,
+                            use_pool=use_pool,
+                            device_used=chosen,
+                            deepseek_ocr=False,
+                        )
+                except ProtocolError:
+                    raise
+                except Exception as exc:
+                    statuses.append(
+                        {
+                            "path": chk.raw,
+                            "modality": modality,
+                            "space_id": spec.space_id,
+                            "status": "error",
+                            "sha256": chk.sha256,
+                            "error": str(exc),
+                        }
+                    )
+                    continue
+                if persist:
+                    self._admit()
+                    self._commit_indexed_file(
+                        path=chk.resolved,
+                        root_path=root_path,
+                        raw_bytes=raw_b,
+                        digest=chk.sha256,
+                        size=chk.size,
+                        mtime_ns=chk.mtime_ns,
+                        kind=modality,
+                        layout_id=spec.space_id,
+                        vec=file_vec,
+                        units=unit_records,
+                    )
+                extracted_files.append((chk, list(unit_records)))
+
+        if not extracted_files:
+            return {
+                "query": query,
+                "query_space_id": text_spec.space_id,
+                "device_used": device_used,
+                "hits": [],
+                "statuses": statuses,
+            }
+
+        has_mv = any(
+            (isinstance(u, UnitRecord) and u.multi_vector is not None)
+            or (isinstance(u, UnitVectorRow) and u.multi_vector_blob is not None)
+            for _, units in extracted_files
+            for u in units
+        )
+        has_visual_video = any(
+            bool(_VISUAL_VIDEO_UNIT.search(u.unit_id))
+            for _, units in extracted_files
+            for u in units
+        )
+        encode_query_tokens = getattr(self.backend, "encode_query_tokens", None)
+        encode_weighted = getattr(self.backend, "encode_query_with_weights", None)
+
+        async with self.gpu.inference_slot(device) as chosen:
+            device_used = chosen
+            q_mat = await _run_in_thread_shielded(
+                self.backend.encode_texts,
+                [query],
+                pool=use_pool,
+                device=chosen,
+            )
+            q_tokens: dict[str, tuple[np.ndarray, np.ndarray | None]] = {}
+            if has_mv and callable(encode_weighted):
+                targets = ["general"] + (["video"] if has_visual_video else [])
+                for target in targets:
+                    enc = await _run_in_thread_shielded(
+                        encode_weighted, query, target=target, device=chosen
+                    )
+                    q_tokens[target] = (enc.vectors, enc.weights)
+            elif has_mv and callable(encode_query_tokens):
+                q_tokens["general"] = (
+                    await _run_in_thread_shielded(encode_query_tokens, query, device=chosen),
+                    None,
+                )
+        q_vec = q_mat[0]
+
+        hits: list[V2SearchHit] = []
+        for chk, units in extracted_files:
+            assert chk.resolved is not None and chk.modality is not None and chk.sha256 is not None
+            spec = specs[chk.modality]
+            filename = chk.resolved.name
+            stem = chk.resolved.stem
+            for u in units:
+                sem_score = 0.0
+                mv_rec: MultiVectorRecord | None = None
+                if isinstance(u, UnitRecord):
+                    mv_rec = u.multi_vector
+                elif u.multi_vector_blob is not None:
+                    mv_rec = MultiVectorRecord.from_bytes(u.multi_vector_blob, dim=u.dim)
+
+                if mv_rec is not None and q_tokens:
+                    target = (
+                        "video"
+                        if _VISUAL_VIDEO_UNIT.search(u.unit_id) and "video" in q_tokens
+                        else "general"
+                    )
+                    tokens, weights = q_tokens.get(target, q_tokens["general"])
+                    doc_centroids = mv_rec.dequantized_centroids()
+                    if weights is not None:
+                        sem_score = gated_noise_floor_maxsim(tokens, weights, doc_centroids)
+                    else:
+                        sem_score = normalized_maxsim(tokens, doc_centroids)
+                elif u.vector is not None:
+                    cos = float(np.dot(np.asarray(u.vector, dtype=np.float32), q_vec))
+                    sem_score = max(0.0, min(1.0, (cos + 1.0) * 0.5))
+
+                lex_score, snippet = _lexical_match_and_snippet(
+                    query,
+                    filename=filename,
+                    stem=stem,
+                    text=u.text,
+                    transcript=u.transcript,
+                    caption=u.caption,
+                )
+                if lex_score >= 0.999:
+                    fused = 1.0
+                elif lex_score > 0.0:
+                    fused = max(sem_score, min(0.99, 0.65 * lex_score + 0.35 * sem_score))
+                else:
+                    fused = sem_score
+
+                rounded_score = round(max(0.0, min(1.0, float(fused))), 6)
+                if min_score is not None and rounded_score < min_score:
+                    continue
+
+                time_range = (
+                    (float(u.start_sec), float(u.end_sec))
+                    if u.start_sec is not None and u.end_sec is not None
+                    else None
+                )
+                hits.append(
+                    V2SearchHit(
+                        path=chk.raw,
+                        modality=chk.modality,
+                        space_id=spec.space_id,
+                        sha256=chk.sha256,
+                        score=rounded_score,
+                        page=u.page,
+                        box=u.box,
+                        time_range=time_range,
+                        snippet=snippet,
+                    )
+                )
+
+        hits.sort(
+            key=lambda h: (
+                -h.score,
+                h.path,
+                h.page if h.page is not None else -1,
+                h.time_range[0] if h.time_range is not None else -1.0,
+            )
+        )
+        return {
+            "query": query,
+            "query_space_id": text_spec.space_id,
+            "device_used": device_used,
+            "hits": [h.to_dict() for h in hits[:max_hits]],
+            "statuses": statuses,
         }

@@ -1,4 +1,11 @@
-"""Asyncio Unix domain socket server implementing media-index protocol v1."""
+"""Asyncio Unix domain socket server implementing media-index protocol v1 and v2.
+
+Protocol v1 uses newline-delimited JSON (NDJSON) for both requests and responses.
+Protocol v2 extends the same Unix socket backwards-compatibly via ``hello`` negotiation,
+mixed-modality path-set commands (``embed_paths``, ``score_paths``, ``search_paths``),
+and chunked binary vector streaming (a single UTF-8 JSON metadata line followed
+immediately by ``total_binary_bytes`` of raw little-endian IEEE-754 ``float32`` bytes).
+"""
 
 from __future__ import annotations
 
@@ -14,14 +21,23 @@ from typing import Any
 
 from media_index.indexer import MediaIndexer
 from media_index.protocol import (
+    BINARY_CHUNK_BYTES,
+    MAX_JSON_RESPONSE_BYTES,
     MISSING,
+    PROTOCOL_VERSION,
+    PROTOCOL_VERSION_V2,
+    BinaryResponse,
+    PoolMode,
     ProtocolError,
     error_response,
     ok_response,
     validate_bool,
     validate_device,
+    validate_known_digests,
+    validate_modalities,
     validate_non_negative_float,
     validate_non_negative_int,
+    validate_optional_finite_float,
     validate_pool,
     validate_positive_int,
     validate_search_mode,
@@ -29,6 +45,7 @@ from media_index.protocol import (
 )
 
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
+V2_COMMANDS: frozenset[str] = frozenset({"hello", "embed_paths", "score_paths", "search_paths"})
 
 
 def default_socket_path() -> Path:
@@ -90,11 +107,20 @@ def _bind_private_unix_socket(socket_path: Path) -> socket.socket:
 
 
 class MediaIndexServer:
-    """Newline-delimited JSON server over a Unix domain socket."""
+    """Unix domain socket server serving v1 NDJSON and v2 binary-streaming responses."""
 
-    def __init__(self, indexer: MediaIndexer, socket_path: Path) -> None:
+    def __init__(
+        self,
+        indexer: MediaIndexer,
+        socket_path: Path,
+        *,
+        max_response_bytes: int = MAX_JSON_RESPONSE_BYTES,
+        binary_chunk_bytes: int = BINARY_CHUNK_BYTES,
+    ) -> None:
         self.indexer = indexer
         self.socket_path = socket_path
+        self.max_response_bytes = max_response_bytes
+        self.binary_chunk_bytes = binary_chunk_bytes
         self._server: asyncio.AbstractServer | None = None
         self._listen_sock: socket.socket | None = None
         self._owned_socket = False
@@ -258,8 +284,44 @@ class MediaIndexServer:
 
     async def _send_json(self, writer: asyncio.StreamWriter, payload: dict[str, Any]) -> None:
         encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(encoded) > self.max_response_bytes:
+            ver = int(payload.get("protocol_version", PROTOCOL_VERSION))
+            err = error_response(
+                "response_too_large",
+                f"JSON response exceeded {self.max_response_bytes} bytes; "
+                're-run with "binary": true to stream raw float32 vectors.',
+                protocol_version=ver,
+            )
+            encoded = (json.dumps(err, separators=(",", ":")) + "\n").encode("utf-8")
         writer.write(encoded)
         await writer.drain()
+
+    async def _send_response(
+        self,
+        writer: asyncio.StreamWriter,
+        response: dict[str, Any] | BinaryResponse,
+    ) -> None:
+        if isinstance(response, BinaryResponse):
+            header = ok_response(response.payload, protocol_version=response.protocol_version)
+            header_bytes = (json.dumps(header, separators=(",", ":")) + "\n").encode("utf-8")
+            if len(header_bytes) > self.max_response_bytes:
+                await self._send_json(
+                    writer,
+                    error_response(
+                        "response_too_large",
+                        f"Binary response header exceeded {self.max_response_bytes} bytes",
+                        protocol_version=response.protocol_version,
+                    ),
+                )
+                return
+            writer.write(header_bytes)
+            await writer.drain()
+            for stream in response.streams:
+                for chunk in stream.iter_bytes(self.binary_chunk_bytes):
+                    writer.write(chunk)
+                    await writer.drain()
+            return
+        await self._send_json(writer, response)
 
     async def _handle_client(
         self,
@@ -286,10 +348,10 @@ class MediaIndexServer:
                     if current_task is not None:
                         self._newly_accepted.discard(current_task)
                     break
-                response = await self.dispatch_raw(raw_line)
+                response = await self._dispatch_frame(raw_line)
                 if current_task is not None:
                     self._newly_accepted.discard(current_task)
-                await self._send_json(writer, response)
+                await self._send_response(writer, response)
         except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
             pass
         finally:
@@ -299,8 +361,8 @@ class MediaIndexServer:
             with suppress(Exception):
                 await writer.wait_closed()
 
-    async def dispatch_raw(self, raw_line: bytes) -> dict[str, Any]:
-        """Parse and dispatch one NDJSON request line."""
+    async def _dispatch_frame(self, raw_line: bytes) -> dict[str, Any] | BinaryResponse:
+        """Parse and dispatch one NDJSON request line to a JSON or binary response."""
         current_task = asyncio.current_task()
         try:
             payload = json.loads(raw_line.decode("utf-8"))
@@ -312,16 +374,35 @@ class MediaIndexServer:
             if current_task is not None:
                 self._newly_accepted.discard(current_task)
             return error_response("invalid_request", "Request body must be a JSON object")
+        cmd = payload.get("cmd")
+        is_v2 = cmd in V2_COMMANDS or (cmd == "vectors" and payload.get("binary") is True)
+        proto_ver = PROTOCOL_VERSION_V2 if is_v2 else PROTOCOL_VERSION
         try:
-            result = await self.dispatch(payload)
-            return ok_response(result)
+            result = await self._dispatch(payload)
+            if isinstance(result, BinaryResponse):
+                return result
+            return ok_response(result, protocol_version=proto_ver)
         except ProtocolError as exc:
-            return error_response(exc.code, exc.message)
+            return error_response(exc.code, exc.message, protocol_version=proto_ver)
         except Exception as exc:
-            return error_response("internal_error", str(exc))
+            return error_response("internal_error", str(exc), protocol_version=proto_ver)
+
+    async def dispatch_raw(self, raw_line: bytes) -> dict[str, Any]:
+        """Parse and dispatch one NDJSON request line, returning the JSON envelope."""
+        frame = await self._dispatch_frame(raw_line)
+        if isinstance(frame, BinaryResponse):
+            return ok_response(frame.payload, protocol_version=frame.protocol_version)
+        return frame
 
     async def dispatch(self, req: dict[str, Any]) -> dict[str, Any]:
-        """Dispatch a parsed v1 request object."""
+        """Dispatch a parsed v1 or v2 request object and return its JSON payload dictionary."""
+        result = await self._dispatch(req)
+        if isinstance(result, BinaryResponse):
+            return result.payload
+        return result
+
+    async def _dispatch(self, req: dict[str, Any]) -> dict[str, Any] | BinaryResponse:
+        """Dispatch a parsed v1 or v2 request object (preserving binary stream payloads)."""
         cmd = req.get("cmd")
         current_task = asyncio.current_task()
         if not isinstance(cmd, str) or not cmd:
@@ -339,6 +420,29 @@ class MediaIndexServer:
         # release the control-boundary handshake marker before suspending.
         if current_task is not None:
             self._newly_accepted.discard(current_task)
+
+        if cmd == "hello":
+            raw_client = req.get("client", MISSING)
+            client_name: str | None = None
+            if raw_client is not MISSING and raw_client is not None:
+                if not isinstance(raw_client, str):
+                    raise ProtocolError("invalid_request", "Field 'client' must be a string")
+                client_name = raw_client
+            raw_ver = req.get("protocol_version", MISSING)
+            req_ver: int | None = (
+                None
+                if raw_ver is MISSING or raw_ver is None
+                else validate_positive_int(raw_ver, "protocol_version")
+            )
+            raw_pool = req.get("pool", MISSING)
+            hello_pool: PoolMode | None = (
+                None if raw_pool is MISSING or raw_pool is None else validate_pool(raw_pool)
+            )
+            return self.indexer.hello(
+                client=client_name,
+                protocol_version=req_ver,
+                pool=hello_pool,
+            )
 
         if cmd == "status":
             return await self.indexer.status()
@@ -454,7 +558,81 @@ class MediaIndexServer:
                 else validate_str_list(raw_roots, "roots")
             )
             pool = validate_pool(req.get("pool", MISSING))
+            binary = validate_bool(req.get("binary", MISSING), "binary", default=False)
+            if binary:
+                return self.indexer.vectors_binary(roots=vec_roots, pool=pool)
             return self.indexer.vectors(roots=vec_roots, pool=pool)
+
+        if cmd == "embed_paths":
+            paths = validate_str_list(req.get("paths", MISSING), "paths", allow_empty=True)
+            persist = validate_bool(req.get("persist", MISSING), "persist", default=False)
+            device = validate_device(req.get("device", MISSING))
+            pool = validate_pool(req.get("pool", MISSING))
+            known_digests = validate_known_digests(req.get("known_digests", MISSING))
+            binary = validate_bool(req.get("binary", MISSING), "binary", default=False)
+            return await self.indexer.embed_paths(
+                paths,
+                persist=persist,
+                device=device,
+                pool=pool,
+                known_digests=known_digests,
+                binary=binary,
+                max_json_bytes=self.max_response_bytes,
+            )
+
+        if cmd == "score_paths":
+            paths = validate_str_list(req.get("paths", MISSING), "paths", allow_empty=True)
+            has_queries = "queries" in req
+            has_query = "query" in req
+            if has_queries and has_query:
+                raise ProtocolError(
+                    "invalid_request", "Specify either 'queries' or 'query', not both"
+                )
+            if has_queries:
+                queries = validate_str_list(req["queries"], "queries", allow_empty=True)
+            elif has_query:
+                single = req["query"]
+                if not isinstance(single, str):
+                    raise ProtocolError("invalid_request", "Field 'query' must be a string")
+                queries = [single]
+            else:
+                raise ProtocolError(
+                    "invalid_request", "Missing 'queries' (list of strings) or 'query' (string)"
+                )
+            device = validate_device(req.get("device", MISSING))
+            pool = validate_pool(req.get("pool", MISSING))
+            known_digests = validate_known_digests(req.get("known_digests", MISSING))
+            persist = validate_bool(req.get("persist", MISSING), "persist", default=False)
+            return await self.indexer.score_paths(
+                paths,
+                queries,
+                device=device,
+                pool=pool,
+                known_digests=known_digests,
+                persist=persist,
+            )
+
+        if cmd == "search_paths":
+            paths = validate_str_list(req.get("paths", MISSING), "paths", allow_empty=True)
+            query = req.get("query")
+            if not isinstance(query, str):
+                raise ProtocolError("invalid_request", "'query' must be a string")
+            top_k = validate_positive_int(req.get("top_k", MISSING), "top_k", default=50)
+            min_score = validate_optional_finite_float(req.get("min_score", MISSING), "min_score")
+            device = validate_device(req.get("device", MISSING))
+            pool = validate_pool(req.get("pool", MISSING))
+            modalities = validate_modalities(req.get("modalities", MISSING), "modalities")
+            persist = validate_bool(req.get("persist", MISSING), "persist", default=False)
+            return await self.indexer.search_paths(
+                paths,
+                query,
+                top_k=top_k,
+                min_score=min_score,
+                device=device,
+                pool=pool,
+                modalities=modalities,
+                persist=persist,
+            )
 
         if cmd == "embed_text":
             texts = validate_str_list(req.get("texts", MISSING), "texts", allow_empty=True)

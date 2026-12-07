@@ -1,28 +1,204 @@
-"""Minimal synchronous and asynchronous Unix socket client for media-index v1."""
+"""Synchronous and asynchronous Unix socket clients for media-index v1 and v2."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import socket
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 
-from media_index.protocol import DeviceRequest, PoolMode, SearchMode
+import numpy as np
+
+from media_index.protocol import (
+    BINARY_CHUNK_BYTES,
+    MAX_JSON_RESPONSE_BYTES,
+    DeviceRequest,
+    PoolMode,
+    SearchMode,
+)
 from media_index.server import default_socket_path
 
-# Allow large catalog vector/score responses without clipping at the 16 MiB request cap.
-MAX_RESPONSE_BYTES = 256 * 1024 * 1024
+# Allow large catalog vector/score JSON responses without clipping at the 16 MiB request cap.
+# Binary v2 vector payloads bypass this ceiling completely via chunked raw float32 streaming.
+MAX_RESPONSE_BYTES = MAX_JSON_RESPONSE_BYTES
+_FLOAT32_LE = np.dtype("<f4")
 
 
 class MediaIndexClientError(RuntimeError):
-    """Raised when the media-index daemon returns an error envelope."""
+    """Raised when the media-index daemon returns an error envelope or malformed frame."""
 
     def __init__(self, code: str, message: str) -> None:
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
+
+
+@dataclass(frozen=True, slots=True)
+class BinaryVectorResponse:
+    """Decoded v2 binary response combining the JSON metadata header and per-stream arrays.
+
+    Attributes:
+        header: Parsed JSON metadata line (``items``, ``binary_streams``, ``total_binary_bytes``,
+            ``protocol_version``, etc.).
+        streams: Mapping from ``stream_id`` to a contiguous little-endian ``float32`` array of
+            shape ``(count, dim)``.
+    """
+
+    header: dict[str, Any]
+    streams: dict[str, np.ndarray]
+
+    def vector_for(self, item: Mapping[str, Any]) -> np.ndarray | None:
+        """Return the 1D float32 vector for an item dict, or ``None`` if no vector was emitted."""
+        stream_id = item.get("stream_id")
+        offset = item.get("vector_offset")
+        if not isinstance(stream_id, str) or not isinstance(offset, int):
+            return None
+        stream = self.streams.get(stream_id)
+        if stream is None or offset < 0 or offset >= int(stream.shape[0]):
+            return None
+        vec: np.ndarray = stream[offset]
+        return vec
+
+
+def _prepare_binary_buffers(
+    header: dict[str, Any],
+) -> tuple[list[tuple[str, np.ndarray, int]], int]:
+    """Validate v2 ``binary_streams`` metadata and preallocate per-stream float32 arrays."""
+    raw_streams = header.get("binary_streams")
+    raw_total = header.get("total_binary_bytes")
+    if (
+        not isinstance(raw_streams, list)
+        or isinstance(raw_total, bool)
+        or not isinstance(raw_total, int)
+    ):
+        raise MediaIndexClientError(
+            "invalid_response", "Binary response missing valid 'binary_streams' metadata"
+        )
+    if raw_total < 0:
+        raise MediaIndexClientError("invalid_response", "Negative 'total_binary_bytes'")
+
+    buffers: list[tuple[str, np.ndarray, int]] = []
+    running_offset = 0
+    for desc in raw_streams:
+        if not isinstance(desc, dict):
+            raise MediaIndexClientError("invalid_response", "Stream descriptor must be an object")
+        stream_id = desc.get("stream_id")
+        dtype = desc.get("dtype")
+        dim = desc.get("dim")
+        count = desc.get("count")
+        byte_length = desc.get("byte_length")
+        byte_offset = desc.get("byte_offset")
+        if (
+            not isinstance(stream_id, str)
+            or dtype != "float32"
+            or isinstance(dim, bool)
+            or not isinstance(dim, int)
+            or dim < 0
+            or isinstance(count, bool)
+            or not isinstance(count, int)
+            or count < 0
+            or isinstance(byte_length, bool)
+            or not isinstance(byte_length, int)
+            or byte_length != count * dim * 4
+        ):
+            raise MediaIndexClientError(
+                "invalid_response", f"Invalid binary stream descriptor: {desc!r}"
+            )
+        if byte_offset is not None and byte_offset != running_offset:
+            raise MediaIndexClientError(
+                "invalid_response",
+                f"Stream {stream_id!r} byte_offset {byte_offset} != expected {running_offset}",
+            )
+        arr = np.empty((count, dim), dtype=_FLOAT32_LE)
+        buffers.append((stream_id, arr, byte_length))
+        running_offset += byte_length
+
+    if running_offset != raw_total:
+        raise MediaIndexClientError(
+            "invalid_response",
+            f"Stream byte lengths sum to {running_offset}, header claims {raw_total}",
+        )
+    return buffers, raw_total
+
+
+def _build_embed_paths_payload(
+    paths: Sequence[str],
+    *,
+    persist: bool,
+    device: DeviceRequest,
+    pool: PoolMode | None,
+    known_digests: Mapping[str, str] | None,
+    binary: bool,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "cmd": "embed_paths",
+        "paths": list(paths),
+        "persist": persist,
+        "device": device,
+        "binary": binary,
+    }
+    if pool is not None:
+        payload["pool"] = pool
+    if known_digests is not None:
+        payload["known_digests"] = dict(known_digests)
+    return payload
+
+
+def _build_score_paths_payload(
+    paths: Sequence[str],
+    queries: str | Sequence[str],
+    *,
+    device: DeviceRequest,
+    pool: PoolMode | None,
+    known_digests: Mapping[str, str] | None,
+    persist: bool,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "cmd": "score_paths",
+        "paths": list(paths),
+        "device": device,
+        "persist": persist,
+    }
+    if isinstance(queries, str):
+        payload["query"] = queries
+    else:
+        payload["queries"] = list(queries)
+    if pool is not None:
+        payload["pool"] = pool
+    if known_digests is not None:
+        payload["known_digests"] = dict(known_digests)
+    return payload
+
+
+def _build_search_paths_payload(
+    paths: Sequence[str],
+    query: str,
+    *,
+    top_k: int,
+    min_score: float | None,
+    device: DeviceRequest,
+    pool: PoolMode | None,
+    modalities: Sequence[str] | None,
+    persist: bool,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "cmd": "search_paths",
+        "paths": list(paths),
+        "query": query,
+        "top_k": top_k,
+        "device": device,
+        "persist": persist,
+    }
+    if min_score is not None:
+        payload["min_score"] = min_score
+    if pool is not None:
+        payload["pool"] = pool
+    if modalities is not None:
+        payload["modalities"] = list(modalities)
+    return payload
 
 
 class MediaIndexClient:
@@ -65,6 +241,203 @@ class MediaIndexClient:
                 str(err.get("message", "Unknown server error")),
             )
         return resp
+
+    def request_binary(self, payload: dict[str, Any]) -> BinaryVectorResponse:
+        """Send one v2 binary-vector request and stream-read all raw little-endian float32 data."""
+        encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(self.timeout_s)
+            sock.connect(str(self.socket_path))
+            sock.sendall(encoded)
+
+            header_chunks: list[bytes] = []
+            header_total = 0
+            leftover = b""
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                nl_idx = data.find(b"\n")
+                if nl_idx != -1:
+                    header_part = data[:nl_idx]
+                    header_total += len(header_part) + 1
+                    if header_total > MAX_RESPONSE_BYTES:
+                        raise MediaIndexClientError(
+                            "response_too_large",
+                            f"Response header exceeded {MAX_RESPONSE_BYTES} bytes",
+                        )
+                    header_chunks.append(header_part)
+                    leftover = data[nl_idx + 1 :]
+                    break
+                header_total += len(data)
+                if header_total > MAX_RESPONSE_BYTES:
+                    raise MediaIndexClientError(
+                        "response_too_large",
+                        f"Response header exceeded {MAX_RESPONSE_BYTES} bytes",
+                    )
+                header_chunks.append(data)
+
+            raw_header = b"".join(header_chunks)
+            if not raw_header:
+                raise MediaIndexClientError("eof", "Server closed socket without a response")
+            resp: dict[str, Any] = json.loads(raw_header.decode("utf-8"))
+            if not resp.get("ok"):
+                err = resp.get("error") or {}
+                raise MediaIndexClientError(
+                    str(err.get("code", "unknown")),
+                    str(err.get("message", "Unknown server error")),
+                )
+
+            buffers, _ = _prepare_binary_buffers(resp)
+            leftover_view = memoryview(leftover)
+            leftover_pos = 0
+            streams_out: dict[str, np.ndarray] = {}
+
+            for stream_id, arr, byte_length in buffers:
+                dst = memoryview(arr).cast("B")
+                pos = 0
+                if leftover_pos < len(leftover_view):
+                    take = min(byte_length, len(leftover_view) - leftover_pos)
+                    dst[0:take] = leftover_view[leftover_pos : leftover_pos + take]
+                    leftover_pos += take
+                    pos = take
+                while pos < byte_length:
+                    want = min(BINARY_CHUNK_BYTES, byte_length - pos)
+                    nread = sock.recv_into(dst[pos : pos + want], want)
+                    if nread == 0:
+                        raise MediaIndexClientError(
+                            "eof",
+                            f"Server closed socket mid-stream for {stream_id!r} "
+                            f"({pos}/{byte_length} bytes received)",
+                        )
+                    pos += nread
+                streams_out[stream_id] = arr
+
+        return BinaryVectorResponse(header=resp, streams=streams_out)
+
+    def hello(
+        self,
+        *,
+        client: str | None = None,
+        protocol_version: int | None = None,
+        pool: PoolMode | None = None,
+    ) -> dict[str, Any]:
+        """Negotiate protocol v2 capabilities and inspect per-modality embedding spaces."""
+        payload: dict[str, Any] = {"cmd": "hello"}
+        if client is not None:
+            payload["client"] = client
+        if protocol_version is not None:
+            payload["protocol_version"] = protocol_version
+        if pool is not None:
+            payload["pool"] = pool
+        return self.request(payload)
+
+    @overload
+    def embed_paths(
+        self,
+        paths: Sequence[str],
+        *,
+        persist: bool = False,
+        device: DeviceRequest = "auto",
+        pool: PoolMode | None = None,
+        known_digests: Mapping[str, str] | None = None,
+        binary: Literal[True],
+    ) -> BinaryVectorResponse: ...
+
+    @overload
+    def embed_paths(
+        self,
+        paths: Sequence[str],
+        *,
+        persist: bool = False,
+        device: DeviceRequest = "auto",
+        pool: PoolMode | None = None,
+        known_digests: Mapping[str, str] | None = None,
+        binary: Literal[False] = False,
+    ) -> dict[str, Any]: ...
+
+    def embed_paths(
+        self,
+        paths: Sequence[str],
+        *,
+        persist: bool = False,
+        device: DeviceRequest = "auto",
+        pool: PoolMode | None = None,
+        known_digests: Mapping[str, str] | None = None,
+        binary: bool = False,
+    ) -> dict[str, Any] | BinaryVectorResponse:
+        """Embed mixed-modality paths with SHA-256 change detection and optional binary output."""
+        payload = _build_embed_paths_payload(
+            paths,
+            persist=persist,
+            device=device,
+            pool=pool,
+            known_digests=known_digests,
+            binary=binary,
+        )
+        if binary:
+            return self.request_binary(payload)
+        return self.request(payload)
+
+    def vectors_binary(
+        self,
+        roots: Sequence[str] | None = None,
+        *,
+        pool: PoolMode = "mean",
+    ) -> BinaryVectorResponse:
+        """Fetch permanently indexed vectors using v2 binary float32 streaming."""
+        payload: dict[str, Any] = {"cmd": "vectors", "pool": pool, "binary": True}
+        if roots is not None:
+            payload["roots"] = list(roots)
+        return self.request_binary(payload)
+
+    def score_paths(
+        self,
+        paths: Sequence[str],
+        queries: str | Sequence[str],
+        *,
+        device: DeviceRequest = "auto",
+        pool: PoolMode | None = None,
+        known_digests: Mapping[str, str] | None = None,
+        persist: bool = False,
+    ) -> dict[str, Any]:
+        """Score mixed-modality paths against one or more text queries."""
+        return self.request(
+            _build_score_paths_payload(
+                paths,
+                queries,
+                device=device,
+                pool=pool,
+                known_digests=known_digests,
+                persist=persist,
+            )
+        )
+
+    def search_paths(
+        self,
+        paths: Sequence[str],
+        query: str,
+        *,
+        top_k: int = 50,
+        min_score: float | None = None,
+        device: DeviceRequest = "auto",
+        pool: PoolMode | None = None,
+        modalities: Sequence[str] | None = None,
+        persist: bool = False,
+    ) -> dict[str, Any]:
+        """Search an explicit mixed-modality path set and return provenance-tagged hits."""
+        return self.request(
+            _build_search_paths_payload(
+                paths,
+                query,
+                top_k=top_k,
+                min_score=min_score,
+                device=device,
+                pool=pool,
+                modalities=modalities,
+                persist=persist,
+            )
+        )
 
     def status(self) -> dict[str, Any]:
         return self.request({"cmd": "status"})
@@ -292,3 +665,170 @@ class AsyncMediaIndexClient:
                 str(err.get("message", "Unknown server error")),
             )
         return resp
+
+    async def request_binary(self, payload: dict[str, Any]) -> BinaryVectorResponse:
+        """Send one v2 binary-vector request and stream-read raw little-endian float32 data."""
+        reader, writer = await asyncio.open_unix_connection(
+            str(self.socket_path), limit=MAX_RESPONSE_BYTES
+        )
+        try:
+            encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+            writer.write(encoded)
+            await writer.drain()
+            raw_header = await reader.readline()
+            if not raw_header:
+                raise MediaIndexClientError("eof", "Server closed socket without a response")
+            resp: dict[str, Any] = json.loads(raw_header.decode("utf-8"))
+            if not resp.get("ok"):
+                err = resp.get("error") or {}
+                raise MediaIndexClientError(
+                    str(err.get("code", "unknown")),
+                    str(err.get("message", "Unknown server error")),
+                )
+
+            buffers, _ = _prepare_binary_buffers(resp)
+            streams_out: dict[str, np.ndarray] = {}
+            for stream_id, arr, byte_length in buffers:
+                dst = memoryview(arr).cast("B")
+                pos = 0
+                while pos < byte_length:
+                    want = min(BINARY_CHUNK_BYTES, byte_length - pos)
+                    chunk = await reader.read(want)
+                    if not chunk:
+                        raise MediaIndexClientError(
+                            "eof",
+                            f"Server closed socket mid-stream for {stream_id!r} "
+                            f"({pos}/{byte_length} bytes received)",
+                        )
+                    end = pos + len(chunk)
+                    dst[pos:end] = chunk
+                    pos = end
+                streams_out[stream_id] = arr
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        return BinaryVectorResponse(header=resp, streams=streams_out)
+
+    async def hello(
+        self,
+        *,
+        client: str | None = None,
+        protocol_version: int | None = None,
+        pool: PoolMode | None = None,
+    ) -> dict[str, Any]:
+        """Negotiate protocol v2 capabilities and inspect per-modality embedding spaces."""
+        payload: dict[str, Any] = {"cmd": "hello"}
+        if client is not None:
+            payload["client"] = client
+        if protocol_version is not None:
+            payload["protocol_version"] = protocol_version
+        if pool is not None:
+            payload["pool"] = pool
+        return await self.request(payload)
+
+    @overload
+    async def embed_paths(
+        self,
+        paths: Sequence[str],
+        *,
+        persist: bool = False,
+        device: DeviceRequest = "auto",
+        pool: PoolMode | None = None,
+        known_digests: Mapping[str, str] | None = None,
+        binary: Literal[True],
+    ) -> BinaryVectorResponse: ...
+
+    @overload
+    async def embed_paths(
+        self,
+        paths: Sequence[str],
+        *,
+        persist: bool = False,
+        device: DeviceRequest = "auto",
+        pool: PoolMode | None = None,
+        known_digests: Mapping[str, str] | None = None,
+        binary: Literal[False] = False,
+    ) -> dict[str, Any]: ...
+
+    async def embed_paths(
+        self,
+        paths: Sequence[str],
+        *,
+        persist: bool = False,
+        device: DeviceRequest = "auto",
+        pool: PoolMode | None = None,
+        known_digests: Mapping[str, str] | None = None,
+        binary: bool = False,
+    ) -> dict[str, Any] | BinaryVectorResponse:
+        """Embed mixed-modality paths with SHA-256 change detection and optional binary output."""
+        payload = _build_embed_paths_payload(
+            paths,
+            persist=persist,
+            device=device,
+            pool=pool,
+            known_digests=known_digests,
+            binary=binary,
+        )
+        if binary:
+            return await self.request_binary(payload)
+        return await self.request(payload)
+
+    async def vectors_binary(
+        self,
+        roots: Sequence[str] | None = None,
+        *,
+        pool: PoolMode = "mean",
+    ) -> BinaryVectorResponse:
+        """Fetch permanently indexed vectors using v2 binary float32 streaming."""
+        payload: dict[str, Any] = {"cmd": "vectors", "pool": pool, "binary": True}
+        if roots is not None:
+            payload["roots"] = list(roots)
+        return await self.request_binary(payload)
+
+    async def score_paths(
+        self,
+        paths: Sequence[str],
+        queries: str | Sequence[str],
+        *,
+        device: DeviceRequest = "auto",
+        pool: PoolMode | None = None,
+        known_digests: Mapping[str, str] | None = None,
+        persist: bool = False,
+    ) -> dict[str, Any]:
+        """Score mixed-modality paths against one or more text queries."""
+        return await self.request(
+            _build_score_paths_payload(
+                paths,
+                queries,
+                device=device,
+                pool=pool,
+                known_digests=known_digests,
+                persist=persist,
+            )
+        )
+
+    async def search_paths(
+        self,
+        paths: Sequence[str],
+        query: str,
+        *,
+        top_k: int = 50,
+        min_score: float | None = None,
+        device: DeviceRequest = "auto",
+        pool: PoolMode | None = None,
+        modalities: Sequence[str] | None = None,
+        persist: bool = False,
+    ) -> dict[str, Any]:
+        """Search an explicit mixed-modality path set and return provenance-tagged hits."""
+        return await self.request(
+            _build_search_paths_payload(
+                paths,
+                query,
+                top_k=top_k,
+                min_score=min_score,
+                device=device,
+                pool=pool,
+                modalities=modalities,
+                persist=persist,
+            )
+        )
