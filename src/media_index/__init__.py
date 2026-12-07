@@ -6,11 +6,18 @@ from media_index.backend import (
     TransformersLayoutBackend,
     create_backend,
 )
-from media_index.protocol import PROTOCOL_VERSION, make_layout_space_id
+from media_index.protocol import (
+    PROTOCOL_VERSION,
+    PROTOCOL_VERSION_V2,
+    EmbeddingSpaceSpec,
+    make_layout_space_id,
+)
 
 __all__ = [
     "DEFAULT_LAYOUT_MODEL_ID",
     "PROTOCOL_VERSION",
+    "PROTOCOL_VERSION_V2",
+    "EmbeddingSpaceSpec",
     "StubImageBackend",
     "TransformersLayoutBackend",
     "create_backend",

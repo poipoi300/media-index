@@ -306,6 +306,7 @@ __all__ = [
     "StubImageBackend",
     "TransformersLayoutBackend",
     "create_backend",
+    "hash_regular_file_sha256",
     "open_directory_fd",
     "read_regular_file_bytes",
     "transformers_available",
@@ -398,3 +399,56 @@ def read_regular_file_bytes(
 
     digest = hashlib.sha256(raw).hexdigest()
     return raw, digest, len(raw), st.st_mtime_ns
+
+
+def hash_regular_file_sha256(
+    path: Path,
+    *,
+    root_fd: int | None = None,
+    relative_path: Path | None = None,
+    chunk_size: int = 1024 * 1024,
+) -> tuple[str, int, int]:
+    """Stream-compute SHA-256 of a regular file without following symlinks or buffering it whole.
+
+    Returns ``(sha256_hex, size_bytes, mtime_ns)``. Safe against symlink swaps and FIFO
+    blocks via ``O_NOFOLLOW | O_NONBLOCK`` and ``fstat`` regular-file validation.
+    """
+    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+
+    if root_fd is not None and relative_path is not None and hasattr(os, "O_DIRECTORY"):
+        parts = relative_path.parts
+        if not parts or any(p in ("", ".", "..") for p in parts):
+            raise OSError(f"Invalid relative path: {relative_path}")
+        cur_fd = root_fd
+        owns_cur = False
+        try:
+            for part in parts[:-1]:
+                next_fd = os.open(part, dir_flags | nofollow, dir_fd=cur_fd)
+                if owns_cur:
+                    os.close(cur_fd)
+                cur_fd = next_fd
+                owns_cur = True
+            fd = os.open(parts[-1], open_flags | nofollow | nonblock, dir_fd=cur_fd)
+        finally:
+            if owns_cur:
+                os.close(cur_fd)
+    else:
+        fd = os.open(str(path), open_flags | nofollow | nonblock)
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Not a regular file: {path}")
+        hasher = hashlib.sha256()
+        total = 0
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            while chunk := fh.read(chunk_size):
+                hasher.update(chunk)
+                total += len(chunk)
+    finally:
+        os.close(fd)
+
+    return hasher.hexdigest(), total, st.st_mtime_ns

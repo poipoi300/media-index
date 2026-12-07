@@ -341,6 +341,7 @@ class MediaIndexStore:
                         dim INTEGER NOT NULL,
                         vector_blob BLOB NOT NULL,
                         created_at REAL NOT NULL,
+                        unit_count INTEGER NOT NULL DEFAULT 1,
                         PRIMARY KEY (file_sha256, layout_space_id)
                     )
                     """
@@ -429,6 +430,7 @@ class MediaIndexStore:
                 self._migrate_folders_columns()
                 self._migrate_files_casefold_columns()
                 self._migrate_pipeline_sig_columns()
+                self._migrate_ephemeral_unit_count_column()
                 self._conn.execute("CREATE INDEX IF NOT EXISTS idx_files_root ON files(root_path)")
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_files_name_cf ON files(filename_cf)"
@@ -486,6 +488,17 @@ class MediaIndexStore:
                 self._conn.execute(
                     f"ALTER TABLE {table} ADD COLUMN pipeline_sig TEXT NOT NULL DEFAULT ''"
                 )
+
+    def _migrate_ephemeral_unit_count_column(self) -> None:
+        """Add ``unit_count`` to legacy ``ephemeral_vectors`` tables."""
+        cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(ephemeral_vectors)").fetchall()
+        }
+        if "unit_count" not in cols:
+            self._conn.execute(
+                "ALTER TABLE ephemeral_vectors ADD COLUMN unit_count INTEGER NOT NULL DEFAULT 1"
+            )
 
     def _migrate_files_casefold_columns(self) -> None:
         """Add and backfill Unicode casefolded filename/stem columns on legacy databases."""
@@ -1476,22 +1489,38 @@ class MediaIndexStore:
         layout_space_id: str,
     ) -> dict[str, np.ndarray]:
         """Load cached ephemeral vectors keyed by (file_sha256, layout_space_id)."""
+        with_counts = self.get_ephemeral_vectors_with_counts(digests, layout_space_id)
+        return {digest: vec for digest, (vec, _) in with_counts.items()}
+
+    def get_ephemeral_vectors_with_counts(
+        self,
+        digests: Iterable[str],
+        layout_space_id: str,
+    ) -> dict[str, tuple[np.ndarray, int]]:
+        """Load cached ephemeral ``(vector, unit_count)`` pairs keyed by file_sha256."""
         digest_list = list(dict.fromkeys(digests))
         if not digest_list:
             return {}
-        placeholders = ",".join("?" for _ in digest_list)
-        rows = self._conn.execute(
-            f"""
-            SELECT file_sha256, vector_blob
-            FROM ephemeral_vectors
-            WHERE layout_space_id = ? AND file_sha256 IN ({placeholders})
-            """,
-            [layout_space_id, *digest_list],
-        ).fetchall()
-        return {
-            str(row["file_sha256"]): np.frombuffer(row["vector_blob"], dtype=np.float32).copy()
-            for row in rows
-        }
+        out: dict[str, tuple[np.ndarray, int]] = {}
+        # Chunk bind parameters below SQLite's SQLITE_MAX_VARIABLE_NUMBER limit.
+        batch_size = 500
+        for start in range(0, len(digest_list), batch_size):
+            batch = digest_list[start : start + batch_size]
+            placeholders = ",".join("?" for _ in batch)
+            rows = self._conn.execute(
+                f"""
+                SELECT file_sha256, vector_blob, unit_count
+                FROM ephemeral_vectors
+                WHERE layout_space_id = ? AND file_sha256 IN ({placeholders})
+                """,
+                [layout_space_id, *batch],
+            ).fetchall()
+            for row in rows:
+                out[str(row["file_sha256"])] = (
+                    np.frombuffer(row["vector_blob"], dtype=np.float32).copy(),
+                    int(row["unit_count"]),
+                )
+        return out
 
     def put_ephemeral_vector(
         self,
@@ -1499,20 +1528,148 @@ class MediaIndexStore:
         digest: str,
         layout_space_id: str,
         vector: np.ndarray,
+        unit_count: int = 1,
     ) -> None:
         """Persist an ephemeral ad-hoc embedding without polluting indexed folders."""
-        vec_f32 = np.asarray(vector, dtype=np.float32)
+        self.put_ephemeral_vectors([(digest, layout_space_id, vector, unit_count)])
+
+    def put_ephemeral_vectors(
+        self,
+        entries: Sequence[tuple[str, str, np.ndarray, int]],
+    ) -> None:
+        """Persist a batch of ephemeral ad-hoc embeddings in a single SQLite transaction."""
+        if not entries:
+            return
+        now = time.time()
+        rows = []
+        for digest, layout_space_id, vector, unit_count in entries:
+            vec_f32 = np.asarray(vector, dtype=np.float32)
+            rows.append(
+                (
+                    digest,
+                    layout_space_id,
+                    int(vec_f32.shape[0]),
+                    vec_f32.tobytes(),
+                    now,
+                    max(1, int(unit_count)),
+                )
+            )
         with self._conn:
-            self._conn.execute(
+            self._conn.executemany(
                 """
                 INSERT INTO ephemeral_vectors (
-                    file_sha256, layout_space_id, dim, vector_blob, created_at
+                    file_sha256, layout_space_id, dim, vector_blob, created_at, unit_count
                 )
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(file_sha256, layout_space_id) DO UPDATE SET
                     dim = excluded.dim,
                     vector_blob = excluded.vector_blob,
-                    created_at = excluded.created_at
+                    created_at = excluded.created_at,
+                    unit_count = excluded.unit_count
                 """,
-                (digest, layout_space_id, int(vec_f32.shape[0]), vec_f32.tobytes(), time.time()),
+                rows,
             )
+
+    def get_file_vector_by_sha256(
+        self,
+        *,
+        path: str,
+        layout_space_id: str,
+        expected_sha256: str,
+        pipeline_sig: str = "",
+    ) -> tuple[np.ndarray, int] | None:
+        """Return ``(vector, unit_count)`` for an indexed file if its stored sha256 matches."""
+        row = self._conn.execute(
+            """
+            SELECT vector_blob
+            FROM file_vectors
+            WHERE path = ? AND layout_space_id = ? AND source_sha256 = ? AND pipeline_sig = ?
+            """,
+            (path, layout_space_id, expected_sha256, pipeline_sig),
+        ).fetchone()
+        if row is None:
+            return None
+        cnt_row = self._conn.execute(
+            "SELECT COUNT(*) AS n FROM units WHERE path = ? AND source_sha256 = ?",
+            (path, expected_sha256),
+        ).fetchone()
+        unit_count = int(cnt_row["n"]) if cnt_row is not None and int(cnt_row["n"]) > 0 else 1
+        vec = np.frombuffer(row["vector_blob"], dtype=np.float32).copy()
+        return vec, unit_count
+
+    def load_units_for_file(
+        self,
+        *,
+        path: str,
+        layout_space_id: str,
+        expected_sha256: str,
+        pipeline_sig: str = "",
+    ) -> list[UnitVectorRow] | None:
+        """Load stored unit vectors for one file if its indexed sha256 and pipeline match."""
+        meta = self._conn.execute(
+            """
+            SELECT 1
+            FROM file_vectors
+            WHERE path = ? AND layout_space_id = ? AND source_sha256 = ? AND pipeline_sig = ?
+            """,
+            (path, layout_space_id, expected_sha256, pipeline_sig),
+        ).fetchone()
+        if meta is None:
+            return None
+        rows = self._conn.execute(
+            """
+            SELECT
+                u.unit_id, u.path, u.root_path, u.kind,
+                u.page, u.box_json, u.start_sec, u.end_sec,
+                u.text, u.transcript, u.caption,
+                uv.layout_space_id, uv.model_id, uv.representation,
+                uv.dim, uv.vector_blob, uv.multi_vector_blob
+            FROM units u
+            JOIN unit_vectors uv ON uv.unit_id = u.unit_id
+            WHERE u.path = ? AND u.source_sha256 = ? AND uv.layout_space_id = ?
+            ORDER BY u.unit_index
+            """,
+            (path, expected_sha256, layout_space_id),
+        ).fetchall()
+        if not rows:
+            return None
+        out: list[UnitVectorRow] = []
+        for row in rows:
+            raw_box = row["box_json"]
+            box: tuple[float, float, float, float] | None = None
+            if raw_box:
+                parsed = json.loads(raw_box)
+                if isinstance(parsed, list) and len(parsed) == 4:
+                    box = (
+                        float(parsed[0]),
+                        float(parsed[1]),
+                        float(parsed[2]),
+                        float(parsed[3]),
+                    )
+            vec_blob = row["vector_blob"]
+            vec = np.frombuffer(vec_blob, dtype=np.float32).copy() if vec_blob is not None else None
+            mv_blob = (
+                bytes(row["multi_vector_blob"]) if row["multi_vector_blob"] is not None else None
+            )
+            out.append(
+                UnitVectorRow(
+                    unit_id=str(row["unit_id"]),
+                    path=str(row["path"]),
+                    root_path=str(row["root_path"]),
+                    kind=str(row["kind"]),
+                    page=int(row["page"]) if row["page"] is not None else None,
+                    box=box,
+                    start_sec=float(row["start_sec"]) if row["start_sec"] is not None else None,
+                    end_sec=float(row["end_sec"]) if row["end_sec"] is not None else None,
+                    text=str(row["text"]),
+                    transcript=str(row["transcript"]),
+                    caption=str(row["caption"]),
+                    layout_space_id=str(row["layout_space_id"]),
+                    model_id=str(row["model_id"]),
+                    representation=str(row["representation"]),
+                    dim=int(row["dim"]),
+                    vector=vec,
+                    multi_vector_blob=mv_blob,
+                )
+            )
+        return out
