@@ -204,7 +204,7 @@ class MediaIndexServer:
         self._listen_sock = None
         for writer in list(self._client_writers):
             with suppress(Exception):
-                writer.close()
+                writer.transport.abort()
         await self.indexer.end_requests()
         if self._client_tasks:
             await asyncio.gather(*list(self._client_tasks), return_exceptions=True)
@@ -318,6 +318,8 @@ class MediaIndexServer:
             await writer.drain()
             for stream in response.streams:
                 for chunk in stream.iter_bytes(self.binary_chunk_bytes):
+                    if self._stopping:
+                        return
                     writer.write(chunk)
                     await writer.drain()
             return
@@ -348,18 +350,29 @@ class MediaIndexServer:
                     if current_task is not None:
                         self._newly_accepted.discard(current_task)
                     break
-                response = await self._dispatch_frame(raw_line)
+                response: dict[str, Any] | BinaryResponse | None = await self._dispatch_frame(
+                    raw_line
+                )
+                raw_line = b""
                 if current_task is not None:
                     self._newly_accepted.discard(current_task)
-                await self._send_response(writer, response)
+                try:
+                    if not self._stopping and response is not None:
+                        await self._send_response(writer, response)
+                finally:
+                    response = None
         except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
             pass
         finally:
             if current_task is not None:
                 self._newly_accepted.discard(current_task)
-            writer.close()
-            with suppress(Exception):
-                await writer.wait_closed()
+            if self._stopping:
+                with suppress(Exception):
+                    writer.transport.abort()
+            else:
+                writer.close()
+                with suppress(Exception):
+                    await writer.wait_closed()
 
     async def _dispatch_frame(self, raw_line: bytes) -> dict[str, Any] | BinaryResponse:
         """Parse and dispatch one NDJSON request line to a JSON or binary response."""
@@ -375,7 +388,9 @@ class MediaIndexServer:
                 self._newly_accepted.discard(current_task)
             return error_response("invalid_request", "Request body must be a JSON object")
         cmd = payload.get("cmd")
-        is_v2 = cmd in V2_COMMANDS or (cmd == "vectors" and payload.get("binary") is True)
+        is_v2 = isinstance(cmd, str) and (
+            cmd in V2_COMMANDS or (cmd == "vectors" and payload.get("binary") is True)
+        )
         proto_ver = PROTOCOL_VERSION_V2 if is_v2 else PROTOCOL_VERSION
         try:
             result = await self._dispatch(payload)
@@ -557,24 +572,31 @@ class MediaIndexServer:
                 if raw_roots is MISSING or raw_roots is None
                 else validate_str_list(raw_roots, "roots")
             )
-            pool = validate_pool(req.get("pool", MISSING))
             binary = validate_bool(req.get("binary", MISSING), "binary", default=False)
             if binary:
-                return self.indexer.vectors_binary(roots=vec_roots, pool=pool)
+                raw_pool = req.get("pool", MISSING)
+                bin_pool: PoolMode | None = (
+                    None if raw_pool is MISSING or raw_pool is None else validate_pool(raw_pool)
+                )
+                return self.indexer.vectors_binary(roots=vec_roots, pool=bin_pool)
+            pool = validate_pool(req.get("pool", MISSING))
             return self.indexer.vectors(roots=vec_roots, pool=pool)
 
         if cmd == "embed_paths":
             paths = validate_str_list(req.get("paths", MISSING), "paths", allow_empty=True)
             persist = validate_bool(req.get("persist", MISSING), "persist", default=False)
             device = validate_device(req.get("device", MISSING))
-            pool = validate_pool(req.get("pool", MISSING))
+            raw_pool = req.get("pool", MISSING)
+            v2_pool: PoolMode | None = (
+                None if raw_pool is MISSING or raw_pool is None else validate_pool(raw_pool)
+            )
             known_digests = validate_known_digests(req.get("known_digests", MISSING))
             binary = validate_bool(req.get("binary", MISSING), "binary", default=False)
             return await self.indexer.embed_paths(
                 paths,
                 persist=persist,
                 device=device,
-                pool=pool,
+                pool=v2_pool,
                 known_digests=known_digests,
                 binary=binary,
                 max_json_bytes=self.max_response_bytes,
@@ -600,14 +622,17 @@ class MediaIndexServer:
                     "invalid_request", "Missing 'queries' (list of strings) or 'query' (string)"
                 )
             device = validate_device(req.get("device", MISSING))
-            pool = validate_pool(req.get("pool", MISSING))
+            raw_pool = req.get("pool", MISSING)
+            score_pool: PoolMode | None = (
+                None if raw_pool is MISSING or raw_pool is None else validate_pool(raw_pool)
+            )
             known_digests = validate_known_digests(req.get("known_digests", MISSING))
             persist = validate_bool(req.get("persist", MISSING), "persist", default=False)
             return await self.indexer.score_paths(
                 paths,
                 queries,
                 device=device,
-                pool=pool,
+                pool=score_pool,
                 known_digests=known_digests,
                 persist=persist,
             )
@@ -617,10 +642,19 @@ class MediaIndexServer:
             query = req.get("query")
             if not isinstance(query, str):
                 raise ProtocolError("invalid_request", "'query' must be a string")
-            top_k = validate_positive_int(req.get("top_k", MISSING), "top_k", default=50)
-            min_score = validate_optional_finite_float(req.get("min_score", MISSING), "min_score")
+            raw_top_k = req.get("top_k", MISSING)
+            top_k = 50 if raw_top_k is MISSING else validate_non_negative_int(raw_top_k, "top_k")
+            min_score = validate_optional_finite_float(
+                req.get("min_score", MISSING),
+                "min_score",
+                min_value=0.0,
+                max_value=1.0,
+            )
             device = validate_device(req.get("device", MISSING))
-            pool = validate_pool(req.get("pool", MISSING))
+            raw_pool = req.get("pool", MISSING)
+            search_pool: PoolMode | None = (
+                None if raw_pool is MISSING or raw_pool is None else validate_pool(raw_pool)
+            )
             modalities = validate_modalities(req.get("modalities", MISSING), "modalities")
             persist = validate_bool(req.get("persist", MISSING), "persist", default=False)
             return await self.indexer.search_paths(
@@ -629,7 +663,7 @@ class MediaIndexServer:
                 top_k=top_k,
                 min_score=min_score,
                 device=device,
-                pool=pool,
+                pool=search_pool,
                 modalities=modalities,
                 persist=persist,
             )

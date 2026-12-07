@@ -218,8 +218,14 @@ def validate_known_digests(value: Any, field: str = "known_digests") -> dict[str
     return out
 
 
-def validate_optional_finite_float(value: Any, field: str) -> float | None:
-    """Validate an optional finite float (rejecting booleans, NaN, Inf, overflow)."""
+def validate_optional_finite_float(
+    value: Any,
+    field: str,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float | None:
+    """Validate an optional finite float (rejecting booleans, NaN, Inf, overflow, out-of-range)."""
     if value is MISSING or value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -232,6 +238,16 @@ def validate_optional_finite_float(value: Any, field: str) -> float | None:
         ) from exc
     if not math.isfinite(num):
         raise ProtocolError("invalid_request", f"Field {field!r} must be finite")
+    if min_value is not None and num < min_value:
+        raise ProtocolError(
+            "invalid_request",
+            f"Field {field!r} must be >= {min_value}, got {num!r}",
+        )
+    if max_value is not None and num > max_value:
+        raise ProtocolError(
+            "invalid_request",
+            f"Field {field!r} must be <= {max_value}, got {num!r}",
+        )
     return num
 
 
@@ -320,7 +336,7 @@ class BinaryStreamData:
                     yield raw[offset : offset + chunk_bytes].tobytes()
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class BinaryResponse:
     """Server-side representation of a v2 JSON header line plus raw binary vector streams."""
 

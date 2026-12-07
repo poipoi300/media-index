@@ -80,20 +80,26 @@ def _prepare_binary_buffers(
     if raw_total < 0:
         raise MediaIndexClientError("invalid_response", "Negative 'total_binary_bytes'")
 
-    buffers: list[tuple[str, np.ndarray, int]] = []
+    validated: list[tuple[str, int, int, int]] = []
+    seen_ids: set[str] = set()
     running_offset = 0
     for desc in raw_streams:
         if not isinstance(desc, dict):
             raise MediaIndexClientError("invalid_response", "Stream descriptor must be an object")
         stream_id = desc.get("stream_id")
         dtype = desc.get("dtype")
+        endianness = desc.get("endianness")
+        byte_order = desc.get("byte_order")
         dim = desc.get("dim")
         count = desc.get("count")
         byte_length = desc.get("byte_length")
         byte_offset = desc.get("byte_offset")
         if (
             not isinstance(stream_id, str)
+            or not stream_id
             or dtype != "float32"
+            or endianness != "little"
+            or (byte_order is not None and byte_order != "little")
             or isinstance(dim, bool)
             or not isinstance(dim, int)
             or dim < 0
@@ -103,17 +109,23 @@ def _prepare_binary_buffers(
             or isinstance(byte_length, bool)
             or not isinstance(byte_length, int)
             or byte_length != count * dim * 4
+            or isinstance(byte_offset, bool)
+            or not isinstance(byte_offset, int)
         ):
             raise MediaIndexClientError(
                 "invalid_response", f"Invalid binary stream descriptor: {desc!r}"
             )
-        if byte_offset is not None and byte_offset != running_offset:
+        if stream_id in seen_ids:
+            raise MediaIndexClientError(
+                "invalid_response", f"Duplicate binary stream_id: {stream_id!r}"
+            )
+        if byte_offset != running_offset:
             raise MediaIndexClientError(
                 "invalid_response",
                 f"Stream {stream_id!r} byte_offset {byte_offset} != expected {running_offset}",
             )
-        arr = np.empty((count, dim), dtype=_FLOAT32_LE)
-        buffers.append((stream_id, arr, byte_length))
+        seen_ids.add(stream_id)
+        validated.append((stream_id, count, dim, byte_length))
         running_offset += byte_length
 
     if running_offset != raw_total:
@@ -121,6 +133,11 @@ def _prepare_binary_buffers(
             "invalid_response",
             f"Stream byte lengths sum to {running_offset}, header claims {raw_total}",
         )
+
+    buffers = [
+        (stream_id, np.empty((count, dim), dtype=_FLOAT32_LE), byte_length)
+        for stream_id, count, dim, byte_length in validated
+    ]
     return buffers, raw_total
 
 

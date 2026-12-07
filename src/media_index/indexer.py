@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import os
 import re
 import secrets
 import stat
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import suppress
@@ -29,6 +31,7 @@ from media_index.backend import (
     EmbeddingBackend,
     hash_regular_file_sha256,
     open_directory_fd,
+    open_regular_file_fd,
     read_regular_file_bytes,
 )
 from media_index.documents import (
@@ -551,6 +554,8 @@ def _is_transient_device_error(exc: BaseException) -> bool:
 _MAX_EPHEMERAL_CACHE_BATCH_BYTES = 32 * 1024 * 1024
 #: Maximum image/modality items read into memory per encoding chunk in v2 path commands.
 _PATH_ENCODE_BATCH_SIZE = 256
+#: Max audio/video file size copied into a private temp snapshot before decoding (256 MiB).
+_MAX_MEDIA_SNAPSHOT_COPY_BYTES = 256 * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -565,6 +570,181 @@ class _PathCheck:
     size: int = 0
     mtime_ns: int = 0
     error: str | None = None
+
+
+@dataclass(slots=True)
+class _MediaSnapshot:
+    """Stable hashed snapshot of a regular audio/video file for race-free decoding."""
+
+    decode_path: Path
+    sha256: str
+    size: int
+    mtime_ns: int
+    _tmpdir: tempfile.TemporaryDirectory[str] | None = None
+    _verify_meta: tuple[Path, int, int, int, int] | None = None
+
+    def verify_unchanged(self) -> None:
+        """Verify large uncopied media files did not change between pre-hash and decode."""
+        if self._verify_meta is None:
+            return
+        orig_path, st_dev, st_ino, st_size, st_mtime_ns = self._verify_meta
+        fd = open_regular_file_fd(orig_path)
+        try:
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (
+                st_dev,
+                st_ino,
+                st_size,
+                st_mtime_ns,
+            ):
+                raise OSError(f"File changed during decode: {orig_path}")
+            hasher = hashlib.sha256()
+            total = 0
+            with os.fdopen(fd, "rb", closefd=False) as fh:
+                while chunk := fh.read(1024 * 1024):
+                    hasher.update(chunk)
+                    total += len(chunk)
+        finally:
+            os.close(fd)
+        if total != self.size or hasher.hexdigest() != self.sha256:
+            raise OSError(f"File content changed during decode: {orig_path}")
+
+    def close(self) -> None:
+        """Delete any private temporary snapshot directory."""
+        if self._tmpdir is not None:
+            self._tmpdir.cleanup()
+            self._tmpdir = None
+
+
+def _create_stable_media_snapshot(
+    path: Path,
+    *,
+    max_copy_bytes: int = _MAX_MEDIA_SNAPSHOT_COPY_BYTES,
+) -> _MediaSnapshot:
+    """Open ``path`` safely and hash/snapshot the exact bytes to decode."""
+    fd = open_regular_file_fd(path)
+    tmpdir_obj: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        st = os.fstat(fd)
+        hasher = hashlib.sha256()
+        total = 0
+        if st.st_size <= max_copy_bytes:
+            tmpdir_obj = tempfile.TemporaryDirectory(prefix="mi-snap-")
+            snap_path = Path(tmpdir_obj.name) / path.name
+            snap_fd = os.open(
+                str(snap_path),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+            )
+            try:
+                with (
+                    os.fdopen(fd, "rb", closefd=False) as src_fh,
+                    os.fdopen(snap_fd, "wb", closefd=False) as dst_fh,
+                ):
+                    while chunk := src_fh.read(1024 * 1024):
+                        hasher.update(chunk)
+                        dst_fh.write(chunk)
+                        total += len(chunk)
+            finally:
+                os.close(snap_fd)
+            os.close(fd)
+            fd = -1
+            snap = _MediaSnapshot(
+                decode_path=snap_path,
+                sha256=hasher.hexdigest(),
+                size=total,
+                mtime_ns=st.st_mtime_ns,
+                _tmpdir=tmpdir_obj,
+            )
+            tmpdir_obj = None
+            return snap
+
+        with os.fdopen(fd, "rb", closefd=False) as src_fh:
+            while chunk := src_fh.read(1024 * 1024):
+                hasher.update(chunk)
+                total += len(chunk)
+        os.close(fd)
+        fd = -1
+        return _MediaSnapshot(
+            decode_path=path,
+            sha256=hasher.hexdigest(),
+            size=total,
+            mtime_ns=st.st_mtime_ns,
+            _verify_meta=(path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns),
+        )
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        if tmpdir_obj is not None:
+            tmpdir_obj.cleanup()
+        raise
+
+
+def _rebind_units(
+    units: Sequence[UnitRecord],
+    source_path: Path,
+    target_path: Path,
+) -> list[UnitRecord]:
+    """Rewrite unit_id path prefixes from a snapshot/representative path to a target path."""
+    if source_path == target_path:
+        return list(units)
+    src = str(source_path)
+    dst = str(target_path)
+    return [
+        replace(u, unit_id=u.unit_id.replace(src, dst, 1)) if u.unit_id.startswith(src) else u
+        for u in units
+    ]
+
+
+def _partition_verified_group(
+    group: list[tuple[int, _PathCheck]],
+    rep_resolved: Path,
+    decoded_digest: str,
+    decoded_size: int,
+    decoded_mtime_ns: int,
+) -> tuple[
+    list[tuple[int, _PathCheck]],
+    list[tuple[int, _PathCheck]],
+    dict[int, tuple[str, str]],
+]:
+    """Verify every distinct path in a deduplicated group matches ``decoded_digest``."""
+    matched: list[tuple[int, _PathCheck]] = []
+    mismatched: list[tuple[int, _PathCheck]] = []
+    path_failures: dict[int, tuple[str, str]] = {}
+    verified_cache: dict[Path, tuple[str, int, int] | tuple[str, str]] = {}
+
+    for idx, chk in group:
+        assert chk.resolved is not None
+        if chk.resolved == rep_resolved:
+            chk.sha256 = decoded_digest
+            chk.size = decoded_size
+            chk.mtime_ns = decoded_mtime_ns
+            matched.append((idx, chk))
+            continue
+
+        cached = verified_cache.get(chk.resolved)
+        if cached is None:
+            try:
+                cached = hash_regular_file_sha256(chk.resolved)
+            except FileNotFoundError as exc:
+                cached = ("missing", str(exc))
+            except OSError as exc:
+                cached = ("error", str(exc))
+            verified_cache[chk.resolved] = cached
+
+        if len(cached) == 2:
+            path_failures[idx] = cached
+            continue
+        cur_digest, cur_size, cur_mtime_ns = cached
+        chk.sha256 = cur_digest
+        chk.size = cur_size
+        chk.mtime_ns = cur_mtime_ns
+        if cur_digest == decoded_digest:
+            matched.append((idx, chk))
+        else:
+            mismatched.append((idx, chk))
+
+    return matched, mismatched, path_failures
 
 
 def _lookup_known_digest(
@@ -1099,12 +1279,15 @@ class MediaIndexer:
         use_pool: PoolMode,
         device_used: DeviceUsed,
         deepseek_ocr: bool,
+        decode_path: Path | None = None,
+        strict_decode: bool = False,
     ) -> tuple[np.ndarray, list[UnitRecord]]:
         """Extract multimodal units and embed them into layout + unit retrieval vectors.
 
         Runs inside the GPU slot: ASR and the captioner use the granted ``device_used`` too.
         """
         path_str = str(path)
+        decode_target = decode_path or path
         encode_mv_fn = getattr(self.backend, "encode_text_multi_vector", None)
 
         if kind in ("pdf", "document", "code"):
@@ -1182,9 +1365,11 @@ class MediaIndexer:
 
         if kind == "audio":
             audio_units = await _run_in_thread_shielded(
-                extract_audio_units, path, options=self.audio_options, device=device_used
+                extract_audio_units, decode_target, options=self.audio_options, device=device_used
             )
             if not audio_units:
+                if strict_decode:
+                    raise ValueError(f"Failed to decode audio file: {path.name}")
                 fallback_mat = await _run_in_thread_shielded(
                     self.backend.encode_texts, [path.name], pool=use_pool, device=device_used
                 )
@@ -1229,10 +1414,10 @@ class MediaIndexer:
             return file_vec, unit_records
 
         if kind == "video":
-            segments = await _run_in_thread_shielded(extract_video_segments, path)
+            segments = await _run_in_thread_shielded(extract_video_segments, decode_target)
             encode_video_mv_fn = getattr(self.backend, "encode_video_multi_vector", None)
             audio_units = await _run_in_thread_shielded(
-                extract_audio_units, path, options=self.audio_options, device=device_used
+                extract_audio_units, decode_target, options=self.audio_options, device=device_used
             )
             unit_records = []
             pooled_inputs: list[np.ndarray] = []
@@ -1322,6 +1507,8 @@ class MediaIndexer:
                     next_idx += 1
 
             if not pooled_inputs:
+                if strict_decode:
+                    raise ValueError(f"Failed to decode video file: {path.name}")
                 fallback_mat = await _run_in_thread_shielded(
                     self.backend.encode_texts, [path.name], pool=use_pool, device=device_used
                 )
@@ -2595,9 +2782,42 @@ class MediaIndexer:
             protocol_version=PROTOCOL_VERSION_V2,
         )
 
-    def _cache_space_key(self, space_id: str, modality: str) -> str:
-        sig = self._pipeline_sig(modality)
-        return f"{space_id}|{sig}" if sig else space_id
+    def _extraction_key(self, modality: str, path: Path) -> str:
+        """Canonical extraction-pipeline key distinguishing extractors for identical bytes."""
+        suffix = path.suffix.lower()
+        if modality == "document":
+            if suffix in (".html", ".htm"):
+                extractor = "html"
+            elif suffix == ".docx":
+                extractor = "docx"
+            elif suffix == ".odt":
+                extractor = "odt"
+            elif suffix == ".rtf":
+                extractor = "rtf"
+            else:
+                extractor = "text"
+            opts = self.document_options
+            return f"doc:{extractor}:{suffix}:{opts.max_chunk_chars}:{opts.chunk_overlap_chars}"
+        if modality == "pdf":
+            opts = self.document_options
+            return (
+                f"pdf:{suffix}:{opts.pdf_render_dpi}:{int(opts.enable_ocr)}:"
+                f"{int(opts.deepseek_ocr_enabled)}:{opts.max_chunk_chars}:{opts.chunk_overlap_chars}"
+            )
+        if modality in ("audio", "video"):
+            sig = self._pipeline_sig(modality)
+            return f"{modality}:{suffix}:{sig}"
+        return f"{modality}:{suffix}"
+
+    def _cache_space_key(
+        self,
+        space_id: str,
+        modality: str,
+        *,
+        pool: PoolMode,
+        extraction_key: str,
+    ) -> str:
+        return f"{space_id}|pool={pool}|mod={modality}|ext={extraction_key}"
 
     async def _encode_path_checks(
         self,
@@ -2607,6 +2827,7 @@ class MediaIndexer:
         use_pool: PoolMode,
         device: DeviceRequest,
         persist: bool,
+        _retry_depth: int = 0,
     ) -> tuple[dict[int, tuple[np.ndarray, int]], dict[int, tuple[str, str]], DeviceUsed]:
         """Encode validated path checks, reusing caches and respecting backend space overrides."""
         results: dict[int, tuple[np.ndarray, int]] = {}
@@ -2619,19 +2840,22 @@ class MediaIndexer:
         encode_modality_batch = getattr(self.backend, "encode_modality_batch", None)
         encode_modality = getattr(self.backend, "encode_modality", None)
 
-        # Group by (modality, space_id) for batched cache lookups.
-        by_group: dict[tuple[str, str], list[tuple[int, _PathCheck]]] = {}
+        # Group by (modality, space_id, extraction_key) for batched cache lookups.
+        by_group: dict[tuple[str, str, str], list[tuple[int, _PathCheck]]] = {}
         for idx, chk in indexed_checks:
-            assert chk.modality is not None
+            assert chk.modality is not None and chk.resolved is not None
             spec = specs[chk.modality]
-            by_group.setdefault((chk.modality, spec.space_id), []).append((idx, chk))
+            ext_key = self._extraction_key(chk.modality, chk.resolved)
+            by_group.setdefault((chk.modality, spec.space_id, ext_key), []).append((idx, chk))
 
-        # Deduplicate encoding misses by (modality, space_id, sha256) within this request.
-        misses_by_key: dict[tuple[str, str, str], list[tuple[int, _PathCheck]]] = {}
-        for (modality, space_id), group in by_group.items():
+        # Deduplicate encoding misses by (modality, space_id, extraction_key, sha256).
+        misses_by_key: dict[tuple[str, str, str, str], list[tuple[int, _PathCheck]]] = {}
+        for (modality, space_id, ext_key), group in by_group.items():
             spec = specs[modality]
             pipeline_sig = self._pipeline_sig(modality)
-            cache_space = self._cache_space_key(space_id, modality)
+            cache_space = self._cache_space_key(
+                space_id, modality, pool=use_pool, extraction_key=ext_key
+            )
             ephemeral = (
                 {}
                 if persist
@@ -2656,13 +2880,16 @@ class MediaIndexer:
                     if eph is not None and int(eph[0].shape[0]) == spec.dimension:
                         results[idx] = eph
                         continue
-                misses_by_key.setdefault((modality, space_id, chk.sha256), []).append((idx, chk))
+                misses_by_key.setdefault((modality, space_id, ext_key, chk.sha256), []).append(
+                    (idx, chk)
+                )
 
         if not misses_by_key:
             return results, failures, device_used
 
         ephemeral_to_store: list[tuple[str, str, np.ndarray, int]] = []
         ephemeral_bytes = 0
+        retry_checks: list[tuple[int, _PathCheck]] = []
 
         def _stage_ephemeral(
             digest: str, cache_space: str, vec: np.ndarray, unit_count: int
@@ -2673,111 +2900,354 @@ class MediaIndexer:
                 ephemeral_to_store.append((digest, cache_space, vec, unit_count))
                 ephemeral_bytes += vec_bytes
 
-        # Split unique misses into custom-modality, image, and non-image queues.
-        custom_queues: dict[tuple[str, str], list[list[tuple[int, _PathCheck]]]] = {}
-        image_queue: list[list[tuple[int, _PathCheck]]] = []
-        non_image_queue: list[list[tuple[int, _PathCheck]]] = []
+        def _fail_rep_and_requeue_others(
+            group: list[tuple[int, _PathCheck]],
+            rep_resolved: Path,
+            status: str,
+            message: str,
+        ) -> None:
+            for idx, chk in group:
+                if chk.resolved == rep_resolved:
+                    failures[idx] = (status, message)
+                else:
+                    retry_checks.append((idx, chk))
 
-        for (modality, space_id, _digest), group in misses_by_key.items():
+        async def _verify_group(
+            group: list[tuple[int, _PathCheck]],
+            rep_resolved: Path,
+            decoded_digest: str,
+            decoded_size: int,
+            decoded_mtime_ns: int,
+        ) -> list[tuple[int, _PathCheck]]:
+            if all(chk.resolved == rep_resolved for _, chk in group):
+                for _, chk in group:
+                    chk.sha256 = decoded_digest
+                    chk.size = decoded_size
+                    chk.mtime_ns = decoded_mtime_ns
+                return list(group)
+            matched, mismatched, path_errs = await _run_in_thread_shielded(
+                _partition_verified_group,
+                group,
+                rep_resolved,
+                decoded_digest,
+                decoded_size,
+                decoded_mtime_ns,
+            )
+            failures.update(path_errs)
+            retry_checks.extend(mismatched)
+            return matched
+
+        # Split unique misses into custom-modality, image, and non-image queues.
+        custom_queues: dict[tuple[str, str, str], list[list[tuple[int, _PathCheck]]]] = {}
+        image_queue: list[tuple[str, list[tuple[int, _PathCheck]]]] = []
+        non_image_queue: list[tuple[str, list[tuple[int, _PathCheck]]]] = []
+
+        for (modality, space_id, ext_key, _digest), group in misses_by_key.items():
             use_custom = (
                 space_id != default_layout_id
                 or callable(encode_modality_batch)
                 or callable(encode_modality)
             )
             if use_custom and (callable(encode_modality_batch) or callable(encode_modality)):
-                custom_queues.setdefault((modality, space_id), []).append(group)
+                custom_queues.setdefault((modality, space_id, ext_key), []).append(group)
+            elif space_id != default_layout_id:
+                for idx, _ in group:
+                    failures[idx] = (
+                        "error",
+                        f"No encoder available for modality {modality!r} in space {space_id!r}",
+                    )
             elif modality == "image":
-                image_queue.append(group)
+                image_queue.append((ext_key, group))
             else:
-                non_image_queue.append(group)
+                non_image_queue.append((ext_key, group))
 
         # 1) Custom modality encoders (e.g. distinct-space audio/video encoders or test stubs).
-        for (modality, space_id), groups in custom_queues.items():
+        for (modality, space_id, ext_key), groups in custom_queues.items():
             spec = specs[modality]
-            cache_space = self._cache_space_key(space_id, modality)
+            cache_space = self._cache_space_key(
+                space_id, modality, pool=use_pool, extraction_key=ext_key
+            )
             if callable(encode_modality_batch):
                 for start in range(0, len(groups), _PATH_ENCODE_BATCH_SIZE):
                     batch_groups = groups[start : start + _PATH_ENCODE_BATCH_SIZE]
                     batch_inputs: list[tuple[str, Path, bytes]] = []
-                    active_groups: list[tuple[str, list[tuple[int, _PathCheck]], bytes]] = []
-                    for bi, group in enumerate(batch_groups):
-                        _, rep = group[0]
-                        assert rep.resolved is not None
-                        key = str(bi)
-                        try:
-                            if modality in ("audio", "video"):
-                                raw_b = b""
-                            else:
-                                raw_b, new_digest, new_size, new_mtime = read_regular_file_bytes(
-                                    rep.resolved
+                    active_groups: list[
+                        tuple[
+                            str,
+                            list[tuple[int, _PathCheck]],
+                            bytes,
+                            _MediaSnapshot | None,
+                            str,
+                            int,
+                            int,
+                        ]
+                    ] = []
+                    batch_snaps: list[_MediaSnapshot] = []
+                    try:
+                        for bi, group in enumerate(batch_groups):
+                            _, rep = group[0]
+                            assert rep.resolved is not None
+                            key = str(bi)
+                            try:
+                                if modality in ("audio", "video"):
+                                    snap = await _run_in_thread_shielded(
+                                        _create_stable_media_snapshot, rep.resolved
+                                    )
+                                    batch_snaps.append(snap)
+                                    raw_b = b""
+                                    decode_path = snap.decode_path
+                                    new_digest, new_size, new_mtime = (
+                                        snap.sha256,
+                                        snap.size,
+                                        snap.mtime_ns,
+                                    )
+                                else:
+                                    snap = None
+                                    (
+                                        raw_b,
+                                        new_digest,
+                                        new_size,
+                                        new_mtime,
+                                    ) = await _run_in_thread_shielded(
+                                        read_regular_file_bytes, rep.resolved
+                                    )
+                                    decode_path = rep.resolved
+                            except FileNotFoundError as exc:
+                                _fail_rep_and_requeue_others(
+                                    group, rep.resolved, "missing", str(exc)
                                 )
-                                for _, c in group:
-                                    c.sha256 = new_digest
-                                    c.size = new_size
-                                    c.mtime_ns = new_mtime
-                        except FileNotFoundError as exc:
-                            for idx, _ in group:
-                                failures[idx] = ("missing", str(exc))
+                                continue
+                            except OSError as exc:
+                                _fail_rep_and_requeue_others(group, rep.resolved, "error", str(exc))
+                                continue
+                            batch_inputs.append((key, decode_path, raw_b))
+                            active_groups.append(
+                                (key, group, raw_b, snap, new_digest, new_size, new_mtime)
+                            )
+                        if not batch_inputs:
                             continue
-                        except OSError as exc:
-                            for idx, _ in group:
-                                failures[idx] = ("error", str(exc))
+                        async with self.gpu.inference_slot(
+                            device, with_audio=modality in ("audio", "video")
+                        ) as chosen:
+                            device_used = chosen
+                            batch_result = await _run_in_thread_shielded(
+                                encode_modality_batch,
+                                modality,
+                                batch_inputs,
+                                pool=use_pool,
+                                device=chosen,
+                            )
+                        if batch_result is None:
+                            if space_id != default_layout_id:
+                                for _, group, _, _, _, _, _ in active_groups:
+                                    for idx, _ in group:
+                                        failures[idx] = (
+                                            "error",
+                                            f"Custom encoder returned no result for modality "
+                                            f"{modality!r} in space {space_id!r}",
+                                        )
+                            else:
+                                target_queue = (
+                                    image_queue if modality == "image" else non_image_queue
+                                )
+                                target_queue.extend(
+                                    (ext_key, group) for _, group, _, _, _, _, _ in active_groups
+                                )
                             continue
-                        batch_inputs.append((key, rep.resolved, raw_b))
-                        active_groups.append((key, group, raw_b))
-                    if not batch_inputs:
-                        continue
-                    async with self.gpu.inference_slot(
-                        device, with_audio=modality in ("audio", "video")
-                    ) as chosen:
-                        device_used = chosen
-                        batch_result = await _run_in_thread_shielded(
-                            encode_modality_batch,
-                            modality,
-                            batch_inputs,
-                            pool=use_pool,
-                            device=chosen,
-                        )
-                    if batch_result is None:
-                        target_queue = image_queue if modality == "image" else non_image_queue
-                        target_queue.extend(group for _, group, _ in active_groups)
-                        continue
-                    encoded_map, err_map = batch_result
-                    for key, group, raw_b in active_groups:
-                        if key in err_map:
-                            for idx, _ in group:
-                                failures[idx] = ("error", str(err_map[key]))
-                            continue
-                        entry = encoded_map.get(key)
-                        if entry is None:
-                            for idx, _ in group:
-                                failures[idx] = ("error", "Backend returned no vector")
-                            continue
-                        if isinstance(entry, tuple):
-                            vec, units = entry
-                            unit_count = max(1, len(units))
-                        else:
-                            vec = entry
-                            units = []
-                            unit_count = 1
-                        vec_f32 = np.asarray(vec, dtype=np.float32)
-                        if vec_f32.ndim != 1 or int(vec_f32.shape[0]) != spec.dimension:
-                            for idx, _ in group:
-                                failures[idx] = (
+                        encoded_map, err_map = batch_result
+                        for (
+                            key,
+                            group,
+                            raw_b,
+                            snap,
+                            new_digest,
+                            new_size,
+                            new_mtime,
+                        ) in active_groups:
+                            _, rep = group[0]
+                            assert rep.resolved is not None
+                            if snap is not None:
+                                try:
+                                    await _run_in_thread_shielded(snap.verify_unchanged)
+                                except OSError as exc:
+                                    _fail_rep_and_requeue_others(
+                                        group, rep.resolved, "error", str(exc)
+                                    )
+                                    continue
+                            if key in err_map:
+                                _fail_rep_and_requeue_others(
+                                    group, rep.resolved, "error", str(err_map[key])
+                                )
+                                continue
+                            entry = encoded_map.get(key)
+                            if entry is None:
+                                _fail_rep_and_requeue_others(
+                                    group, rep.resolved, "error", "Backend returned no vector"
+                                )
+                                continue
+                            if isinstance(entry, tuple):
+                                vec, units = entry
+                                unit_count = max(1, len(units))
+                            else:
+                                vec = entry
+                                units = []
+                                unit_count = 1
+                            vec_f32 = np.asarray(vec, dtype=np.float32)
+                            if vec_f32.ndim != 1 or int(vec_f32.shape[0]) != spec.dimension:
+                                _fail_rep_and_requeue_others(
+                                    group,
+                                    rep.resolved,
                                     "error",
                                     f"Vector dim mismatch: expected {spec.dimension}, "
                                     f"got {vec_f32.shape}",
                                 )
+                                continue
+                            matched = await _verify_group(
+                                group, rep.resolved, new_digest, new_size, new_mtime
+                            )
+                            if not matched:
+                                continue
+                            _stage_ephemeral(new_digest, cache_space, vec_f32, unit_count)
+                            source_unit_path = (
+                                snap.decode_path if snap is not None else rep.resolved
+                            )
+                            for idx, chk in matched:
+                                results[idx] = (vec_f32, unit_count)
+                                if persist:
+                                    self._admit()
+                                    assert chk.resolved is not None and chk.sha256 is not None
+                                    root_path = self.store.resolve_root_for_path(chk.resolved)
+                                    p_units = _rebind_units(units, source_unit_path, chk.resolved)
+                                    if not p_units:
+                                        p_units = [
+                                            UnitRecord(
+                                                unit_id=f"{chk.resolved}#{modality}=0",
+                                                kind=modality,
+                                                unit_index=0,
+                                                vector=vec_f32,
+                                            )
+                                        ]
+                                    self._commit_indexed_file(
+                                        path=chk.resolved,
+                                        root_path=root_path,
+                                        raw_bytes=raw_b,
+                                        digest=chk.sha256,
+                                        size=chk.size,
+                                        mtime_ns=chk.mtime_ns,
+                                        kind=modality,
+                                        layout_id=space_id,
+                                        vec=vec_f32,
+                                        units=p_units,
+                                    )
+                    finally:
+                        for s in batch_snaps:
+                            s.close()
+            else:
+                assert callable(encode_modality)
+                for group in groups:
+                    _, rep = group[0]
+                    assert rep.resolved is not None
+                    snap = None
+                    try:
+                        try:
+                            if modality in ("audio", "video"):
+                                snap = await _run_in_thread_shielded(
+                                    _create_stable_media_snapshot, rep.resolved
+                                )
+                                raw_b = b""
+                                decode_path = snap.decode_path
+                                new_digest, new_size, new_mtime = (
+                                    snap.sha256,
+                                    snap.size,
+                                    snap.mtime_ns,
+                                )
+                            else:
+                                (
+                                    raw_b,
+                                    new_digest,
+                                    new_size,
+                                    new_mtime,
+                                ) = await _run_in_thread_shielded(
+                                    read_regular_file_bytes, rep.resolved
+                                )
+                                decode_path = rep.resolved
+                        except FileNotFoundError as exc:
+                            _fail_rep_and_requeue_others(group, rep.resolved, "missing", str(exc))
                             continue
-                        rep = group[0][1]
-                        assert rep.sha256 is not None
-                        _stage_ephemeral(rep.sha256, cache_space, vec_f32, unit_count)
-                        for idx, chk in group:
+                        except OSError as exc:
+                            _fail_rep_and_requeue_others(group, rep.resolved, "error", str(exc))
+                            continue
+                        try:
+                            async with self.gpu.inference_slot(
+                                device, with_audio=modality in ("audio", "video")
+                            ) as chosen:
+                                device_used = chosen
+                                out = await _run_in_thread_shielded(
+                                    encode_modality,
+                                    modality,
+                                    decode_path,
+                                    raw_b,
+                                    pool=use_pool,
+                                    device=chosen,
+                                )
+                        except ProtocolError:
+                            raise
+                        except Exception as exc:
+                            _fail_rep_and_requeue_others(group, rep.resolved, "error", str(exc))
+                            continue
+                        if out is None:
+                            if space_id != default_layout_id:
+                                for idx, _ in group:
+                                    failures[idx] = (
+                                        "error",
+                                        f"Custom encoder returned no result for modality "
+                                        f"{modality!r} in space {space_id!r}",
+                                    )
+                            elif modality == "image":
+                                image_queue.append((ext_key, group))
+                            else:
+                                non_image_queue.append((ext_key, group))
+                            continue
+                        if snap is not None:
+                            try:
+                                await _run_in_thread_shielded(snap.verify_unchanged)
+                            except OSError as exc:
+                                _fail_rep_and_requeue_others(group, rep.resolved, "error", str(exc))
+                                continue
+                        vec, units = out
+                        vec_f32 = np.asarray(vec, dtype=np.float32)
+                        if vec_f32.ndim != 1 or int(vec_f32.shape[0]) != spec.dimension:
+                            _fail_rep_and_requeue_others(
+                                group,
+                                rep.resolved,
+                                "error",
+                                f"Vector dim mismatch: expected {spec.dimension}, "
+                                f"got {vec_f32.shape}",
+                            )
+                            continue
+                        unit_count = max(1, len(units))
+                        matched = await _verify_group(
+                            group, rep.resolved, new_digest, new_size, new_mtime
+                        )
+                        if not matched:
+                            continue
+                        _stage_ephemeral(new_digest, cache_space, vec_f32, unit_count)
+                        for idx, chk in matched:
                             results[idx] = (vec_f32, unit_count)
                             if persist:
                                 self._admit()
                                 assert chk.resolved is not None and chk.sha256 is not None
                                 root_path = self.store.resolve_root_for_path(chk.resolved)
+                                p_units = _rebind_units(units, decode_path, chk.resolved)
+                                if not p_units:
+                                    p_units = [
+                                        UnitRecord(
+                                            unit_id=f"{chk.resolved}#{modality}=0",
+                                            kind=modality,
+                                            unit_index=0,
+                                            vector=vec_f32,
+                                        )
+                                    ]
                                 self._commit_indexed_file(
                                     path=chk.resolved,
                                     root_path=root_path,
@@ -2788,111 +3258,37 @@ class MediaIndexer:
                                     kind=modality,
                                     layout_id=space_id,
                                     vec=vec_f32,
-                                    units=units,
+                                    units=p_units,
                                 )
-            else:
-                assert callable(encode_modality)
-                for group in groups:
-                    _, rep = group[0]
-                    assert rep.resolved is not None
-                    try:
-                        if modality in ("audio", "video"):
-                            raw_b = b""
-                        else:
-                            raw_b, new_digest, new_size, new_mtime = read_regular_file_bytes(
-                                rep.resolved
-                            )
-                            for _, c in group:
-                                c.sha256 = new_digest
-                                c.size = new_size
-                                c.mtime_ns = new_mtime
-                    except FileNotFoundError as exc:
-                        for idx, _ in group:
-                            failures[idx] = ("missing", str(exc))
-                        continue
-                    except OSError as exc:
-                        for idx, _ in group:
-                            failures[idx] = ("error", str(exc))
-                        continue
-                    try:
-                        async with self.gpu.inference_slot(
-                            device, with_audio=modality in ("audio", "video")
-                        ) as chosen:
-                            device_used = chosen
-                            out = await _run_in_thread_shielded(
-                                encode_modality,
-                                modality,
-                                rep.resolved,
-                                raw_b,
-                                pool=use_pool,
-                                device=chosen,
-                            )
-                    except ProtocolError:
-                        raise
-                    except Exception as exc:
-                        for idx, _ in group:
-                            failures[idx] = ("error", str(exc))
-                        continue
-                    if out is None:
-                        if modality == "image":
-                            image_queue.append(group)
-                        else:
-                            non_image_queue.append(group)
-                        continue
-                    vec, units = out
-                    vec_f32 = np.asarray(vec, dtype=np.float32)
-                    unit_count = max(1, len(units))
-                    assert rep.sha256 is not None
-                    _stage_ephemeral(rep.sha256, cache_space, vec_f32, unit_count)
-                    for idx, chk in group:
-                        results[idx] = (vec_f32, unit_count)
-                        if persist:
-                            self._admit()
-                            assert chk.resolved is not None and chk.sha256 is not None
-                            root_path = self.store.resolve_root_for_path(chk.resolved)
-                            self._commit_indexed_file(
-                                path=chk.resolved,
-                                root_path=root_path,
-                                raw_bytes=raw_b,
-                                digest=chk.sha256,
-                                size=chk.size,
-                                mtime_ns=chk.mtime_ns,
-                                kind=modality,
-                                layout_id=space_id,
-                                vec=vec_f32,
-                                units=units,
-                            )
+                    finally:
+                        if snap is not None:
+                            snap.close()
 
         # 2) Standard image batch encoding.
         if image_queue:
             img_spec = specs["image"]
-            img_cache_space = self._cache_space_key(img_spec.space_id, "image")
             for start in range(0, len(image_queue), _PATH_ENCODE_BATCH_SIZE):
-                batch_groups = image_queue[start : start + _PATH_ENCODE_BATCH_SIZE]
+                batch_entries = image_queue[start : start + _PATH_ENCODE_BATCH_SIZE]
                 batch_items: list[tuple[str, bytes]] = []
-                active: list[tuple[str, list[tuple[int, _PathCheck]], bytes]] = []
-                for bi, group in enumerate(batch_groups):
+                active: list[
+                    tuple[str, str, list[tuple[int, _PathCheck]], bytes, str, int, int]
+                ] = []
+                for bi, (ext_key, group) in enumerate(batch_entries):
                     _, rep = group[0]
                     assert rep.resolved is not None
                     key = str(bi)
                     try:
-                        raw_b, new_digest, new_size, new_mtime = read_regular_file_bytes(
-                            rep.resolved
+                        raw_b, new_digest, new_size, new_mtime = await _run_in_thread_shielded(
+                            read_regular_file_bytes, rep.resolved
                         )
                     except FileNotFoundError as exc:
-                        for idx, _ in group:
-                            failures[idx] = ("missing", str(exc))
+                        _fail_rep_and_requeue_others(group, rep.resolved, "missing", str(exc))
                         continue
                     except OSError as exc:
-                        for idx, _ in group:
-                            failures[idx] = ("error", str(exc))
+                        _fail_rep_and_requeue_others(group, rep.resolved, "error", str(exc))
                         continue
-                    for _, c in group:
-                        c.sha256 = new_digest
-                        c.size = new_size
-                        c.mtime_ns = new_mtime
                     batch_items.append((key, raw_b))
-                    active.append((key, group, raw_b))
+                    active.append((key, ext_key, group, raw_b, new_digest, new_size, new_mtime))
                 if not batch_items:
                     continue
                 async with self.gpu.inference_slot(device) as chosen:
@@ -2913,20 +3309,36 @@ class MediaIndexer:
                         if persist
                         else [None] * len(batch_items)
                     )
-                for (key, group, raw_b), mv in zip(active, image_mvs, strict=True):
+                for (
+                    key,
+                    ext_key,
+                    group,
+                    raw_b,
+                    new_digest,
+                    new_size,
+                    new_mtime,
+                ), mv in zip(active, image_mvs, strict=True):
+                    _, rep = group[0]
+                    assert rep.resolved is not None
                     if key in enc_errors:
-                        for idx, _ in group:
-                            failures[idx] = ("error", enc_errors[key])
+                        _fail_rep_and_requeue_others(group, rep.resolved, "error", enc_errors[key])
                         continue
                     vec = encoded.get(key)
                     if vec is None:
-                        for idx, _ in group:
-                            failures[idx] = ("error", "Backend returned no vector")
+                        _fail_rep_and_requeue_others(
+                            group, rep.resolved, "error", "Backend returned no vector"
+                        )
                         continue
                     vec_f32 = np.asarray(vec, dtype=np.float32)
-                    rep = group[0][1]
-                    assert rep.sha256 is not None
-                    _stage_ephemeral(rep.sha256, img_cache_space, vec_f32, 1)
+                    matched = await _verify_group(
+                        group, rep.resolved, new_digest, new_size, new_mtime
+                    )
+                    if not matched:
+                        continue
+                    img_cache_space = self._cache_space_key(
+                        img_spec.space_id, "image", pool=use_pool, extraction_key=ext_key
+                    )
+                    _stage_ephemeral(new_digest, img_cache_space, vec_f32, 1)
                     ocr_unit = (
                         await _run_in_thread_shielded(
                             extract_image_ocr_unit, raw_b, options=self.document_options
@@ -2934,7 +3346,7 @@ class MediaIndexer:
                         if persist
                         else None
                     )
-                    for idx, chk in group:
+                    for idx, chk in matched:
                         results[idx] = (vec_f32, 1)
                         if persist:
                             self._admit()
@@ -2969,88 +3381,115 @@ class MediaIndexer:
                             )
 
         # 3) Standard non-image modalities (pdf, document, audio, video).
-        for group in non_image_queue:
+        for ext_key, group in non_image_queue:
             _, rep = group[0]
             assert rep.resolved is not None and rep.modality is not None
             modality = rep.modality
             spec = specs[modality]
-            cache_space = self._cache_space_key(spec.space_id, modality)
+            cache_space = self._cache_space_key(
+                spec.space_id, modality, pool=use_pool, extraction_key=ext_key
+            )
+            snap = None
             try:
-                if modality in ("audio", "video"):
-                    raw_b = b""
-                else:
-                    raw_b, new_digest, new_size, new_mtime = read_regular_file_bytes(rep.resolved)
-                    for _, c in group:
-                        c.sha256 = new_digest
-                        c.size = new_size
-                        c.mtime_ns = new_mtime
-            except FileNotFoundError as exc:
-                for idx, _ in group:
-                    failures[idx] = ("missing", str(exc))
-                continue
-            except OSError as exc:
-                for idx, _ in group:
-                    failures[idx] = ("error", str(exc))
-                continue
+                try:
+                    if modality in ("audio", "video"):
+                        snap = await _run_in_thread_shielded(
+                            _create_stable_media_snapshot, rep.resolved
+                        )
+                        raw_b = b""
+                        decode_target = snap.decode_path
+                        new_digest, new_size, new_mtime = snap.sha256, snap.size, snap.mtime_ns
+                    else:
+                        raw_b, new_digest, new_size, new_mtime = await _run_in_thread_shielded(
+                            read_regular_file_bytes, rep.resolved
+                        )
+                        decode_target = rep.resolved
+                except FileNotFoundError as exc:
+                    _fail_rep_and_requeue_others(group, rep.resolved, "missing", str(exc))
+                    continue
+                except OSError as exc:
+                    _fail_rep_and_requeue_others(group, rep.resolved, "error", str(exc))
+                    continue
 
-            root_path = self.store.resolve_root_for_path(rep.resolved)
-            try:
-                async with self.gpu.inference_slot(
-                    device, with_audio=modality in ("audio", "video")
-                ) as chosen:
-                    device_used = chosen
-                    file_vec, unit_records = await self._build_non_image_units(
-                        path=rep.resolved,
-                        root_str=root_path,
-                        kind=modality,
-                        raw_bytes=raw_b,
-                        use_pool=use_pool,
-                        device_used=chosen,
-                        deepseek_ocr=False,
-                    )
-            except ProtocolError:
-                raise
-            except Exception as exc:
-                for idx, _ in group:
-                    failures[idx] = ("error", str(exc))
-                continue
+                root_path = self.store.resolve_root_for_path(rep.resolved)
+                try:
+                    async with self.gpu.inference_slot(
+                        device, with_audio=modality in ("audio", "video")
+                    ) as chosen:
+                        device_used = chosen
+                        file_vec, unit_records = await self._build_non_image_units(
+                            path=rep.resolved,
+                            root_str=root_path,
+                            kind=modality,
+                            raw_bytes=raw_b,
+                            use_pool=use_pool,
+                            device_used=chosen,
+                            deepseek_ocr=False,
+                            decode_path=decode_target,
+                            strict_decode=True,
+                        )
+                except ProtocolError:
+                    raise
+                except Exception as exc:
+                    _fail_rep_and_requeue_others(group, rep.resolved, "error", str(exc))
+                    continue
 
-            vec_f32 = np.asarray(file_vec, dtype=np.float32)
-            unit_count = max(1, len(unit_records))
-            assert rep.sha256 is not None
-            _stage_ephemeral(rep.sha256, cache_space, vec_f32, unit_count)
-            for idx, chk in group:
-                results[idx] = (vec_f32, unit_count)
-                if persist:
-                    self._admit()
-                    assert chk.resolved is not None and chk.sha256 is not None
-                    p_root = self.store.resolve_root_for_path(chk.resolved)
-                    p_units = (
-                        unit_records
-                        if chk.resolved == rep.resolved
-                        else [
-                            replace(
-                                u,
-                                unit_id=u.unit_id.replace(str(rep.resolved), str(chk.resolved), 1),
-                            )
-                            for u in unit_records
-                        ]
-                    )
-                    self._commit_indexed_file(
-                        path=chk.resolved,
-                        root_path=p_root,
-                        raw_bytes=raw_b,
-                        digest=chk.sha256,
-                        size=chk.size,
-                        mtime_ns=chk.mtime_ns,
-                        kind=modality,
-                        layout_id=spec.space_id,
-                        vec=vec_f32,
-                        units=p_units,
-                    )
+                if snap is not None:
+                    try:
+                        await _run_in_thread_shielded(snap.verify_unchanged)
+                    except OSError as exc:
+                        _fail_rep_and_requeue_others(group, rep.resolved, "error", str(exc))
+                        continue
+
+                vec_f32 = np.asarray(file_vec, dtype=np.float32)
+                unit_count = max(1, len(unit_records))
+                matched = await _verify_group(group, rep.resolved, new_digest, new_size, new_mtime)
+                if not matched:
+                    continue
+                _stage_ephemeral(new_digest, cache_space, vec_f32, unit_count)
+                for idx, chk in matched:
+                    results[idx] = (vec_f32, unit_count)
+                    if persist:
+                        self._admit()
+                        assert chk.resolved is not None and chk.sha256 is not None
+                        p_root = self.store.resolve_root_for_path(chk.resolved)
+                        p_units = _rebind_units(unit_records, rep.resolved, chk.resolved)
+                        self._commit_indexed_file(
+                            path=chk.resolved,
+                            root_path=p_root,
+                            raw_bytes=raw_b,
+                            digest=chk.sha256,
+                            size=chk.size,
+                            mtime_ns=chk.mtime_ns,
+                            kind=modality,
+                            layout_id=spec.space_id,
+                            vec=vec_f32,
+                            units=p_units,
+                        )
+            finally:
+                if snap is not None:
+                    snap.close()
 
         if ephemeral_to_store:
             self.store.put_ephemeral_vectors(ephemeral_to_store)
+
+        if retry_checks:
+            if _retry_depth < 1:
+                retry_res, retry_fail, retry_dev = await self._encode_path_checks(
+                    retry_checks,
+                    specs=specs,
+                    use_pool=use_pool,
+                    device=device,
+                    persist=persist,
+                    _retry_depth=_retry_depth + 1,
+                )
+                results.update(retry_res)
+                failures.update(retry_fail)
+                if retry_dev == "gpu":
+                    device_used = "gpu"
+            else:
+                for idx, _ in retry_checks:
+                    failures[idx] = ("error", "File changed during encoding")
 
         return results, failures, device_used
 
@@ -3094,15 +3533,46 @@ class MediaIndexer:
             persist=persist,
         )
 
+        running_json_bytes = 0
         if not binary:
-            # Lower-bound pre-check before allocating giant Python float lists for inline JSON.
-            lower_bound_bytes = sum(int(vec.size) * 4 for vec, _ in encoded_map.values())
-            if lower_bound_bytes > max_json_bytes:
+            # Conservative envelope + float text pre-check before allocating Python float lists.
+            base_envelope_bytes = (
+                len(
+                    json.dumps(
+                        {
+                            "protocol_version": PROTOCOL_VERSION_V2,
+                            "ok": True,
+                            "device_used": device_used,
+                            "items": [],
+                            "binary_streams": [],
+                            "total_binary_bytes": 0,
+                        },
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                )
+                + 1
+            )
+            min_meta_bytes = sum(110 + len(chk.raw.encode("utf-8")) for chk in checks)
+            min_vec_bytes = sum(int(vec.size) * 4 for vec, _ in encoded_map.values())
+            if base_envelope_bytes + min_meta_bytes + min_vec_bytes > max_json_bytes:
                 raise ProtocolError(
                     "response_too_large",
                     f"Inline JSON vector response would exceed {max_json_bytes} bytes; "
                     're-run with "binary": true to stream raw float32 vectors.',
                 )
+            running_json_bytes = base_envelope_bytes
+
+        def _append_inline_item(item_obj: dict[str, Any]) -> None:
+            nonlocal running_json_bytes
+            item_bytes = len(json.dumps(item_obj, separators=(",", ":")).encode("utf-8"))
+            running_json_bytes += item_bytes + (1 if items else 0)
+            if running_json_bytes > max_json_bytes:
+                raise ProtocolError(
+                    "response_too_large",
+                    f"Inline JSON vector response exceeded {max_json_bytes} bytes; "
+                    're-run with "binary": true to stream raw float32 vectors.',
+                )
+            items.append(item_obj)
 
         builder = BinaryStreamBuilder() if binary else None
         items: list[dict[str, Any]] = []
@@ -3120,43 +3590,50 @@ class MediaIndexer:
                     "vector_offset": None,
                     "error": chk.error or "Failed to inspect path",
                 }
-                items.append(item)
+                if binary:
+                    items.append(item)
+                else:
+                    _append_inline_item(item)
                 continue
 
             assert chk.modality is not None
             spec = specs[chk.modality]
             if idx in unchanged_indices:
-                items.append(
-                    {
-                        "path": chk.raw,
-                        "status": "unchanged",
-                        "modality": chk.modality,
-                        "space_id": spec.space_id,
-                        "sha256": chk.sha256,
-                        "dim": spec.dimension,
-                        "unit_count": 0,
-                        "stream_id": None,
-                        "vector_offset": None,
-                    }
-                )
+                unchanged_item = {
+                    "path": chk.raw,
+                    "status": "unchanged",
+                    "modality": chk.modality,
+                    "space_id": spec.space_id,
+                    "sha256": chk.sha256,
+                    "dim": spec.dimension,
+                    "unit_count": 0,
+                    "stream_id": None,
+                    "vector_offset": None,
+                }
+                if binary:
+                    items.append(unchanged_item)
+                else:
+                    _append_inline_item(unchanged_item)
                 continue
 
             if idx in encode_failures:
                 err_status, err_msg = encode_failures[idx]
-                items.append(
-                    {
-                        "path": chk.raw,
-                        "status": err_status,
-                        "modality": chk.modality,
-                        "space_id": spec.space_id,
-                        "sha256": chk.sha256,
-                        "dim": spec.dimension,
-                        "unit_count": 0,
-                        "stream_id": None,
-                        "vector_offset": None,
-                        "error": err_msg,
-                    }
-                )
+                err_item = {
+                    "path": chk.raw,
+                    "status": err_status,
+                    "modality": chk.modality,
+                    "space_id": spec.space_id,
+                    "sha256": chk.sha256,
+                    "dim": spec.dimension,
+                    "unit_count": 0,
+                    "stream_id": None,
+                    "vector_offset": None,
+                    "error": err_msg,
+                }
+                if binary:
+                    items.append(err_item)
+                else:
+                    _append_inline_item(err_item)
                 continue
 
             vec, unit_count = encoded_map[idx]
@@ -3179,7 +3656,13 @@ class MediaIndexer:
                     }
                 )
             else:
-                items.append(
+                if running_json_bytes + int(vec.size) * 4 > max_json_bytes:
+                    raise ProtocolError(
+                        "response_too_large",
+                        f"Inline JSON vector response would exceed {max_json_bytes} bytes; "
+                        're-run with "binary": true to stream raw float32 vectors.',
+                    )
+                _append_inline_item(
                     {
                         "path": chk.raw,
                         "status": "ok",
@@ -3440,6 +3923,8 @@ class MediaIndexer:
 
         # Collect per-file units: (check, list[UnitRecord | UnitVectorRow]).
         extracted_files: list[tuple[_PathCheck, list[UnitRecord | UnitVectorRow]]] = []
+        raw_image_bytes: dict[Path, bytes] = {}
+        default_layout_id = self.backend.layout_space_id(use_pool)
         localize_image_fn = getattr(self.backend, "localize_image", None)
         encode_modality_fn = getattr(self.backend, "encode_modality", None)
 
@@ -3455,60 +3940,56 @@ class MediaIndexer:
                 pipeline_sig=pipeline_sig,
             )
             if stored_units:
+                if (
+                    modality == "image"
+                    and callable(localize_image_fn)
+                    and chk.resolved not in raw_image_bytes
+                    and any(u.box is None for u in stored_units)
+                ):
+                    try:
+                        img_raw, cur_digest, _, _ = await _run_in_thread_shielded(
+                            read_regular_file_bytes, chk.resolved
+                        )
+                        if cur_digest == chk.sha256:
+                            raw_image_bytes[chk.resolved] = img_raw
+                    except OSError:
+                        pass
                 extracted_files.append((chk, list(stored_units)))
                 continue
 
+            snap: _MediaSnapshot | None = None
             try:
-                if modality in ("audio", "video"):
-                    raw_b = b""
-                else:
-                    raw_b, new_digest, new_size, new_mtime = read_regular_file_bytes(chk.resolved)
-                    chk.sha256 = new_digest
-                    chk.size = new_size
-                    chk.mtime_ns = new_mtime
-            except FileNotFoundError as exc:
-                statuses.append(
-                    {
-                        "path": chk.raw,
-                        "modality": modality,
-                        "space_id": spec.space_id,
-                        "status": "missing",
-                        "sha256": chk.sha256,
-                        "error": str(exc),
-                    }
-                )
-                continue
-            except OSError as exc:
-                statuses.append(
-                    {
-                        "path": chk.raw,
-                        "modality": modality,
-                        "space_id": spec.space_id,
-                        "status": "error",
-                        "sha256": chk.sha256,
-                        "error": str(exc),
-                    }
-                )
-                continue
-
-            custom_handled = False
-            if callable(encode_modality_fn):
                 try:
-                    async with self.gpu.inference_slot(
-                        device, with_audio=modality in ("audio", "video")
-                    ) as chosen:
-                        device_used = chosen
-                        custom_out = await _run_in_thread_shielded(
-                            encode_modality_fn,
-                            modality,
-                            chk.resolved,
-                            raw_b,
-                            pool=use_pool,
-                            device=chosen,
+                    if modality in ("audio", "video"):
+                        snap = await _run_in_thread_shielded(
+                            _create_stable_media_snapshot, chk.resolved
                         )
-                except ProtocolError:
-                    raise
-                except Exception as exc:
+                        raw_b = b""
+                        decode_target = snap.decode_path
+                        chk.sha256 = snap.sha256
+                        chk.size = snap.size
+                        chk.mtime_ns = snap.mtime_ns
+                    else:
+                        raw_b, new_digest, new_size, new_mtime = await _run_in_thread_shielded(
+                            read_regular_file_bytes, chk.resolved
+                        )
+                        decode_target = chk.resolved
+                        chk.sha256 = new_digest
+                        chk.size = new_size
+                        chk.mtime_ns = new_mtime
+                except FileNotFoundError as exc:
+                    statuses.append(
+                        {
+                            "path": chk.raw,
+                            "modality": modality,
+                            "space_id": spec.space_id,
+                            "status": "missing",
+                            "sha256": chk.sha256,
+                            "error": str(exc),
+                        }
+                    )
+                    continue
+                except OSError as exc:
                     statuses.append(
                         {
                             "path": chk.raw,
@@ -3520,16 +4001,150 @@ class MediaIndexer:
                         }
                     )
                     continue
-                if custom_out is not None:
-                    file_vec, custom_units = custom_out
-                    units_list = list(custom_units) or [
-                        UnitRecord(
-                            unit_id=f"{chk.resolved}#{modality}=0",
-                            kind=modality,
-                            unit_index=0,
-                            vector=np.asarray(file_vec, dtype=np.float32),
+
+                custom_handled = False
+                if callable(encode_modality_fn):
+                    try:
+                        async with self.gpu.inference_slot(
+                            device, with_audio=modality in ("audio", "video")
+                        ) as chosen:
+                            device_used = chosen
+                            custom_out = await _run_in_thread_shielded(
+                                encode_modality_fn,
+                                modality,
+                                decode_target,
+                                raw_b,
+                                pool=use_pool,
+                                device=chosen,
+                            )
+                    except ProtocolError:
+                        raise
+                    except Exception as exc:
+                        statuses.append(
+                            {
+                                "path": chk.raw,
+                                "modality": modality,
+                                "space_id": spec.space_id,
+                                "status": "error",
+                                "sha256": chk.sha256,
+                                "error": str(exc),
+                            }
                         )
-                    ]
+                        continue
+                    if custom_out is not None:
+                        if snap is not None:
+                            try:
+                                await _run_in_thread_shielded(snap.verify_unchanged)
+                            except OSError as exc:
+                                statuses.append(
+                                    {
+                                        "path": chk.raw,
+                                        "modality": modality,
+                                        "space_id": spec.space_id,
+                                        "status": "error",
+                                        "sha256": chk.sha256,
+                                        "error": str(exc),
+                                    }
+                                )
+                                continue
+                        file_vec, custom_units = custom_out
+                        rebound = _rebind_units(custom_units, decode_target, chk.resolved)
+                        units_list = rebound or [
+                            UnitRecord(
+                                unit_id=f"{chk.resolved}#{modality}=0",
+                                kind=modality,
+                                unit_index=0,
+                                vector=np.asarray(file_vec, dtype=np.float32),
+                            )
+                        ]
+                        if persist:
+                            self._admit()
+                            root_path = self.store.resolve_root_for_path(chk.resolved)
+                            self._commit_indexed_file(
+                                path=chk.resolved,
+                                root_path=root_path,
+                                raw_bytes=raw_b,
+                                digest=chk.sha256,
+                                size=chk.size,
+                                mtime_ns=chk.mtime_ns,
+                                kind=modality,
+                                layout_id=spec.space_id,
+                                vec=np.asarray(file_vec, dtype=np.float32),
+                                units=units_list,
+                            )
+                        extracted_files.append((chk, list(units_list)))
+                        custom_handled = True
+
+                if custom_handled:
+                    continue
+
+                if spec.space_id != default_layout_id:
+                    statuses.append(
+                        {
+                            "path": chk.raw,
+                            "modality": modality,
+                            "space_id": spec.space_id,
+                            "status": "error",
+                            "sha256": chk.sha256,
+                            "error": (
+                                f"Custom encoder returned no result for modality {modality!r} "
+                                f"in space {spec.space_id!r}"
+                            ),
+                        }
+                    )
+                    continue
+
+                if modality == "image":
+                    try:
+                        async with self.gpu.inference_slot(device) as chosen:
+                            device_used = chosen
+                            encoded, enc_errors = await _run_in_thread_shielded(
+                                self.backend.encode_image_bytes,
+                                [(chk.raw, raw_b)],
+                                pool=use_pool,
+                                device=chosen,
+                            )
+                            if chk.raw in enc_errors or chk.raw not in encoded:
+                                raise RuntimeError(
+                                    enc_errors.get(chk.raw, "Failed to encode image")
+                                )
+                            vec = encoded[chk.raw]
+                            mv_list = await _run_in_thread_shielded(
+                                _image_multi_vectors, self.backend, [raw_b], chosen
+                            )
+                            ocr_unit = await _run_in_thread_shielded(
+                                extract_image_ocr_unit, raw_b, options=self.document_options
+                            )
+                    except ProtocolError:
+                        raise
+                    except Exception as exc:
+                        statuses.append(
+                            {
+                                "path": chk.raw,
+                                "modality": modality,
+                                "space_id": spec.space_id,
+                                "status": "error",
+                                "sha256": chk.sha256,
+                                "error": str(exc),
+                            }
+                        )
+                        continue
+
+                    # Persist only query-independent provenance (OCR box); dynamic query
+                    # localization boxes are computed per search query below.
+                    img_unit = UnitRecord(
+                        unit_id=f"{chk.resolved}#image=0",
+                        kind="image",
+                        unit_index=0,
+                        box=ocr_unit.box,
+                        char_start=ocr_unit.char_start,
+                        char_end=ocr_unit.char_end,
+                        text=ocr_unit.text,
+                        vector=vec,
+                        multi_vector=mv_list[0],
+                    )
+                    if ocr_unit.box is None and callable(localize_image_fn):
+                        raw_image_bytes[chk.resolved] = raw_b
                     if persist:
                         self._admit()
                         root_path = self.store.resolve_root_for_path(chk.resolved)
@@ -3540,128 +4155,77 @@ class MediaIndexer:
                             digest=chk.sha256,
                             size=chk.size,
                             mtime_ns=chk.mtime_ns,
+                            kind="image",
+                            layout_id=spec.space_id,
+                            vec=vec,
+                            units=[img_unit],
+                        )
+                    extracted_files.append((chk, [img_unit]))
+                else:
+                    root_path = self.store.resolve_root_for_path(chk.resolved)
+                    try:
+                        async with self.gpu.inference_slot(
+                            device, with_audio=modality in ("audio", "video")
+                        ) as chosen:
+                            device_used = chosen
+                            file_vec, unit_records = await self._build_non_image_units(
+                                path=chk.resolved,
+                                root_str=root_path,
+                                kind=modality,
+                                raw_bytes=raw_b,
+                                use_pool=use_pool,
+                                device_used=chosen,
+                                deepseek_ocr=False,
+                                decode_path=decode_target,
+                                strict_decode=True,
+                            )
+                    except ProtocolError:
+                        raise
+                    except Exception as exc:
+                        statuses.append(
+                            {
+                                "path": chk.raw,
+                                "modality": modality,
+                                "space_id": spec.space_id,
+                                "status": "error",
+                                "sha256": chk.sha256,
+                                "error": str(exc),
+                            }
+                        )
+                        continue
+                    if snap is not None:
+                        try:
+                            await _run_in_thread_shielded(snap.verify_unchanged)
+                        except OSError as exc:
+                            statuses.append(
+                                {
+                                    "path": chk.raw,
+                                    "modality": modality,
+                                    "space_id": spec.space_id,
+                                    "status": "error",
+                                    "sha256": chk.sha256,
+                                    "error": str(exc),
+                                }
+                            )
+                            continue
+                    if persist:
+                        self._admit()
+                        self._commit_indexed_file(
+                            path=chk.resolved,
+                            root_path=root_path,
+                            raw_bytes=raw_b,
+                            digest=chk.sha256,
+                            size=chk.size,
+                            mtime_ns=chk.mtime_ns,
                             kind=modality,
                             layout_id=spec.space_id,
-                            vec=np.asarray(file_vec, dtype=np.float32),
-                            units=units_list,
+                            vec=file_vec,
+                            units=unit_records,
                         )
-                    extracted_files.append((chk, list(units_list)))
-                    custom_handled = True
-
-            if custom_handled:
-                continue
-
-            if modality == "image":
-                try:
-                    async with self.gpu.inference_slot(device) as chosen:
-                        device_used = chosen
-                        encoded, enc_errors = await _run_in_thread_shielded(
-                            self.backend.encode_image_bytes,
-                            [(chk.raw, raw_b)],
-                            pool=use_pool,
-                            device=chosen,
-                        )
-                        if chk.raw in enc_errors or chk.raw not in encoded:
-                            raise RuntimeError(enc_errors.get(chk.raw, "Failed to encode image"))
-                        vec = encoded[chk.raw]
-                        mv_list = await _run_in_thread_shielded(
-                            _image_multi_vectors, self.backend, [raw_b], chosen
-                        )
-                        ocr_unit = await _run_in_thread_shielded(
-                            extract_image_ocr_unit, raw_b, options=self.document_options
-                        )
-                        box = ocr_unit.box
-                        if box is None and callable(localize_image_fn):
-                            box = await _run_in_thread_shielded(
-                                localize_image_fn, raw_b, query, device=chosen
-                            )
-                except ProtocolError:
-                    raise
-                except Exception as exc:
-                    statuses.append(
-                        {
-                            "path": chk.raw,
-                            "modality": modality,
-                            "space_id": spec.space_id,
-                            "status": "error",
-                            "sha256": chk.sha256,
-                            "error": str(exc),
-                        }
-                    )
-                    continue
-
-                img_unit = UnitRecord(
-                    unit_id=f"{chk.resolved}#image=0",
-                    kind="image",
-                    unit_index=0,
-                    box=box,
-                    char_start=ocr_unit.char_start,
-                    char_end=ocr_unit.char_end,
-                    text=ocr_unit.text,
-                    vector=vec,
-                    multi_vector=mv_list[0],
-                )
-                if persist:
-                    self._admit()
-                    root_path = self.store.resolve_root_for_path(chk.resolved)
-                    self._commit_indexed_file(
-                        path=chk.resolved,
-                        root_path=root_path,
-                        raw_bytes=raw_b,
-                        digest=chk.sha256,
-                        size=chk.size,
-                        mtime_ns=chk.mtime_ns,
-                        kind="image",
-                        layout_id=spec.space_id,
-                        vec=vec,
-                        units=[img_unit],
-                    )
-                extracted_files.append((chk, [img_unit]))
-            else:
-                root_path = self.store.resolve_root_for_path(chk.resolved)
-                try:
-                    async with self.gpu.inference_slot(
-                        device, with_audio=modality in ("audio", "video")
-                    ) as chosen:
-                        device_used = chosen
-                        file_vec, unit_records = await self._build_non_image_units(
-                            path=chk.resolved,
-                            root_str=root_path,
-                            kind=modality,
-                            raw_bytes=raw_b,
-                            use_pool=use_pool,
-                            device_used=chosen,
-                            deepseek_ocr=False,
-                        )
-                except ProtocolError:
-                    raise
-                except Exception as exc:
-                    statuses.append(
-                        {
-                            "path": chk.raw,
-                            "modality": modality,
-                            "space_id": spec.space_id,
-                            "status": "error",
-                            "sha256": chk.sha256,
-                            "error": str(exc),
-                        }
-                    )
-                    continue
-                if persist:
-                    self._admit()
-                    self._commit_indexed_file(
-                        path=chk.resolved,
-                        root_path=root_path,
-                        raw_bytes=raw_b,
-                        digest=chk.sha256,
-                        size=chk.size,
-                        mtime_ns=chk.mtime_ns,
-                        kind=modality,
-                        layout_id=spec.space_id,
-                        vec=file_vec,
-                        units=unit_records,
-                    )
-                extracted_files.append((chk, list(unit_records)))
+                    extracted_files.append((chk, list(unit_records)))
+            finally:
+                if snap is not None:
+                    snap.close()
 
         if not extracted_files:
             return {
@@ -3685,6 +4249,7 @@ class MediaIndexer:
         )
         encode_query_tokens = getattr(self.backend, "encode_query_tokens", None)
         encode_weighted = getattr(self.backend, "encode_query_with_weights", None)
+        dynamic_image_boxes: dict[Path, tuple[float, float, float, float] | None] = {}
 
         async with self.gpu.inference_slot(device) as chosen:
             device_used = chosen
@@ -3707,6 +4272,11 @@ class MediaIndexer:
                     await _run_in_thread_shielded(encode_query_tokens, query, device=chosen),
                     None,
                 )
+            if callable(localize_image_fn):
+                for img_path, img_raw in raw_image_bytes.items():
+                    dynamic_image_boxes[img_path] = await _run_in_thread_shielded(
+                        localize_image_fn, img_raw, query, device=chosen
+                    )
         q_vec = q_mat[0]
 
         hits: list[V2SearchHit] = []
@@ -3763,6 +4333,7 @@ class MediaIndexer:
                     if u.start_sec is not None and u.end_sec is not None
                     else None
                 )
+                hit_box = u.box if u.box is not None else dynamic_image_boxes.get(chk.resolved)
                 hits.append(
                     V2SearchHit(
                         path=chk.raw,
@@ -3771,7 +4342,7 @@ class MediaIndexer:
                         sha256=chk.sha256,
                         score=rounded_score,
                         page=u.page,
-                        box=u.box,
+                        box=hit_box,
                         time_range=time_range,
                         snippet=snippet,
                     )

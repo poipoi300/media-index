@@ -1578,7 +1578,7 @@ class MediaIndexStore:
         expected_sha256: str,
         pipeline_sig: str = "",
     ) -> tuple[np.ndarray, int] | None:
-        """Return ``(vector, unit_count)`` for an indexed file if its stored sha256 matches."""
+        """Return ``(vector, unit_count)`` for an indexed file with matching stored units."""
         row = self._conn.execute(
             """
             SELECT vector_blob
@@ -1590,10 +1590,17 @@ class MediaIndexStore:
         if row is None:
             return None
         cnt_row = self._conn.execute(
-            "SELECT COUNT(*) AS n FROM units WHERE path = ? AND source_sha256 = ?",
-            (path, expected_sha256),
+            """
+            SELECT COUNT(*) AS n
+            FROM units u
+            JOIN unit_vectors uv ON uv.unit_id = u.unit_id
+            WHERE u.path = ? AND u.source_sha256 = ? AND uv.layout_space_id = ?
+            """,
+            (path, expected_sha256, layout_space_id),
         ).fetchone()
-        unit_count = int(cnt_row["n"]) if cnt_row is not None and int(cnt_row["n"]) > 0 else 1
+        unit_count = int(cnt_row["n"]) if cnt_row is not None else 0
+        if unit_count <= 0:
+            return None
         vec = np.frombuffer(row["vector_blob"], dtype=np.float32).copy()
         return vec, unit_count
 

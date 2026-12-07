@@ -308,6 +308,7 @@ __all__ = [
     "create_backend",
     "hash_regular_file_sha256",
     "open_directory_fd",
+    "open_regular_file_fd",
     "read_regular_file_bytes",
     "transformers_available",
 ]
@@ -336,6 +337,82 @@ def open_directory_fd(root: Path) -> int:
     return cur_fd
 
 
+def open_regular_file_fd(
+    path: Path,
+    *,
+    root_fd: int | None = None,
+    relative_path: Path | None = None,
+) -> int:
+    """Safely open a regular file descriptor without following symlinks or blocking on FIFOs.
+
+    In anchored mode (``root_fd`` and ``relative_path``), rejects absolute or unnormalized
+    relative paths and traverses every component relative to ``root_fd`` with
+    ``O_DIRECTORY | O_NOFOLLOW``. In unanchored mode, walks ancestor directories with
+    ``O_DIRECTORY | O_NOFOLLOW`` so ancestor symlinks are never followed.
+    """
+    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+
+    if (root_fd is None) != (relative_path is None):
+        raise OSError("root_fd and relative_path must be supplied together")
+
+    if root_fd is not None and relative_path is not None:
+        if relative_path.is_absolute():
+            raise OSError(f"Relative path must not be absolute: {relative_path}")
+        parts = relative_path.parts
+        if not parts or any(p in ("", ".", "..") or "/" in p or "\\" in p for p in parts):
+            raise OSError(f"Invalid relative path: {relative_path}")
+        if hasattr(os, "O_DIRECTORY"):
+            cur_fd = root_fd
+            owns_cur = False
+            try:
+                for part in parts[:-1]:
+                    next_fd = os.open(part, dir_flags | nofollow, dir_fd=cur_fd)
+                    if owns_cur:
+                        os.close(cur_fd)
+                    cur_fd = next_fd
+                    owns_cur = True
+                fd = os.open(parts[-1], open_flags | nofollow | nonblock, dir_fd=cur_fd)
+            finally:
+                if owns_cur:
+                    os.close(cur_fd)
+        else:
+            fd = os.open(str(path), open_flags | nofollow | nonblock)
+    elif hasattr(os, "O_DIRECTORY"):
+        if path.is_absolute():
+            name = path.name
+            if not name or name in (".", ".."):
+                raise OSError(f"Invalid file path: {path}")
+            parent_fd = open_directory_fd(path.parent)
+            try:
+                fd = os.open(name, open_flags | nofollow | nonblock, dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
+        else:
+            parts = path.parts
+            if not parts or any(p in ("", ".", "..") for p in parts):
+                raise OSError(f"Invalid relative file path: {path}")
+            cwd_fd = os.open(".", dir_flags)
+            try:
+                fd = open_regular_file_fd(path, root_fd=cwd_fd, relative_path=path)
+            finally:
+                os.close(cwd_fd)
+            return fd
+    else:
+        fd = os.open(str(path), open_flags | nofollow | nonblock)
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Not a regular file: {path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def read_regular_file_bytes(
     path: Path,
     *,
@@ -351,29 +428,7 @@ def read_regular_file_bytes(
     containment. When only ``contained_under`` is supplied, opens the root via
     ``open_directory_fd`` and traverses relative components with ``O_NOFOLLOW``.
     """
-    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    nonblock = getattr(os, "O_NONBLOCK", 0)
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-
-    if root_fd is not None and relative_path is not None and hasattr(os, "O_DIRECTORY"):
-        parts = relative_path.parts
-        if not parts or any(p in ("", ".", "..") for p in parts):
-            raise OSError(f"Invalid relative path: {relative_path}")
-        cur_fd = root_fd
-        owns_cur = False
-        try:
-            for part in parts[:-1]:
-                next_fd = os.open(part, dir_flags | nofollow, dir_fd=cur_fd)
-                if owns_cur:
-                    os.close(cur_fd)
-                cur_fd = next_fd
-                owns_cur = True
-            fd = os.open(parts[-1], open_flags | nofollow | nonblock, dir_fd=cur_fd)
-        finally:
-            if owns_cur:
-                os.close(cur_fd)
-    elif contained_under is not None and hasattr(os, "O_DIRECTORY"):
+    if root_fd is None and contained_under is not None and hasattr(os, "O_DIRECTORY"):
         root = contained_under.expanduser().resolve()
         rel = path.relative_to(root)
         opened_root_fd = open_directory_fd(root)
@@ -385,13 +440,10 @@ def read_regular_file_bytes(
             )
         finally:
             os.close(opened_root_fd)
-    else:
-        fd = os.open(str(path), open_flags | nofollow | nonblock)
 
+    fd = open_regular_file_fd(path, root_fd=root_fd, relative_path=relative_path)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(f"Not a regular file: {path}")
         with os.fdopen(fd, "rb", closefd=False) as fh:
             raw = fh.read()
     finally:
@@ -410,38 +462,13 @@ def hash_regular_file_sha256(
 ) -> tuple[str, int, int]:
     """Stream-compute SHA-256 of a regular file without following symlinks or buffering it whole.
 
-    Returns ``(sha256_hex, size_bytes, mtime_ns)``. Safe against symlink swaps and FIFO
-    blocks via ``O_NOFOLLOW | O_NONBLOCK`` and ``fstat`` regular-file validation.
+    Returns ``(sha256_hex, size_bytes, mtime_ns)``. Safe against ancestor/leaf symlink swaps
+    and FIFO blocks via component-wise ``O_DIRECTORY | O_NOFOLLOW`` + ``O_NONBLOCK`` and
+    ``fstat`` regular-file validation.
     """
-    open_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    nonblock = getattr(os, "O_NONBLOCK", 0)
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
-
-    if root_fd is not None and relative_path is not None and hasattr(os, "O_DIRECTORY"):
-        parts = relative_path.parts
-        if not parts or any(p in ("", ".", "..") for p in parts):
-            raise OSError(f"Invalid relative path: {relative_path}")
-        cur_fd = root_fd
-        owns_cur = False
-        try:
-            for part in parts[:-1]:
-                next_fd = os.open(part, dir_flags | nofollow, dir_fd=cur_fd)
-                if owns_cur:
-                    os.close(cur_fd)
-                cur_fd = next_fd
-                owns_cur = True
-            fd = os.open(parts[-1], open_flags | nofollow | nonblock, dir_fd=cur_fd)
-        finally:
-            if owns_cur:
-                os.close(cur_fd)
-    else:
-        fd = os.open(str(path), open_flags | nofollow | nonblock)
-
+    fd = open_regular_file_fd(path, root_fd=root_fd, relative_path=relative_path)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(f"Not a regular file: {path}")
         hasher = hashlib.sha256()
         total = 0
         with os.fdopen(fd, "rb", closefd=False) as fh:

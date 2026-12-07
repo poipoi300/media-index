@@ -338,8 +338,8 @@ Request:
 Parameters:
 - `paths` (`list[string]`, required): Candidate files to search.
 - `query` (`string`, required): Search query text.
-- `top_k` (`int`, default `50`): Maximum number of ranked hits returned (clamped to `[1, 1000]`).
-- `min_score` (`float | null`, default `null`): Optional minimum `[0.0, 1.0]` score threshold.
+- `top_k` (`int >= 0`, default `50`): Maximum number of ranked hits returned (clamped to `[1, 1000]`).
+- `min_score` (`float | null`, default `null`): Optional minimum score threshold in `[0.0, 1.0]` (out-of-range values fail with `invalid_request`).
 - `device` (`"auto" | "cpu" | "gpu"`, default `"auto"`).
 - `pool` (`"mean" | "max"`, default daemon pool).
 - `modalities` (`list[string] | null`, default `null`): Optional allowlist subset of

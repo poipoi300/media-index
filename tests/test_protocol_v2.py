@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import hashlib
 import json
 import os
 import tempfile
 import wave
+import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -16,12 +18,18 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from media_index.backend import StubImageBackend
+import media_index.indexer as indexer_mod
+from media_index.backend import (
+    StubImageBackend,
+    hash_regular_file_sha256,
+    open_directory_fd,
+)
 from media_index.client import (
     AsyncMediaIndexClient,
     BinaryVectorResponse,
     MediaIndexClient,
     MediaIndexClientError,
+    _prepare_binary_buffers,
 )
 from media_index.gpu_manager import GpuResourceManager
 from media_index.indexer import MediaIndexer
@@ -30,9 +38,11 @@ from media_index.protocol import (
     PROTOCOL_VERSION,
     PROTOCOL_VERSION_V2,
     V2_CAPABILITIES,
+    BinaryResponse,
     DeviceUsed,
     EmbeddingSpaceSpec,
     PoolMode,
+    ProtocolError,
 )
 from media_index.server import MediaIndexServer
 from media_index.store import MediaIndexStore, UnitRecord
@@ -284,6 +294,7 @@ def _make_server(
     *,
     max_response_bytes: int = 256 * 1024 * 1024,
     binary_chunk_bytes: int = 2 * 1024 * 1024,
+    default_pool: PoolMode = "mean",
 ) -> tuple[MediaIndexStore, MediaIndexer, MediaIndexServer, tempfile.TemporaryDirectory[str], Path]:
     store = MediaIndexStore(tmp_path / "index.db")
     gpu = GpuResourceManager(
@@ -292,7 +303,7 @@ def _make_server(
         is_gpu_resident=lambda: False,
         supports_gpu=False,
     )
-    indexer = MediaIndexer(store=store, backend=backend, gpu=gpu)
+    indexer = MediaIndexer(store=store, backend=backend, gpu=gpu, default_pool=default_pool)
     sock_base = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
     sock_dir = tempfile.TemporaryDirectory(dir=sock_base, prefix="mi-v2-")
     sock_path = Path(sock_dir.name) / "daemon.sock"
@@ -839,3 +850,706 @@ async def test_search_paths_provenance_filters_and_shutdown_admission(tmp_path: 
         await server.stop()
         store.close()
         sock_dir.cleanup()
+
+
+async def test_r1_stop_returns_promptly_when_peer_stalls_mid_binary_stream(
+    tmp_path: Path,
+) -> None:
+    """R1: a peer holding a large binary response unread cannot block server.stop()."""
+    img = tmp_path / "sample.png"
+    _write_png(img, (120, 40, 200))
+    # 2000 * 1024 * 4 = 8 MiB payload across small 4 KiB chunks exceeds Unix socket buffers.
+    backend = FastMixedStreamBackend(image_dim=1024, audio_dim=32)
+    store, _indexer, server, sock_dir, sock_path = _make_server(
+        tmp_path / "db",
+        backend,
+        binary_chunk_bytes=4096,
+    )
+    await server.start()
+    reader, writer = await asyncio.open_unix_connection(str(sock_path))
+    try:
+        req = json.dumps({"cmd": "embed_paths", "paths": [str(img)] * 2000, "binary": True}) + "\n"
+        writer.write(req.encode("utf-8"))
+        await writer.drain()
+        # Let the server fill the kernel socket buffer and block inside writer.drain().
+        await asyncio.sleep(0.15)
+        await asyncio.wait_for(server.stop(), timeout=2.0)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+        _ = reader
+
+
+async def test_r2_audio_replacement_between_hash_and_decode_never_mismatches_sha256(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2: replacing audio between initial hash and decode never binds mismatched vector/sha256."""
+    wav_a = tmp_path / "clip_a.wav"
+    wav_b = tmp_path / "clip_b.wav"
+    _write_wav(wav_a, freq_hz=220.0, duration_s=0.1)
+    wav_b.write_bytes(wav_a.read_bytes())
+    orig_bytes = wav_a.read_bytes()
+    orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+
+    replacement_wav = tmp_path / "replacement_src.wav"
+    _write_wav(replacement_wav, freq_hz=880.0, duration_s=0.15)
+    repl_bytes = replacement_wav.read_bytes()
+    repl_sha = hashlib.sha256(repl_bytes).hexdigest()
+    assert repl_sha != orig_sha
+
+    backend = MultiSpaceStubBackend(visual_dim=32, audio_dim=48, distinct_audio=True)
+    expected_orig_vec = backend._audio_vector_for_path(wav_b, "mean")
+    expected_repl_vec = backend._audio_vector_for_path(replacement_wav, "mean")
+    assert not np.allclose(expected_orig_vec, expected_repl_vec)
+
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    await server.start()
+    try:
+        # Simulate wav_a being replaced immediately after _inspect_and_hash_paths finishes
+        # while wav_b (in the same initial dedup group) keeps the original content.
+        real_inspect = indexer_mod._inspect_and_hash_paths
+        swapped = False
+
+        def _inspect_then_swap(
+            paths: Sequence[str],
+            *,
+            modalities_filter: frozenset[str] | None = None,
+            compute_hash: bool = True,
+        ) -> list[Any]:
+            nonlocal swapped
+            checks = real_inspect(
+                paths, modalities_filter=modalities_filter, compute_hash=compute_hash
+            )
+            if not swapped:
+                swapped = True
+                wav_a.write_bytes(repl_bytes)
+            return checks
+
+        monkeypatch.setattr(indexer_mod, "_inspect_and_hash_paths", _inspect_then_swap)
+
+        aclient = AsyncMediaIndexClient(sock_path)
+        resp = await aclient.embed_paths([str(wav_a), str(wav_b)], binary=True)
+        item_a, item_b = resp.header["items"]
+
+        # wav_a was replaced before snapshot -> must report repl_sha + repl_vec.
+        assert item_a["status"] == "ok"
+        assert item_a["sha256"] == repl_sha
+        vec_a = resp.vector_for(item_a)
+        assert vec_a is not None
+        assert np.allclose(vec_a, expected_repl_vec)
+
+        # wav_b kept original bytes -> must NOT receive wav_a's replacement vector!
+        assert item_b["status"] == "ok"
+        assert item_b["sha256"] == orig_sha
+        vec_b = resp.vector_for(item_b)
+        assert vec_b is not None
+        assert np.allclose(vec_b, expected_orig_vec)
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+    # Also verify search_paths provenance never attaches replacement vector/unit to original sha256.
+    wav_s = tmp_path / "search_audio.wav"
+    _write_wav(wav_s, freq_hz=330.0, duration_s=0.1)
+    search_repl = tmp_path / "search_repl.wav"
+    _write_wav(search_repl, freq_hz=660.0, duration_s=0.12)
+    search_repl_bytes = search_repl.read_bytes()
+    search_repl_sha = hashlib.sha256(search_repl_bytes).hexdigest()
+
+    prov_backend = ProvenanceStubBackend(distinct_audio=False)
+    store2, _indexer2, server2, sock_dir2, sock_path2 = _make_server(
+        tmp_path / "db_search", prov_backend
+    )
+    await server2.start()
+    try:
+        real_inspect2 = indexer_mod._inspect_and_hash_paths
+        swapped2 = False
+
+        def _inspect_then_swap2(
+            paths: Sequence[str],
+            *,
+            modalities_filter: frozenset[str] | None = None,
+            compute_hash: bool = True,
+        ) -> list[Any]:
+            nonlocal swapped2
+            checks = real_inspect2(
+                paths, modalities_filter=modalities_filter, compute_hash=compute_hash
+            )
+            if not swapped2:
+                swapped2 = True
+                wav_s.write_bytes(search_repl_bytes)
+            return checks
+
+        monkeypatch.setattr(indexer_mod, "_inspect_and_hash_paths", _inspect_then_swap2)
+        aclient2 = AsyncMediaIndexClient(sock_path2)
+        sres = await aclient2.search_paths([str(wav_s)], "rainy forest ambiance")
+        assert len(sres["hits"]) == 1
+        assert sres["hits"][0]["sha256"] == search_repl_sha
+    finally:
+        await server2.stop()
+        store2.close()
+        sock_dir2.cleanup()
+
+
+async def test_r3_identical_html_and_txt_bytes_do_not_share_cache_or_dedup(
+    tmp_path: Path,
+) -> None:
+    """R3: byte-identical .html and .txt files use distinct dedup and ephemeral cache keys."""
+    payload = b"<html><body><h1>Quarterly Revenue</h1><p>Forecast details</p></body></html>"
+    html_file = tmp_path / "note.html"
+    txt_file = tmp_path / "note.txt"
+    html_file.write_bytes(payload)
+    txt_file.write_bytes(payload)
+
+    backend = StubImageBackend(dim=32)
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    await server.start()
+    try:
+        aclient = AsyncMediaIndexClient(sock_path)
+
+        # 1) Within-request deduplication must keep .html and .txt separate.
+        combined = await aclient.embed_paths([str(html_file), str(txt_file)], binary=True)
+        it_html, it_txt = combined.header["items"]
+        assert it_html["status"] == "ok" and it_txt["status"] == "ok"
+        assert it_html["sha256"] == it_txt["sha256"]
+        vec_html = combined.vector_for(it_html)
+        vec_txt = combined.vector_for(it_txt)
+        assert vec_html is not None and vec_txt is not None
+        assert not np.allclose(vec_html, vec_txt)
+
+        # 2) Separate sequential calls must not cross-hit ephemeral cache between .html and .txt.
+        store2, _indexer2, server2, sock_dir2, sock_path2 = _make_server(
+            tmp_path / "db2", StubImageBackend(dim=32)
+        )
+        await server2.start()
+        try:
+            aclient2 = AsyncMediaIndexClient(sock_path2)
+            r_html = await aclient2.embed_paths([str(html_file)], binary=True)
+            r_txt = await aclient2.embed_paths([str(txt_file)], binary=True)
+            v1 = r_html.vector_for(r_html.header["items"][0])
+            v2 = r_txt.vector_for(r_txt.header["items"][0])
+            assert v1 is not None and v2 is not None
+            assert np.allclose(v1, vec_html)
+            assert np.allclose(v2, vec_txt)
+            assert not np.allclose(v1, v2)
+        finally:
+            await server2.stop()
+            store2.close()
+            sock_dir2.cleanup()
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_r4_custom_encoder_returning_none_does_not_mislabel_distinct_space(
+    tmp_path: Path,
+) -> None:
+    """R4: returning None from a custom encoder for a distinct space fails cleanly."""
+    img = tmp_path / "pic.png"
+    _write_png(img, (200, 50, 50))
+    custom_space = "custom-img-space:single_vector:v1:mean"
+
+    class _NoneSingleEncoderBackend(StubImageBackend):
+        def __init__(self) -> None:
+            super().__init__(dim=32, model_id="default-stub", simulate_gpu=False)
+
+        def embedding_spaces(self, pool: PoolMode = "mean") -> Mapping[str, EmbeddingSpaceSpec]:
+            _ = pool
+            return {
+                "image": EmbeddingSpaceSpec(
+                    space_id=custom_space,
+                    model_id="custom-img-model",
+                    dimension=32,  # Same dimension as default space!
+                    dtype="float32",
+                )
+            }
+
+        def encode_modality(
+            self,
+            modality: str,
+            path: Path,
+            raw_bytes: bytes,
+            *,
+            pool: PoolMode = "mean",
+            device: DeviceUsed = "cpu",
+        ) -> tuple[np.ndarray, list[UnitRecord]] | None:
+            _ = (modality, path, raw_bytes, pool, device)
+            return None
+
+    class _NoneBatchEncoderBackend(_NoneSingleEncoderBackend):
+        def encode_modality_batch(
+            self,
+            modality: str,
+            items: Sequence[tuple[str, Path, bytes]],
+            *,
+            pool: PoolMode = "mean",
+            device: DeviceUsed = "cpu",
+        ) -> tuple[dict[str, np.ndarray], dict[str, str]] | None:
+            _ = (modality, items, pool, device)
+            return None
+
+    for idx_case, backend in enumerate((_NoneSingleEncoderBackend(), _NoneBatchEncoderBackend())):
+        store, _indexer, server, sock_dir, sock_path = _make_server(
+            tmp_path / f"db_{idx_case}", backend
+        )
+        await server.start()
+        try:
+            aclient = AsyncMediaIndexClient(sock_path)
+            resp = await aclient.embed_paths([str(img)], persist=True, binary=True)
+            item = resp.header["items"][0]
+            assert item["status"] == "error"
+            assert item["space_id"] == custom_space
+            assert resp.header["total_binary_bytes"] == 0
+            assert store.load_vectors(layout_space_id=custom_space) == []
+        finally:
+            await server.stop()
+            store.close()
+            sock_dir.cleanup()
+
+
+async def test_r5_unhashable_cmd_returns_invalid_request_and_keeps_connection(
+    tmp_path: Path,
+) -> None:
+    """R5: array/object cmd returns v1 invalid_request envelope without dropping the socket."""
+    backend = StubImageBackend(dim=16)
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    await server.start()
+    try:
+        reader, writer = await asyncio.open_unix_connection(str(sock_path))
+        try:
+            for bad_line in (b'{"cmd":["status"]}\n', b'{"cmd":{"name":"status"}}\n'):
+                writer.write(bad_line)
+                await writer.drain()
+                raw = await reader.readline()
+                assert raw, "Persistent connection dropped with EOF on unhashable cmd"
+                resp = json.loads(raw.decode("utf-8"))
+                assert resp["protocol_version"] == PROTOCOL_VERSION
+                assert resp["ok"] is False
+                assert resp["error"]["code"] == "invalid_request"
+
+            writer.write(b'{"cmd":"status"}\n')
+            await writer.drain()
+            ok_raw = await reader.readline()
+            ok_resp = json.loads(ok_raw.decode("utf-8"))
+            assert ok_resp["ok"] is True
+            assert ok_resp["protocol_version"] == PROTOCOL_VERSION
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+def test_r6_hash_regular_file_sha256_rejects_absolute_relative_and_ancestor_symlink(
+    tmp_path: Path,
+) -> None:
+    """R6: hash_regular_file_sha256 rejects absolute relative_path and ancestor symlinks."""
+    real_dir = tmp_path / "real"
+    other_dir = tmp_path / "other"
+    real_dir.mkdir()
+    other_dir.mkdir()
+    secret = real_dir / "secret.txt"
+    secret.write_bytes(b"top secret bytes")
+    other_file = other_dir / "legit.txt"
+    other_file.write_bytes(b"legit bytes")
+    sym_dir = tmp_path / "sym_ancestor"
+    sym_dir.symlink_to(real_dir)
+
+    root_fd = open_directory_fd(other_dir.resolve())
+    try:
+        # Anchored mode must reject absolute relative_path (must not bypass root_fd).
+        with pytest.raises(OSError):
+            hash_regular_file_sha256(secret, root_fd=root_fd, relative_path=secret.resolve())
+        # Anchored mode must reject traversal segments.
+        with pytest.raises(OSError):
+            hash_regular_file_sha256(
+                secret, root_fd=root_fd, relative_path=Path("../real/secret.txt")
+            )
+        # Valid anchored relative path succeeds.
+        digest, size, _ = hash_regular_file_sha256(
+            other_file, root_fd=root_fd, relative_path=Path("legit.txt")
+        )
+        assert digest == hashlib.sha256(b"legit bytes").hexdigest()
+        assert size == len(b"legit bytes")
+    finally:
+        os.close(root_fd)
+
+    # Unanchored mode must reject symlinked ancestor directory.
+    with pytest.raises(OSError):
+        hash_regular_file_sha256(sym_dir / "secret.txt")
+
+    # Resolved unanchored regular file succeeds.
+    digest2, size2, _ = hash_regular_file_sha256(secret.resolve())
+    assert digest2 == hashlib.sha256(b"top secret bytes").hexdigest()
+    assert size2 == len(b"top secret bytes")
+
+
+async def test_r7_v1_persisted_file_without_units_does_not_satisfy_v2_persistent_cache(
+    tmp_path: Path,
+) -> None:
+    """R7: v1 embed_images(persist=True) (0 units) must not satisfy v2 permanent cache hit."""
+    img = tmp_path / "photo.png"
+    _write_png(img, (40, 180, 90))
+    backend = StubImageBackend(dim=32)
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    await server.start()
+    try:
+        aclient = AsyncMediaIndexClient(sock_path)
+        v1 = await aclient.request({"cmd": "embed_images", "paths": [str(img)], "persist": True})
+        assert v1["ok"] is True
+
+        resolved = img.resolve()
+        sha = hashlib.sha256(img.read_bytes()).hexdigest()
+        space_id = backend.layout_space_id("mean")
+        # v1 embed_images wrote file_vectors with 0 units.
+        assert (
+            store.load_units_for_file(
+                path=str(resolved), layout_space_id=space_id, expected_sha256=sha
+            )
+            is None
+        )
+
+        # v2 embed_paths(persist=True) must populate units and report actual unit_count.
+        v2 = await aclient.embed_paths([str(img)], persist=True, binary=True)
+        item = v2.header["items"][0]
+        assert item["status"] == "ok"
+        assert item["unit_count"] == 1
+        stored_units = store.load_units_for_file(
+            path=str(resolved), layout_space_id=space_id, expected_sha256=sha
+        )
+        assert stored_units is not None
+        assert len(stored_units) == 1
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_r8_idle_persistent_connection_drops_binary_response_reference(
+    tmp_path: Path,
+) -> None:
+    """R8: an idle persistent connection releases BinaryResponse + vector refs immediately."""
+    img = tmp_path / "frame.png"
+    _write_png(img, (10, 200, 240))
+    backend = StubImageBackend(dim=64)
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+
+    refs: list[weakref.ref[Any]] = []
+    orig_dispatch_frame = server._dispatch_frame
+
+    async def _capturing_dispatch(raw_line: bytes) -> dict[str, Any] | BinaryResponse:
+        res = await orig_dispatch_frame(raw_line)
+        if isinstance(res, BinaryResponse):
+            refs.append(weakref.ref(res))
+            refs.append(weakref.ref(res.streams[0].vectors[0]))
+        return res
+
+    server._dispatch_frame = _capturing_dispatch  # type: ignore[method-assign]
+    await server.start()
+    try:
+        reader, writer = await asyncio.open_unix_connection(str(sock_path))
+        try:
+            req = json.dumps({"cmd": "embed_paths", "paths": [str(img)], "binary": True}) + "\n"
+            writer.write(req.encode("utf-8"))
+            await writer.drain()
+            header = json.loads((await reader.readline()).decode("utf-8"))
+            assert header["ok"] is True
+            raw = await reader.readexactly(header["total_binary_bytes"])
+            assert len(raw) == 64 * 4
+
+            # Connection stays open and idle; server must have dropped the BinaryResponse ref.
+            await asyncio.sleep(0.05)
+            gc.collect()
+            assert len(refs) == 2
+            assert refs[0]() is None
+            assert refs[1]() is None
+
+            # Confirm the persistent connection is still alive for subsequent requests.
+            writer.write(b'{"cmd":"status"}\n')
+            await writer.drain()
+            st = json.loads((await reader.readline()).decode("utf-8"))
+            assert st["ok"] is True
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_r9_inline_json_cap_bounds_before_full_float_list_or_json_serialization(
+    tmp_path: Path,
+) -> None:
+    """R9: inline JSON cap rejects early even when raw float32 bytes are below max_json_bytes."""
+    paths: list[str] = []
+    for i in range(40):
+        p = tmp_path / f"img_{i:02d}.png"
+        _write_png(p, ((i * 11) % 256, 100, (255 - i * 5) % 256))
+        paths.append(str(p))
+
+    backend = StubImageBackend(dim=128)
+    # Raw float32 size = 40 * 128 * 4 = 20,480 bytes (< 24 KiB),
+    # while inline JSON expands to ~100 KiB (> 24 KiB).
+    cap = 24 * 1024
+    store, indexer, server, sock_dir, sock_path = _make_server(
+        tmp_path / "db", backend, max_response_bytes=cap
+    )
+    await server.start()
+    try:
+        # 1) indexer.embed_paths itself must raise response_too_large before returning a giant dict.
+        with pytest.raises(ProtocolError) as direct_err:
+            await indexer.embed_paths(paths, binary=False, max_json_bytes=cap)
+        assert direct_err.value.code == "response_too_large"
+        assert '"binary": true' in direct_err.value.message
+
+        # 2) Server never receives an oversized ok dict to serialize in _send_json.
+        seen_ok_payloads = 0
+        orig_send_json = server._send_json
+
+        async def _spy_send_json(writer: asyncio.StreamWriter, payload: dict[str, Any]) -> None:
+            nonlocal seen_ok_payloads
+            if payload.get("ok") is True:
+                seen_ok_payloads += 1
+            await orig_send_json(writer, payload)
+
+        server._send_json = _spy_send_json  # type: ignore[method-assign]
+        aclient = AsyncMediaIndexClient(sock_path)
+        with pytest.raises(MediaIndexClientError) as wire_err:
+            await aclient.embed_paths(paths, binary=False)
+        assert wire_err.value.code == "response_too_large"
+        assert '"binary": true' in wire_err.value.message
+        assert seen_ok_payloads == 0
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_r10_search_paths_persist_does_not_cache_query_specific_image_box(
+    tmp_path: Path,
+) -> None:
+    """R10: search_paths(persist=True) persists query-independent box and localizes per query."""
+    img = tmp_path / "scene.png"
+    _write_png(img, (210, 60, 60))
+
+    class _QueryDependentLocalizerBackend(StubImageBackend):
+        def __init__(self) -> None:
+            super().__init__(dim=32, model_id="loc-stub", simulate_gpu=False)
+
+        def localize_image(
+            self,
+            image_bytes: bytes,
+            query: str,
+            *,
+            device: DeviceUsed = "cpu",
+        ) -> tuple[float, float, float, float] | None:
+            _ = (image_bytes, device)
+            if "left" in query.lower():
+                return (0.0, 0.0, 0.4, 1.0)
+            if "right" in query.lower():
+                return (0.6, 0.0, 1.0, 1.0)
+            return None
+
+    backend = _QueryDependentLocalizerBackend()
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    await server.start()
+    try:
+        aclient = AsyncMediaIndexClient(sock_path)
+        left_res = await aclient.search_paths([str(img)], "left object", persist=True)
+        assert len(left_res["hits"]) == 1
+        assert left_res["hits"][0]["box"] == [0.0, 0.0, 0.4, 1.0]
+
+        # Persisted unit in SQLite must NOT freeze the first query's dynamic box.
+        sha = hashlib.sha256(img.read_bytes()).hexdigest()
+        stored_units = store.load_units_for_file(
+            path=str(img.resolve()),
+            layout_space_id=backend.layout_space_id("mean"),
+            expected_sha256=sha,
+        )
+        assert stored_units is not None and len(stored_units) == 1
+        assert stored_units[0].box is None
+
+        # A subsequent different query must receive its own dynamically computed box.
+        right_res = await aclient.search_paths([str(img)], "right object", persist=True)
+        assert len(right_res["hits"]) == 1
+        assert right_res["hits"][0]["box"] == [0.6, 0.0, 1.0, 1.0]
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_r11_daemon_default_pool_max_consistent_across_hello_and_v2_path_commands(
+    tmp_path: Path,
+) -> None:
+    """R11: with daemon default_pool='max', omitted pool uses 'max' across hello and v2 commands."""
+    img = tmp_path / "red.png"
+    _write_png(img, (240, 20, 20))
+    backend = StubImageBackend(dim=32)
+    store, _indexer, server, sock_dir, sock_path = _make_server(
+        tmp_path / "db", backend, default_pool="max"
+    )
+    await server.start()
+    try:
+        aclient = AsyncMediaIndexClient(sock_path)
+        max_space = backend.layout_space_id("max")
+
+        hello = await aclient.hello()
+        assert hello["embedding_spaces"]["image"]["space_id"] == max_space
+        assert hello["embedding_spaces"]["text"]["space_id"] == max_space
+
+        emb = await aclient.embed_paths([str(img)], binary=True)
+        assert emb.header["items"][0]["space_id"] == max_space
+        assert emb.header["binary_streams"][0]["space_id"] == max_space
+
+        scored = await aclient.score_paths([str(img)], ["red"])
+        assert scored["query_space_id"] == max_space
+        assert scored["items"][0]["space_id"] == max_space
+
+        searched = await aclient.search_paths([str(img)], "red")
+        assert searched["query_space_id"] == max_space
+        assert searched["hits"][0]["space_id"] == max_space
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_r12_corrupt_wav_returns_error_in_v2_while_preserving_v1_fallback(
+    tmp_path: Path,
+) -> None:
+    """R12: corrupt WAV fails with status='error' in v2 while v1 index_folders keeps fallback."""
+    folder = tmp_path / "media"
+    folder.mkdir()
+    corrupt_wav = folder / "broken.wav"
+    corrupt_wav.write_bytes(b"RIFF_NOT_A_VALID_WAV_STREAM")
+
+    backend = StubImageBackend(dim=32)
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    await server.start()
+    try:
+        aclient = AsyncMediaIndexClient(sock_path)
+
+        emb = await aclient.embed_paths([str(corrupt_wav)], binary=True)
+        item = emb.header["items"][0]
+        assert item["status"] == "error"
+        assert item["error"]
+        assert emb.header["total_binary_bytes"] == 0
+
+        searched = await aclient.search_paths([str(corrupt_wav)], "broken")
+        assert searched["hits"] == []
+        assert len(searched["statuses"]) == 1
+        assert searched["statuses"][0]["status"] == "error"
+
+        # Existing v1 index_folders fallback still indexes the folder without aborting.
+        v1 = await aclient.request({"cmd": "index_folders", "roots": [str(folder)]})
+        assert v1["ok"] is True
+        assert v1["indexed"] == 1
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_r13_search_paths_top_k_clamping_and_min_score_range_validation(
+    tmp_path: Path,
+) -> None:
+    """R13: search_paths clamps top_k=0 to 1 and enforces documented [0.0, 1.0] min_score."""
+    img1 = tmp_path / "a.png"
+    img2 = tmp_path / "b.png"
+    _write_png(img1, (240, 10, 10))
+    _write_png(img2, (200, 20, 20))
+
+    backend = StubImageBackend(dim=32)
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    await server.start()
+    try:
+        aclient = AsyncMediaIndexClient(sock_path)
+        clamped = await aclient.search_paths([str(img1), str(img2)], "red", top_k=0)
+        assert clamped["ok"] is True
+        assert len(clamped["hits"]) == 1
+
+        # Boundary min_score values [0.0, 1.0] are accepted.
+        lo = await aclient.search_paths([str(img1)], "red", min_score=0.0)
+        hi = await aclient.search_paths([str(img1)], "red", min_score=1.0)
+        assert lo["ok"] is True and hi["ok"] is True
+
+        for bad_req in (
+            {"cmd": "search_paths", "paths": [str(img1)], "query": "red", "top_k": -1},
+            {"cmd": "search_paths", "paths": [str(img1)], "query": "red", "min_score": -0.01},
+            {"cmd": "search_paths", "paths": [str(img1)], "query": "red", "min_score": 1.01},
+        ):
+            with pytest.raises(MediaIndexClientError) as exc_info:
+                await aclient.request(bad_req)
+            assert exc_info.value.code == "invalid_request"
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+def test_r14_client_prepare_binary_buffers_validates_descriptors_before_allocating(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R14: _prepare_binary_buffers checks endianness, offsets, unique stream_ids pre-alloc."""
+    valid_desc = {
+        "stream_id": "s0",
+        "space_id": "stub:v1:mean",
+        "modality": "image",
+        "dtype": "float32",
+        "endianness": "little",
+        "dim": 4,
+        "count": 2,
+        "byte_offset": 0,
+        "byte_length": 32,
+    }
+    bufs, total = _prepare_binary_buffers(
+        {"binary_streams": [valid_desc], "total_binary_bytes": 32}
+    )
+    assert total == 32
+    assert len(bufs) == 1 and bufs[0][0] == "s0" and bufs[0][1].shape == (2, 4)
+
+    # Ensure invalid headers fail BEFORE np.empty allocates any buffer!
+    def _forbid_alloc(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("np.empty must not be called for invalid binary descriptors")
+
+    monkeypatch.setattr(np, "empty", _forbid_alloc)
+
+    invalid_headers: list[dict[str, Any]] = [
+        # Wrong or missing endianness / byte_order.
+        {"binary_streams": [{**valid_desc, "endianness": "big"}], "total_binary_bytes": 32},
+        {
+            "binary_streams": [{k: v for k, v in valid_desc.items() if k != "endianness"}],
+            "total_binary_bytes": 32,
+        },
+        {"binary_streams": [{**valid_desc, "byte_order": "big"}], "total_binary_bytes": 32},
+        # Missing or wrong byte_offset / byte_length.
+        {
+            "binary_streams": [{k: v for k, v in valid_desc.items() if k != "byte_offset"}],
+            "total_binary_bytes": 32,
+        },
+        {"binary_streams": [{**valid_desc, "byte_offset": False}], "total_binary_bytes": 32},
+        {"binary_streams": [{**valid_desc, "byte_length": 16}], "total_binary_bytes": 16},
+        # Duplicate stream_id across two streams.
+        {
+            "binary_streams": [valid_desc, {**valid_desc, "byte_offset": 32}],
+            "total_binary_bytes": 64,
+        },
+        # Empty stream_id.
+        {"binary_streams": [{**valid_desc, "stream_id": ""}], "total_binary_bytes": 32},
+        # Total mismatch after valid descriptor.
+        {"binary_streams": [valid_desc], "total_binary_bytes": 64},
+    ]
+    for bad in invalid_headers:
+        with pytest.raises(MediaIndexClientError) as exc_info:
+            _prepare_binary_buffers(bad)
+        assert exc_info.value.code == "invalid_response"
