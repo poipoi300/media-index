@@ -328,6 +328,8 @@ class MediaIndexStore:
                         vector_blob BLOB NOT NULL,
                         updated_at REAL NOT NULL,
                         pipeline_sig TEXT NOT NULL DEFAULT '',
+                        extraction_key TEXT NOT NULL DEFAULT '',
+                        decode_fallback INTEGER NOT NULL DEFAULT 0,
                         PRIMARY KEY (path, layout_space_id),
                         FOREIGN KEY (path) REFERENCES files(path) ON DELETE CASCADE
                     )
@@ -430,6 +432,7 @@ class MediaIndexStore:
                 self._migrate_folders_columns()
                 self._migrate_files_casefold_columns()
                 self._migrate_pipeline_sig_columns()
+                self._migrate_file_vectors_provenance_columns()
                 self._migrate_ephemeral_unit_count_column()
                 self._conn.execute("CREATE INDEX IF NOT EXISTS idx_files_root ON files(root_path)")
                 self._conn.execute(
@@ -488,6 +491,21 @@ class MediaIndexStore:
                 self._conn.execute(
                     f"ALTER TABLE {table} ADD COLUMN pipeline_sig TEXT NOT NULL DEFAULT ''"
                 )
+
+    def _migrate_file_vectors_provenance_columns(self) -> None:
+        """Add extraction_key and decode_fallback provenance columns on legacy databases."""
+        cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(file_vectors)").fetchall()
+        }
+        if "extraction_key" not in cols:
+            self._conn.execute(
+                "ALTER TABLE file_vectors ADD COLUMN extraction_key TEXT NOT NULL DEFAULT ''"
+            )
+        if "decode_fallback" not in cols:
+            self._conn.execute(
+                "ALTER TABLE file_vectors ADD COLUMN decode_fallback INTEGER NOT NULL DEFAULT 0"
+            )
 
     def _migrate_ephemeral_unit_count_column(self) -> None:
         """Add ``unit_count`` to legacy ``ephemeral_vectors`` tables."""
@@ -781,6 +799,8 @@ class MediaIndexStore:
         representation: str = "single_vector",
         validate_before_write: Callable[[], bool] | None = None,
         pipeline_sig: str = "",
+        extraction_key: str = "",
+        decode_fallback: bool = False,
     ) -> bool:
         """Atomically validate and persist one file record, its layout vector, units, and FTS5.
 
@@ -856,9 +876,10 @@ class MediaIndexStore:
                     """
                     INSERT INTO file_vectors (
                         path, layout_space_id, source_size, source_mtime_ns,
-                        source_sha256, dim, vector_blob, updated_at, pipeline_sig
+                        source_sha256, dim, vector_blob, updated_at, pipeline_sig,
+                        extraction_key, decode_fallback
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(path, layout_space_id) DO UPDATE SET
                         source_size = excluded.source_size,
                         source_mtime_ns = excluded.source_mtime_ns,
@@ -866,7 +887,9 @@ class MediaIndexStore:
                         dim = excluded.dim,
                         vector_blob = excluded.vector_blob,
                         updated_at = excluded.updated_at,
-                        pipeline_sig = excluded.pipeline_sig
+                        pipeline_sig = excluded.pipeline_sig,
+                        extraction_key = excluded.extraction_key,
+                        decode_fallback = excluded.decode_fallback
                     """,
                     (
                         path,
@@ -878,13 +901,16 @@ class MediaIndexStore:
                         blob,
                         now,
                         pipeline_sig,
+                        extraction_key,
+                        int(decode_fallback),
                     ),
                 )
+                stale_layouts: set[str] = set()
                 if pipeline_sig:
                     # Units and FTS rows are shared by path across layouts, so another
                     # layout's vectors for an older audio pipeline no longer match them. Drop
                     # them: that layout re-indexes the file and serves nothing stale meanwhile.
-                    stale = [
+                    stale_layouts.update(
                         str(row["layout_space_id"])
                         for row in self._conn.execute(
                             """
@@ -893,16 +919,28 @@ class MediaIndexStore:
                             """,
                             (path, layout_space_id, pipeline_sig),
                         ).fetchall()
-                    ]
-                    for other in stale:
-                        self._conn.execute(
-                            "DELETE FROM unit_vectors WHERE path = ? AND layout_space_id = ?",
-                            (path, other),
-                        )
-                        self._conn.execute(
-                            "DELETE FROM file_vectors WHERE path = ? AND layout_space_id = ?",
-                            (path, other),
-                        )
+                    )
+                if extraction_key:
+                    stale_layouts.update(
+                        str(row["layout_space_id"])
+                        for row in self._conn.execute(
+                            """
+                            SELECT layout_space_id FROM file_vectors
+                            WHERE path = ? AND layout_space_id != ?
+                                AND extraction_key != '' AND extraction_key != ?
+                            """,
+                            (path, layout_space_id, extraction_key),
+                        ).fetchall()
+                    )
+                for other in stale_layouts:
+                    self._conn.execute(
+                        "DELETE FROM unit_vectors WHERE path = ? AND layout_space_id = ?",
+                        (path, other),
+                    )
+                    self._conn.execute(
+                        "DELETE FROM file_vectors WHERE path = ? AND layout_space_id = ?",
+                        (path, other),
+                    )
                 self._conn.execute("DELETE FROM fts_files WHERE path = ?", (path,))
                 self._conn.execute(
                     "INSERT INTO fts_files (path, filename, stem) VALUES (?, ?, ?)",
@@ -1570,6 +1608,35 @@ class MediaIndexStore:
                 rows,
             )
 
+    def _match_file_vector_row(
+        self,
+        *,
+        path: str,
+        layout_space_id: str,
+        expected_sha256: str,
+        pipeline_sig: str = "",
+        extraction_key: str | None = None,
+        require_real_decode: bool = False,
+    ) -> sqlite3.Row | None:
+        """Fetch a matching ``file_vectors`` row verifying digest, pipeline, and provenance."""
+        clauses = [
+            "path = ?",
+            "layout_space_id = ?",
+            "source_sha256 = ?",
+            "pipeline_sig = ?",
+        ]
+        params: list[object] = [path, layout_space_id, expected_sha256, pipeline_sig]
+        if extraction_key is not None:
+            clauses.append("extraction_key = ?")
+            params.append(extraction_key)
+        if require_real_decode:
+            clauses.append("decode_fallback = 0")
+        row: sqlite3.Row | None = self._conn.execute(
+            f"SELECT vector_blob FROM file_vectors WHERE {' AND '.join(clauses)}",
+            params,
+        ).fetchone()
+        return row
+
     def get_file_vector_by_sha256(
         self,
         *,
@@ -1577,16 +1644,18 @@ class MediaIndexStore:
         layout_space_id: str,
         expected_sha256: str,
         pipeline_sig: str = "",
+        extraction_key: str | None = None,
+        require_real_decode: bool = False,
     ) -> tuple[np.ndarray, int] | None:
         """Return ``(vector, unit_count)`` for an indexed file with matching stored units."""
-        row = self._conn.execute(
-            """
-            SELECT vector_blob
-            FROM file_vectors
-            WHERE path = ? AND layout_space_id = ? AND source_sha256 = ? AND pipeline_sig = ?
-            """,
-            (path, layout_space_id, expected_sha256, pipeline_sig),
-        ).fetchone()
+        row = self._match_file_vector_row(
+            path=path,
+            layout_space_id=layout_space_id,
+            expected_sha256=expected_sha256,
+            pipeline_sig=pipeline_sig,
+            extraction_key=extraction_key,
+            require_real_decode=require_real_decode,
+        )
         if row is None:
             return None
         cnt_row = self._conn.execute(
@@ -1611,16 +1680,18 @@ class MediaIndexStore:
         layout_space_id: str,
         expected_sha256: str,
         pipeline_sig: str = "",
+        extraction_key: str | None = None,
+        require_real_decode: bool = False,
     ) -> list[UnitVectorRow] | None:
-        """Load stored unit vectors for one file if its indexed sha256 and pipeline match."""
-        meta = self._conn.execute(
-            """
-            SELECT 1
-            FROM file_vectors
-            WHERE path = ? AND layout_space_id = ? AND source_sha256 = ? AND pipeline_sig = ?
-            """,
-            (path, layout_space_id, expected_sha256, pipeline_sig),
-        ).fetchone()
+        """Load stored unit vectors for one file if its indexed sha256 and provenance match."""
+        meta = self._match_file_vector_row(
+            path=path,
+            layout_space_id=layout_space_id,
+            expected_sha256=expected_sha256,
+            pipeline_sig=pipeline_sig,
+            extraction_key=extraction_key,
+            require_real_decode=require_real_decode,
+        )
         if meta is None:
             return None
         rows = self._conn.execute(

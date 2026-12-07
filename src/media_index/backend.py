@@ -324,9 +324,15 @@ def open_directory_fd(root: Path) -> int:
     if not parts:
         raise OSError(f"Invalid directory path: {root}")
     cur_fd = os.open(parts[0], dir_flags)
+    altsep = os.altsep
     try:
         for part in parts[1:]:
-            if part in ("", ".", ".."):
+            if (
+                part in ("", ".", "..")
+                or os.sep in part
+                or (altsep is not None and altsep in part)
+                or "\x00" in part
+            ):
                 raise OSError(f"Unnormalized directory component in {root}")
             next_fd = os.open(part, dir_flags | nofollow, dir_fd=cur_fd)
             os.close(cur_fd)
@@ -358,11 +364,19 @@ def open_regular_file_fd(
     if (root_fd is None) != (relative_path is None):
         raise OSError("root_fd and relative_path must be supplied together")
 
+    altsep = os.altsep
     if root_fd is not None and relative_path is not None:
-        if relative_path.is_absolute():
+        raw_rel = os.fspath(relative_path)
+        if "\x00" in raw_rel or raw_rel.startswith(os.sep) or relative_path.is_absolute():
             raise OSError(f"Relative path must not be absolute: {relative_path}")
         parts = relative_path.parts
-        if not parts or any(p in ("", ".", "..") or "/" in p or "\\" in p for p in parts):
+        if not parts or any(
+            p in ("", ".", "..")
+            or os.sep in p
+            or (altsep is not None and altsep in p)
+            or "\x00" in p
+            for p in parts
+        ):
             raise OSError(f"Invalid relative path: {relative_path}")
         if hasattr(os, "O_DIRECTORY"):
             cur_fd = root_fd
@@ -383,7 +397,13 @@ def open_regular_file_fd(
     elif hasattr(os, "O_DIRECTORY"):
         if path.is_absolute():
             name = path.name
-            if not name or name in (".", ".."):
+            if (
+                not name
+                or name in (".", "..")
+                or os.sep in name
+                or (altsep is not None and altsep in name)
+                or "\x00" in name
+            ):
                 raise OSError(f"Invalid file path: {path}")
             parent_fd = open_directory_fd(path.parent)
             try:
