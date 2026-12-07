@@ -17,7 +17,7 @@ from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from PIL import Image
@@ -626,13 +626,23 @@ class _FileSnapshot:
             self._tmpdir = None
 
 
-def _create_stable_media_snapshot(path: Path) -> _FileSnapshot:
+def _safe_utf8_text(text: str) -> str:
+    """Replace lone surrogate code points so text encoders always receive valid UTF-8."""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _create_stable_media_snapshot(
+    path: Path,
+    *,
+    root_fd: int | None = None,
+    relative_path: Path | None = None,
+) -> _FileSnapshot:
     """Stream-copy ``path`` into a private 0600 temp snapshot while hashing every byte.
 
     Every supported file size is copied and hashed from the exact same regular-file fd so
     decoders never reopen the live user path.
     """
-    fd = open_regular_file_fd(path)
+    fd = open_regular_file_fd(path, root_fd=root_fd, relative_path=relative_path)
     tmpdir_obj: tempfile.TemporaryDirectory[str] | None = None
     try:
         st = os.fstat(fd)
@@ -676,18 +686,49 @@ def _create_stable_media_snapshot(path: Path) -> _FileSnapshot:
         raise
 
 
-def _open_modality_snapshot(modality: str, path: Path) -> _FileSnapshot:
+def _open_modality_snapshot(
+    modality: str, path: Path, *, materialize_path: bool = False
+) -> _FileSnapshot:
     """Open and hash ``path`` once for race-free decoding across all file modalities."""
     if modality in ("audio", "video"):
         return _create_stable_media_snapshot(path)
     raw_b, digest, size, mtime_ns = read_regular_file_bytes(path)
-    return _FileSnapshot(
-        decode_path=path,
-        raw_bytes=raw_b,
-        sha256=digest,
-        size=size,
-        mtime_ns=mtime_ns,
-    )
+    if not materialize_path:
+        return _FileSnapshot(
+            decode_path=path,
+            raw_bytes=raw_b,
+            sha256=digest,
+            size=size,
+            mtime_ns=mtime_ns,
+        )
+    tmpdir_obj: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        tmpdir_obj = tempfile.TemporaryDirectory(prefix="mi-snap-")
+        snap_path = Path(tmpdir_obj.name) / path.name
+        snap_fd = os.open(
+            str(snap_path),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+        )
+        try:
+            with os.fdopen(snap_fd, "wb", closefd=False) as dst_fh:
+                dst_fh.write(raw_b)
+        finally:
+            os.close(snap_fd)
+        snap = _FileSnapshot(
+            decode_path=snap_path,
+            raw_bytes=raw_b,
+            sha256=digest,
+            size=size,
+            mtime_ns=mtime_ns,
+            _tmpdir=tmpdir_obj,
+        )
+        tmpdir_obj = None
+        return snap
+    except BaseException:
+        if tmpdir_obj is not None:
+            tmpdir_obj.cleanup()
+        raise
 
 
 def _rebind_units(
@@ -1297,6 +1338,7 @@ class MediaIndexer:
         Runs inside the GPU slot: ASR and the captioner use the granted ``device_used`` too.
         """
         path_str = str(path)
+        safe_name = _safe_utf8_text(path.name)
         decode_target = decode_path or path
         encode_mv_fn = getattr(self.backend, "encode_text_multi_vector", None)
 
@@ -1309,7 +1351,7 @@ class MediaIndexer:
             extracted = await _run_in_thread_shielded(
                 extract_document_units, path, raw_bytes, options=doc_opts
             )
-            texts = [u.text or path.name for u in extracted]
+            texts = [u.text or safe_name for u in extracted]
             text_vecs = await _run_in_thread_shielded(
                 self.backend.encode_texts, texts, pool=use_pool, device=device_used
             )
@@ -1349,7 +1391,7 @@ class MediaIndexer:
                 )
                 if mv is None and callable(encode_mv_fn):
                     mv = await _run_in_thread_shielded(
-                        encode_mv_fn, ex.text or path.name, device=device_used
+                        encode_mv_fn, ex.text or safe_name, device=device_used
                     )
                 uid = (
                     f"{path_str}#page={ex.page}"
@@ -1385,7 +1427,7 @@ class MediaIndexer:
                 if strict_decode:
                     raise ValueError(f"Failed to decode audio file: {path.name}")
                 fallback_mat = await _run_in_thread_shielded(
-                    self.backend.encode_texts, [path.name], pool=use_pool, device=device_used
+                    self.backend.encode_texts, [safe_name], pool=use_pool, device=device_used
                 )
                 return _NonImageBuildResult(
                     vector=fallback_mat[0],
@@ -1403,7 +1445,7 @@ class MediaIndexer:
                     used_filename_fallback=True,
                     decode_fallback=True,
                 )
-            docs = [au.document or path.name for au in audio_units]
+            docs = [au.document or safe_name for au in audio_units]
             doc_vecs = await _run_in_thread_shielded(
                 self.backend.encode_texts, docs, pool=use_pool, device=device_used
             )
@@ -1412,7 +1454,7 @@ class MediaIndexer:
                 mv = None
                 if callable(encode_mv_fn):
                     mv = await _run_in_thread_shielded(
-                        encode_mv_fn, au.document or path.name, device=device_used
+                        encode_mv_fn, au.document or safe_name, device=device_used
                     )
                 unit_records.append(
                     UnitRecord(
@@ -1501,7 +1543,7 @@ class MediaIndexer:
 
             # 2) Video soundtrack through the 30 s audio-as-described-text pipeline.
             if audio_units:
-                docs = [au.document or path.name for au in audio_units]
+                docs = [au.document or safe_name for au in audio_units]
                 doc_vecs = await _run_in_thread_shielded(
                     self.backend.encode_texts, docs, pool=use_pool, device=device_used
                 )
@@ -1510,7 +1552,7 @@ class MediaIndexer:
                     mv = None
                     if callable(encode_mv_fn):
                         mv = await _run_in_thread_shielded(
-                            encode_mv_fn, au.document or path.name, device=device_used
+                            encode_mv_fn, au.document or safe_name, device=device_used
                         )
                     unit_records.append(
                         UnitRecord(
@@ -1533,7 +1575,7 @@ class MediaIndexer:
                 if strict_decode:
                     raise ValueError(f"Failed to decode video file: {path.name}")
                 fallback_mat = await _run_in_thread_shielded(
-                    self.backend.encode_texts, [path.name], pool=use_pool, device=device_used
+                    self.backend.encode_texts, [safe_name], pool=use_pool, device=device_used
                 )
                 pooled_inputs.append(fallback_mat[0])
                 unit_records.append(
@@ -1860,6 +1902,22 @@ class MediaIndexer:
                     use_deepseek,
                 ) in chunk:
                     path_str = str(file_path)
+                    if kind in ("audio", "video"):
+                        read_others.append(
+                            (
+                                root_str,
+                                path_str,
+                                file_path,
+                                rel_path,
+                                kind,
+                                b"",
+                                "",
+                                st_size,
+                                st_mtime_ns,
+                                use_deepseek,
+                            )
+                        )
+                        continue
                     try:
                         raw_bytes, digest, real_size, real_mtime = read_regular_file_bytes(
                             file_path,
@@ -2024,62 +2082,101 @@ class MediaIndexer:
                         if not self._pause_event.is_set():
                             paused_mid_run = True
                             break
+                        media_snap: _FileSnapshot | None = None
                         try:
-                            async with self.gpu.inference_slot(
-                                effective_req, with_audio=kind in ("audio", "video")
-                            ) as device_used:
-                                build_res = await self._build_non_image_units(
-                                    path=file_path,
-                                    root_str=root_str,
-                                    kind=kind,
-                                    raw_bytes=raw_bytes,
-                                    use_pool=use_pool,
-                                    device_used=device_used,
-                                    deepseek_ocr=use_deepseek,
+                            if kind in ("audio", "video"):
+                                try:
+                                    media_snap = await _run_in_thread_shielded(
+                                        _create_stable_media_snapshot,
+                                        file_path,
+                                        root_fd=root_fds[root_str],
+                                        relative_path=rel_path,
+                                    )
+                                except OSError as exc:
+                                    err_msg = str(exc)
+                                    errors[path_str] = err_msg
+                                    if not isinstance(exc, FileNotFoundError):
+                                        self.store.record_file_failure(
+                                            path=path_str,
+                                            root_path=root_str,
+                                            size=size,
+                                            mtime_ns=mtime_ns,
+                                            layout_space_id=layout_id,
+                                            error=err_msg,
+                                            pipeline_sig=self._pipeline_sig(kind),
+                                        )
+                                    req.advance(path_str)
+                                    continue
+                                digest = media_snap.sha256
+                                size = media_snap.size
+                                mtime_ns = media_snap.mtime_ns
+                            try:
+                                async with self.gpu.inference_slot(
+                                    effective_req, with_audio=kind in ("audio", "video")
+                                ) as device_used:
+                                    build_res = await self._build_non_image_units(
+                                        path=file_path,
+                                        root_str=root_str,
+                                        kind=kind,
+                                        raw_bytes=raw_bytes,
+                                        use_pool=use_pool,
+                                        device_used=device_used,
+                                        deepseek_ocr=use_deepseek,
+                                        decode_path=(
+                                            media_snap.decode_path
+                                            if media_snap is not None
+                                            else None
+                                        ),
+                                    )
+                            except Exception as exc:
+                                if (
+                                    isinstance(exc, ProtocolError)
+                                    and exc.code == "gpu_yield_blocked"
+                                ):
+                                    # A yield lease arrived mid-chunk: hold, then redo the rest of
+                                    # the chunk, instead of recording a failure.
+                                    lease_arrived = True
+                                    break
+                                err_msg = str(exc)
+                                errors[path_str] = err_msg
+                                req.advance(path_str)
+                                if _is_transient_device_error(exc):
+                                    # VRAM is transient, not a property of the file: retry next run.
+                                    continue
+                                self.store.record_file_failure(
+                                    path=path_str,
+                                    root_path=root_str,
+                                    size=size,
+                                    mtime_ns=mtime_ns,
+                                    layout_space_id=layout_id,
+                                    error=err_msg,
+                                    pipeline_sig=self._pipeline_sig(kind),
                                 )
-                        except Exception as exc:
-                            if isinstance(exc, ProtocolError) and exc.code == "gpu_yield_blocked":
-                                # A yield lease arrived mid-chunk: hold, then redo the rest of
-                                # the chunk, instead of recording a failure.
-                                lease_arrived = True
-                                break
-                            err_msg = str(exc)
-                            errors[path_str] = err_msg
-                            req.advance(path_str)
-                            if _is_transient_device_error(exc):
-                                # VRAM is transient, not a property of the file: retry next run.
                                 continue
-                            self.store.record_file_failure(
-                                path=path_str,
+
+                            wrote = self._commit_indexed_file(
+                                path=file_path,
                                 root_path=root_str,
+                                raw_bytes=raw_bytes,
+                                digest=digest,
                                 size=size,
                                 mtime_ns=mtime_ns,
-                                layout_space_id=layout_id,
-                                error=err_msg,
-                                pipeline_sig=self._pipeline_sig(kind),
+                                kind=kind,
+                                layout_id=layout_id,
+                                vec=build_res.vector,
+                                units=build_res.units,
+                                root_fd=root_fds[root_str],
+                                relative_path=rel_path,
+                                deepseek_ocr=use_deepseek,
+                                decode_fallback=build_res.decode_fallback,
                             )
-                            continue
-
-                        wrote = self._commit_indexed_file(
-                            path=file_path,
-                            root_path=root_str,
-                            raw_bytes=raw_bytes,
-                            digest=digest,
-                            size=size,
-                            mtime_ns=mtime_ns,
-                            kind=kind,
-                            layout_id=layout_id,
-                            vec=build_res.vector,
-                            units=build_res.units,
-                            root_fd=root_fds[root_str],
-                            relative_path=rel_path,
-                            deepseek_ocr=use_deepseek,
-                            decode_fallback=build_res.decode_fallback,
-                        )
-                        req.advance(path_str)
-                        if wrote:
-                            indexed += 1
-                            self._state.processed_in_run += 1
+                            req.advance(path_str)
+                            if wrote:
+                                indexed += 1
+                                self._state.processed_in_run += 1
+                        finally:
+                            if media_snap is not None:
+                                media_snap.close()
 
                 if paused_mid_run:
                     break
@@ -2828,6 +2925,13 @@ class MediaIndexer:
             protocol_version=PROTOCOL_VERSION_V2,
         )
 
+    def _encoder_provenance(self, mode: Literal["default", "custom_batch", "custom_single"]) -> str:
+        """Stable encoder provenance tag distinguishing default vs custom modality hooks."""
+        if mode == "default":
+            return "default"
+        cls = type(self.backend)
+        return f"{mode}:{cls.__module__}.{cls.__qualname__}"
+
     def _extraction_key(
         self,
         modality: str,
@@ -2836,6 +2940,7 @@ class MediaIndexer:
         file_size: int | None = None,
         deepseek_ocr: bool = False,
         include_name: bool = False,
+        encoder_tag: str = "default",
     ) -> str:
         """Canonical extraction-pipeline key distinguishing extractors and settings."""
         suffix = path.suffix.lower()
@@ -2872,9 +2977,10 @@ class MediaIndexer:
             base = f"{modality}:{suffix}:{sig}:sr={self.audio_options.sample_rate}"
         else:
             base = f"{modality}:{suffix}"
+        tagged = f"{base}|enc={encoder_tag}"
         if include_name or (file_size == 0 and modality in ("document", "code", "pdf")):
-            return f"{base}|name={json.dumps(path.name, ensure_ascii=True)}"
-        return base
+            return f"{tagged}|name={json.dumps(path.name, ensure_ascii=True)}"
+        return tagged
 
     def _cache_space_key(
         self,
@@ -2915,6 +3021,12 @@ class MediaIndexer:
         encode_modality_batch = getattr(self.backend, "encode_modality_batch", None)
         encode_modality = getattr(self.backend, "encode_modality", None)
         has_custom_encoder = callable(encode_modality_batch) or callable(encode_modality)
+        if callable(encode_modality_batch):
+            lookup_encoder_tag = self._encoder_provenance("custom_batch")
+        elif callable(encode_modality):
+            lookup_encoder_tag = self._encoder_provenance("custom_single")
+        else:
+            lookup_encoder_tag = "default"
 
         # 1) Group by (modality, space_id, extraction_key) for cache lookups & deduplication.
         by_group: dict[tuple[str, str, str], list[tuple[int, _PathCheck]]] = {}
@@ -2926,6 +3038,7 @@ class MediaIndexer:
                 chk.resolved,
                 file_size=chk.size,
                 include_name=idx in _force_name_indices,
+                encoder_tag=lookup_encoder_tag,
             )
             by_group.setdefault((chk.modality, spec.space_id, ext_key), []).append((idx, chk))
 
@@ -2959,7 +3072,11 @@ class MediaIndexer:
                     if chk.sha256 in ephemeral:
                         continue
                     n_ext = self._extraction_key(
-                        modality, chk.resolved, file_size=chk.size, include_name=True
+                        modality,
+                        chk.resolved,
+                        file_size=chk.size,
+                        include_name=True,
+                        encoder_tag=lookup_encoder_tag,
                     )
                     n_space = self._cache_space_key(
                         space_id, modality, pool=use_pool, extraction_key=n_ext
@@ -3031,7 +3148,11 @@ class MediaIndexer:
                     eph = ephemeral.get(chk.sha256)
                     if eph is None and named_ephemeral:
                         n_ext = self._extraction_key(
-                            modality, chk.resolved, file_size=chk.size, include_name=True
+                            modality,
+                            chk.resolved,
+                            file_size=chk.size,
+                            include_name=True,
+                            encoder_tag=lookup_encoder_tag,
                         )
                         n_space = self._cache_space_key(
                             space_id, modality, pool=use_pool, extraction_key=n_ext
@@ -3099,6 +3220,19 @@ class MediaIndexer:
             retry_checks.extend(mismatched)
             return matched
 
+        async def _fail_encoded_group(
+            group: list[tuple[int, _PathCheck]],
+            rep_resolved: Path,
+            snap: _FileSnapshot,
+            status: str,
+            message: str,
+        ) -> None:
+            matched = await _verify_group(
+                group, rep_resolved, snap.sha256, snap.size, snap.mtime_ns
+            )
+            for idx, _ in matched:
+                failures[idx] = (status, message)
+
         async def _finalize_encoded_group(
             *,
             modality: str,
@@ -3112,13 +3246,15 @@ class MediaIndexer:
             source_unit_path: Path,
             used_filename_fallback: bool = False,
             store_image_bytes_for_loc: bool = False,
+            encoder_tag: str = "default",
         ) -> None:
             assert rep.resolved is not None
             vec_f32 = np.asarray(vec, dtype=np.float32)
             if vec_f32.ndim != 1 or int(vec_f32.shape[0]) != spec.dimension:
-                _fail_rep_and_requeue_others(
+                await _fail_encoded_group(
                     group,
                     rep.resolved,
+                    snap,
                     "error",
                     f"Vector dim mismatch: expected {spec.dimension}, got {vec_f32.shape}",
                 )
@@ -3151,6 +3287,7 @@ class MediaIndexer:
                     rep.resolved,
                     file_size=snap.size,
                     include_name=used_filename_fallback,
+                    encoder_tag=encoder_tag,
                 )
                 save_cache_space = self._cache_space_key(
                     space_id, modality, pool=use_pool, extraction_key=save_ext_key
@@ -3180,6 +3317,13 @@ class MediaIndexer:
                         )
                         continue
                     root_path = self.store.resolve_root_for_path(chk.resolved)
+                    persist_ext_key = self._extraction_key(
+                        modality,
+                        chk.resolved,
+                        file_size=chk.size,
+                        include_name=used_filename_fallback,
+                        encoder_tag=encoder_tag,
+                    )
                     self._commit_indexed_file(
                         path=chk.resolved,
                         root_path=root_path,
@@ -3191,6 +3335,7 @@ class MediaIndexer:
                         layout_id=space_id,
                         vec=vec_f32,
                         units=p_units,
+                        extraction_key=persist_ext_key,
                         decode_fallback=False,
                     )
                 if store_image_bytes_for_loc and raw_image_bytes is not None:
@@ -3257,7 +3402,10 @@ class MediaIndexer:
                             key = str(bi)
                             try:
                                 snap = await _run_in_thread_shielded(
-                                    _open_modality_snapshot, modality, rep.resolved
+                                    _open_modality_snapshot,
+                                    modality,
+                                    rep.resolved,
+                                    materialize_path=True,
                                 )
                             except FileNotFoundError as exc:
                                 _fail_rep_and_requeue_others(
@@ -3287,10 +3435,12 @@ class MediaIndexer:
                         except ProtocolError:
                             raise
                         except Exception as exc:
-                            for _, group, _ in active_groups:
+                            for _, group, snap in active_groups:
                                 _, rep = group[0]
                                 assert rep.resolved is not None
-                                _fail_rep_and_requeue_others(group, rep.resolved, "error", str(exc))
+                                await _fail_encoded_group(
+                                    group, rep.resolved, snap, "error", str(exc)
+                                )
                             continue
 
                         if batch_result is None:
@@ -3302,18 +3452,19 @@ class MediaIndexer:
                             continue
 
                         encoded_map, err_map = batch_result
+                        batch_encoder_tag = self._encoder_provenance("custom_batch")
                         for key, group, snap in active_groups:
                             _, rep = group[0]
                             assert rep.resolved is not None
                             if key in err_map:
-                                _fail_rep_and_requeue_others(
-                                    group, rep.resolved, "error", str(err_map[key])
+                                await _fail_encoded_group(
+                                    group, rep.resolved, snap, "error", str(err_map[key])
                                 )
                                 continue
                             entry = encoded_map.get(key)
                             if entry is None:
-                                _fail_rep_and_requeue_others(
-                                    group, rep.resolved, "error", "Backend returned no vector"
+                                await _fail_encoded_group(
+                                    group, rep.resolved, snap, "error", "Backend returned no vector"
                                 )
                                 continue
                             if isinstance(entry, tuple):
@@ -3330,6 +3481,7 @@ class MediaIndexer:
                                 vec=vec,
                                 raw_units=units,
                                 source_unit_path=snap.decode_path,
+                                encoder_tag=batch_encoder_tag,
                             )
                     finally:
                         for s in batch_snaps:
@@ -3339,6 +3491,7 @@ class MediaIndexer:
 
             if single_groups:
                 assert callable(encode_modality)
+                single_encoder_tag = self._encoder_provenance("custom_single")
                 for group in single_groups:
                     _, rep = group[0]
                     assert rep.resolved is not None
@@ -3346,7 +3499,10 @@ class MediaIndexer:
                     try:
                         try:
                             single_snap = await _run_in_thread_shielded(
-                                _open_modality_snapshot, modality, rep.resolved
+                                _open_modality_snapshot,
+                                modality,
+                                rep.resolved,
+                                materialize_path=True,
                             )
                         except FileNotFoundError as exc:
                             _fail_rep_and_requeue_others(group, rep.resolved, "missing", str(exc))
@@ -3370,7 +3526,9 @@ class MediaIndexer:
                         except ProtocolError:
                             raise
                         except Exception as exc:
-                            _fail_rep_and_requeue_others(group, rep.resolved, "error", str(exc))
+                            await _fail_encoded_group(
+                                group, rep.resolved, single_snap, "error", str(exc)
+                            )
                             continue
                         if out is None:
                             _handle_unhandled_custom(modality, space_id, ext_key, [group])
@@ -3386,6 +3544,7 @@ class MediaIndexer:
                             vec=vec,
                             raw_units=units,
                             source_unit_path=single_snap.decode_path,
+                            encoder_tag=single_encoder_tag,
                         )
                     finally:
                         if single_snap is not None:
@@ -3439,21 +3598,27 @@ class MediaIndexer:
                     _, rep = group[0]
                     assert rep.resolved is not None
                     if key in enc_errors:
-                        _fail_rep_and_requeue_others(group, rep.resolved, "error", enc_errors[key])
+                        await _fail_encoded_group(
+                            group, rep.resolved, snap, "error", enc_errors[key]
+                        )
                         continue
                     vec = encoded.get(key)
                     if vec is None:
-                        _fail_rep_and_requeue_others(
-                            group, rep.resolved, "error", "Backend returned no vector"
+                        await _fail_encoded_group(
+                            group, rep.resolved, snap, "error", "Backend returned no vector"
                         )
                         continue
-                    ocr_unit = (
-                        await _run_in_thread_shielded(
-                            extract_image_ocr_unit, snap.raw_bytes, options=self.document_options
-                        )
-                        if build_image_units
-                        else None
-                    )
+                    ocr_unit = None
+                    if build_image_units:
+                        try:
+                            ocr_unit = await _run_in_thread_shielded(
+                                extract_image_ocr_unit,
+                                snap.raw_bytes,
+                                options=self.document_options,
+                            )
+                        except Exception as exc:
+                            await _fail_encoded_group(group, rep.resolved, snap, "error", str(exc))
+                            continue
                     rep_units: list[UnitRecord] = []
                     if ocr_unit is not None:
                         rep_units = [
@@ -3527,7 +3692,7 @@ class MediaIndexer:
                 except ProtocolError:
                     raise
                 except Exception as exc:
-                    _fail_rep_and_requeue_others(group, rep.resolved, "error", str(exc))
+                    await _fail_encoded_group(group, rep.resolved, non_img_snap, "error", str(exc))
                     continue
 
                 await _finalize_encoded_group(

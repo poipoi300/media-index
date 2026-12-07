@@ -394,6 +394,7 @@ class MediaIndexStore:
                         source_size INTEGER NOT NULL,
                         source_mtime_ns INTEGER NOT NULL,
                         source_sha256 TEXT NOT NULL,
+                        extraction_key TEXT NOT NULL DEFAULT '',
                         updated_at REAL NOT NULL,
                         FOREIGN KEY (path) REFERENCES files(path) ON DELETE CASCADE
                     )
@@ -433,6 +434,7 @@ class MediaIndexStore:
                 self._migrate_files_casefold_columns()
                 self._migrate_pipeline_sig_columns()
                 self._migrate_file_vectors_provenance_columns()
+                self._migrate_units_provenance_columns()
                 self._migrate_ephemeral_unit_count_column()
                 self._conn.execute("CREATE INDEX IF NOT EXISTS idx_files_root ON files(root_path)")
                 self._conn.execute(
@@ -505,6 +507,16 @@ class MediaIndexStore:
         if "decode_fallback" not in cols:
             self._conn.execute(
                 "ALTER TABLE file_vectors ADD COLUMN decode_fallback INTEGER NOT NULL DEFAULT 0"
+            )
+
+    def _migrate_units_provenance_columns(self) -> None:
+        """Add extraction_key provenance column on legacy units tables."""
+        cols = {
+            str(row["name"]) for row in self._conn.execute("PRAGMA table_info(units)").fetchall()
+        }
+        if "extraction_key" not in cols:
+            self._conn.execute(
+                "ALTER TABLE units ADD COLUMN extraction_key TEXT NOT NULL DEFAULT ''"
             )
 
     def _migrate_ephemeral_unit_count_column(self) -> None:
@@ -905,12 +917,11 @@ class MediaIndexStore:
                         int(decode_fallback),
                     ),
                 )
-                stale_layouts: set[str] = set()
                 if pipeline_sig:
                     # Units and FTS rows are shared by path across layouts, so another
                     # layout's vectors for an older audio pipeline no longer match them. Drop
                     # them: that layout re-indexes the file and serves nothing stale meanwhile.
-                    stale_layouts.update(
+                    stale = [
                         str(row["layout_space_id"])
                         for row in self._conn.execute(
                             """
@@ -919,28 +930,16 @@ class MediaIndexStore:
                             """,
                             (path, layout_space_id, pipeline_sig),
                         ).fetchall()
-                    )
-                if extraction_key:
-                    stale_layouts.update(
-                        str(row["layout_space_id"])
-                        for row in self._conn.execute(
-                            """
-                            SELECT layout_space_id FROM file_vectors
-                            WHERE path = ? AND layout_space_id != ?
-                                AND extraction_key != '' AND extraction_key != ?
-                            """,
-                            (path, layout_space_id, extraction_key),
-                        ).fetchall()
-                    )
-                for other in stale_layouts:
-                    self._conn.execute(
-                        "DELETE FROM unit_vectors WHERE path = ? AND layout_space_id = ?",
-                        (path, other),
-                    )
-                    self._conn.execute(
-                        "DELETE FROM file_vectors WHERE path = ? AND layout_space_id = ?",
-                        (path, other),
-                    )
+                    ]
+                    for other in stale:
+                        self._conn.execute(
+                            "DELETE FROM unit_vectors WHERE path = ? AND layout_space_id = ?",
+                            (path, other),
+                        )
+                        self._conn.execute(
+                            "DELETE FROM file_vectors WHERE path = ? AND layout_space_id = ?",
+                            (path, other),
+                        )
                 self._conn.execute("DELETE FROM fts_files WHERE path = ?", (path,))
                 self._conn.execute(
                     "INSERT INTO fts_files (path, filename, stem) VALUES (?, ?, ?)",
@@ -970,9 +969,10 @@ class MediaIndexStore:
                                 unit_id, path, root_path, kind, unit_index,
                                 page, box_json, start_sec, end_sec, char_start, char_end,
                                 text, transcript, features_json, caption,
-                                source_size, source_mtime_ns, source_sha256, updated_at
+                                source_size, source_mtime_ns, source_sha256, extraction_key,
+                                updated_at
                             )
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             ON CONFLICT(unit_id) DO UPDATE SET
                                 root_path = excluded.root_path,
                                 kind = excluded.kind,
@@ -990,6 +990,7 @@ class MediaIndexStore:
                                 source_size = excluded.source_size,
                                 source_mtime_ns = excluded.source_mtime_ns,
                                 source_sha256 = excluded.source_sha256,
+                                extraction_key = excluded.extraction_key,
                                 updated_at = excluded.updated_at
                             """,
                             (
@@ -1011,6 +1012,7 @@ class MediaIndexStore:
                                 size,
                                 mtime_ns,
                                 digest,
+                                extraction_key,
                                 now,
                             ),
                         )
@@ -1658,14 +1660,19 @@ class MediaIndexStore:
         )
         if row is None:
             return None
+        unit_clauses = ["u.path = ?", "u.source_sha256 = ?", "uv.layout_space_id = ?"]
+        unit_params: list[object] = [path, expected_sha256, layout_space_id]
+        if extraction_key is not None:
+            unit_clauses.append("u.extraction_key = ?")
+            unit_params.append(extraction_key)
         cnt_row = self._conn.execute(
-            """
+            f"""
             SELECT COUNT(*) AS n
             FROM units u
             JOIN unit_vectors uv ON uv.unit_id = u.unit_id
-            WHERE u.path = ? AND u.source_sha256 = ? AND uv.layout_space_id = ?
+            WHERE {" AND ".join(unit_clauses)}
             """,
-            (path, expected_sha256, layout_space_id),
+            unit_params,
         ).fetchone()
         unit_count = int(cnt_row["n"]) if cnt_row is not None else 0
         if unit_count <= 0:
@@ -1694,8 +1701,13 @@ class MediaIndexStore:
         )
         if meta is None:
             return None
+        unit_clauses = ["u.path = ?", "u.source_sha256 = ?", "uv.layout_space_id = ?"]
+        unit_params: list[object] = [path, expected_sha256, layout_space_id]
+        if extraction_key is not None:
+            unit_clauses.append("u.extraction_key = ?")
+            unit_params.append(extraction_key)
         rows = self._conn.execute(
-            """
+            f"""
             SELECT
                 u.unit_id, u.path, u.root_path, u.kind,
                 u.page, u.box_json, u.start_sec, u.end_sec,
@@ -1704,10 +1716,10 @@ class MediaIndexStore:
                 uv.dim, uv.vector_blob, uv.multi_vector_blob
             FROM units u
             JOIN unit_vectors uv ON uv.unit_id = u.unit_id
-            WHERE u.path = ? AND u.source_sha256 = ? AND uv.layout_space_id = ?
+            WHERE {" AND ".join(unit_clauses)}
             ORDER BY u.unit_index
             """,
-            (path, expected_sha256, layout_space_id),
+            unit_params,
         ).fetchall()
         if not rows:
             return None

@@ -20,6 +20,7 @@ import pytest
 from PIL import Image
 
 import media_index.indexer as indexer_mod
+from media_index.audio import extract_audio_units as real_extract_audio_units
 from media_index.backend import (
     StubImageBackend,
     hash_regular_file_sha256,
@@ -33,7 +34,13 @@ from media_index.client import (
     MediaIndexClientError,
     _prepare_binary_buffers,
 )
-from media_index.documents import DocumentExtractionOptions, chunk_text_with_offsets
+from media_index.documents import (
+    DocumentExtractionOptions,
+    chunk_text_with_offsets,
+)
+from media_index.documents import (
+    extract_image_ocr_unit as real_extract_image_ocr_unit,
+)
 from media_index.gpu_manager import GpuResourceManager
 from media_index.indexer import MediaIndexer
 from media_index.protocol import (
@@ -1993,6 +2000,527 @@ async def test_r18_search_paths_uses_encode_modality_batch_for_compatible_space(
         assert hit["space_id"] == backend.layout_space_id("mean")
         assert hit["time_range"] == [1.0, 5.0]
         assert "<mark>" in (hit["snippet"] or "")
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_r21_embed_images_other_pool_preserves_existing_pool_file_vectors(
+    tmp_path: Path,
+) -> None:
+    """R21: v1 embed_images(pool='max', persist=True) must not wipe 'mean' file_vectors."""
+    folder = tmp_path / "ocr_root"
+    folder.mkdir()
+    img = folder / "poster.png"
+    _write_png(img, (180, 90, 40))
+
+    backend = StubImageBackend(dim=32)
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    await server.start()
+    try:
+        aclient = AsyncMediaIndexClient(sock_path)
+        added = await aclient.request(
+            {"cmd": "add_root", "root": str(folder), "deepseek_ocr": True}
+        )
+        assert added["ok"] is True
+
+        v1_idx = await aclient.request(
+            {"cmd": "index_folders", "roots": [str(folder)], "pool": "mean"}
+        )
+        assert v1_idx["ok"] is True
+        assert v1_idx["indexed"] == 1
+
+        resolved_str = str(img.resolve())
+        mean_before = await aclient.request({"cmd": "vectors", "pool": "mean"})
+        assert resolved_str in mean_before["vectors"]
+
+        max_emb = await aclient.request(
+            {"cmd": "embed_images", "paths": [str(img)], "pool": "max", "persist": True}
+        )
+        assert max_emb["ok"] is True
+
+        mean_after = await aclient.request({"cmd": "vectors", "pool": "mean"})
+        max_after = await aclient.request({"cmd": "vectors", "pool": "max"})
+        assert resolved_str in mean_after["vectors"]
+        assert resolved_str in max_after["vectors"]
+
+        sha = hashlib.sha256(img.read_bytes()).hexdigest()
+        mean_units = store.load_units_for_file(
+            path=resolved_str,
+            layout_space_id=backend.layout_space_id("mean"),
+            expected_sha256=sha,
+        )
+        assert mean_units is not None and len(mean_units) == 1
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_r19_v1_audio_index_uses_stable_snapshot_against_mid_decode_edit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R19: v1 index_folders hashes & decodes audio from a private snapshot to prevent poisoning."""
+    folder = tmp_path / "audio_root"
+    folder.mkdir()
+    clip = folder / "clip.wav"
+    _write_wav(clip, freq_hz=220.0, duration_s=0.2)
+    orig_bytes = clip.read_bytes()
+    orig_st = clip.stat()
+    orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+
+    repl_wav = tmp_path / "repl.wav"
+    _write_wav(repl_wav, freq_hz=1200.0, duration_s=0.4)
+    repl_bytes = repl_wav.read_bytes()
+    repl_sha = hashlib.sha256(repl_bytes).hexdigest()
+    assert repl_sha != orig_sha
+
+    observed_paths: list[Path] = []
+    observed_modes: list[int] = []
+    observed_decoded_shas: list[str] = []
+
+    def _racy_extract_audio(path: Path, *args: Any, **kwargs: Any) -> Any:
+        # Simulate live file replacement between hash and decode, then restore before commit.
+        clip.write_bytes(repl_bytes)
+        observed_paths.append(path)
+        observed_modes.append(stat.S_IMODE(path.lstat().st_mode))
+        observed_decoded_shas.append(hashlib.sha256(path.read_bytes()).hexdigest())
+        try:
+            return real_extract_audio_units(path, *args, **kwargs)
+        finally:
+            clip.write_bytes(orig_bytes)
+            os.utime(clip, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+
+    backend = StubImageBackend(dim=32)
+    # Compute reference vectors without race for orig vs repl.
+    ref_store, _ref_idx, ref_srv, ref_sd, ref_sp = _make_server(tmp_path / "ref_db", backend)
+    await ref_srv.start()
+    try:
+        ref_client = AsyncMediaIndexClient(ref_sp)
+        ref_orig = await ref_client.embed_paths([str(clip)], binary=True)
+        ref_repl = await ref_client.embed_paths([str(repl_wav)], binary=True)
+        orig_vec = ref_orig.vector_for(ref_orig.header["items"][0])
+        repl_vec = ref_repl.vector_for(ref_repl.header["items"][0])
+        assert orig_vec is not None and repl_vec is not None
+        assert not np.allclose(orig_vec, repl_vec)
+    finally:
+        await ref_srv.stop()
+        ref_store.close()
+        ref_sd.cleanup()
+
+    monkeypatch.setattr(indexer_mod, "extract_audio_units", _racy_extract_audio)
+    store, _indexer, server, sock_dir, sock_path = _make_server(
+        tmp_path / "db", StubImageBackend(dim=32)
+    )
+    await server.start()
+    try:
+        aclient = AsyncMediaIndexClient(sock_path)
+        v1 = await aclient.request({"cmd": "index_folders", "roots": [str(folder)]})
+        assert v1["ok"] is True
+        assert v1["indexed"] == 1
+        assert len(observed_paths) == 1
+        assert observed_paths[0] != clip.resolve()
+        assert observed_modes == [0o600]
+        assert observed_decoded_shas == [orig_sha]
+        assert not observed_paths[0].exists()
+
+        # V2 must return the original WAV's vector under orig_sha, never repl_wav's vector.
+        v2 = await aclient.embed_paths([str(clip)], binary=True)
+        item = v2.header["items"][0]
+        assert item["status"] == "ok"
+        assert item["sha256"] == orig_sha
+        v2_vec = v2.vector_for(item)
+        assert v2_vec is not None
+        assert np.allclose(v2_vec, orig_vec)
+        assert not np.allclose(v2_vec, repl_vec)
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_r20_custom_path_reading_encoders_receive_private_snapshots(
+    tmp_path: Path,
+) -> None:
+    """R20: custom path-reading encoders receive 0600 snapshots for image/doc, never live paths."""
+    img = tmp_path / "scene.png"
+    _write_png(img, (240, 20, 20))
+    orig_img_bytes = img.read_bytes()
+    orig_img_sha = hashlib.sha256(orig_img_bytes).hexdigest()
+
+    repl_img = tmp_path / "repl.png"
+    _write_png(repl_img, (20, 20, 240))
+    repl_img_bytes = repl_img.read_bytes()
+
+    doc = tmp_path / "story.txt"
+    doc.write_text("original alpine meadow", encoding="utf-8")
+    orig_doc_bytes = doc.read_bytes()
+    orig_doc_sha = hashlib.sha256(orig_doc_bytes).hexdigest()
+    repl_doc_bytes = b"replacement submarine trench"
+
+    live_replacements = {
+        ".png": (img, repl_img_bytes),
+        ".txt": (doc, repl_doc_bytes),
+    }
+
+    class _PathReadingBatchBackend(StubImageBackend):
+        def __init__(self) -> None:
+            super().__init__(dim=32, model_id="path-reader-batch-v1", simulate_gpu=False)
+            self.observed: list[tuple[str, Path, int]] = []
+
+        def encode_modality_batch(
+            self,
+            modality: str,
+            items: Sequence[tuple[str, Path, bytes]],
+            *,
+            pool: PoolMode = "mean",
+            device: DeviceUsed = "cpu",
+        ) -> tuple[dict[str, tuple[np.ndarray, list[UnitRecord]]], dict[str, str]] | None:
+            _ = device
+            if modality not in ("image", "document"):
+                return None
+            out: dict[str, tuple[np.ndarray, list[UnitRecord]]] = {}
+            for key, decode_path, _ignored_raw in items:
+                live_target, repl_b = live_replacements[decode_path.suffix]
+                live_target.write_bytes(repl_b)
+                self.observed.append(
+                    (modality, decode_path, stat.S_IMODE(decode_path.lstat().st_mode))
+                )
+                disk_bytes = decode_path.read_bytes()
+                if modality == "image":
+                    vecs, _ = self.encode_image_bytes([(key, disk_bytes)], pool=pool)
+                    vec = vecs[key]
+                    text = ""
+                else:
+                    text = disk_bytes.decode("utf-8", errors="replace")
+                    vec = self.encode_texts([text], pool=pool)[0]
+                out[key] = (
+                    vec,
+                    [
+                        UnitRecord(
+                            unit_id=f"{decode_path}#{modality}=0",
+                            kind=modality,
+                            unit_index=0,
+                            text=text,
+                            vector=vec,
+                        )
+                    ],
+                )
+            return out, {}
+
+    backend = _PathReadingBatchBackend()
+    expected_img_vec = backend.encode_image_bytes([("k", orig_img_bytes)], pool="mean")[0]["k"]
+    repl_img_vec = backend.encode_image_bytes([("k", repl_img_bytes)], pool="mean")[0]["k"]
+    expected_doc_vec = backend.encode_texts(["original alpine meadow"], pool="mean")[0]
+    repl_doc_vec = backend.encode_texts(["replacement submarine trench"], pool="mean")[0]
+    assert not np.allclose(expected_img_vec, repl_img_vec)
+    assert not np.allclose(expected_doc_vec, repl_doc_vec)
+
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    await server.start()
+    try:
+        aclient = AsyncMediaIndexClient(sock_path)
+        emb = await aclient.embed_paths([str(img), str(doc)], binary=True)
+        it_img, it_doc = emb.header["items"]
+        assert it_img["status"] == "ok" and it_img["sha256"] == orig_img_sha
+        assert it_doc["status"] == "ok" and it_doc["sha256"] == orig_doc_sha
+        img_vec = emb.vector_for(it_img)
+        doc_vec = emb.vector_for(it_doc)
+        assert img_vec is not None and np.allclose(img_vec, expected_img_vec)
+        assert doc_vec is not None and np.allclose(doc_vec, expected_doc_vec)
+
+        # Restore original files and test search_paths as well.
+        img.write_bytes(orig_img_bytes)
+        doc.write_bytes(orig_doc_bytes)
+        searched = await aclient.search_paths(
+            [str(img), str(doc)], "original alpine meadow", top_k=5
+        )
+        assert searched["ok"] is True
+        by_path = {h["path"]: h for h in searched["hits"]}
+        assert set(by_path.keys()) == {str(img), str(doc)}
+        assert by_path[str(img)]["sha256"] == orig_img_sha
+        assert by_path[str(doc)]["sha256"] == orig_doc_sha
+        assert "alpine" in (by_path[str(doc)]["snippet"] or "").lower()
+
+        # Every custom encoder call received a private 0600 temp snapshot that was cleaned up.
+        assert len(backend.observed) == 4
+        live_resolved = {img.resolve(), doc.resolve()}
+        for _mod, snap_path, mode in backend.observed:
+            assert snap_path not in live_resolved
+            assert snap_path.suffix in (".png", ".txt")
+            assert mode == 0o600
+            assert not snap_path.exists()
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+    # Also verify single-item encode_modality receives a private 0600 snapshot.
+    doc.write_bytes(orig_doc_bytes)
+
+    class _PathReadingSingleBackend(StubImageBackend):
+        def __init__(self) -> None:
+            super().__init__(dim=32, model_id="path-reader-single-v1", simulate_gpu=False)
+            self.observed_path: Path | None = None
+            self.observed_mode: int | None = None
+
+        def encode_modality(
+            self,
+            modality: str,
+            path: Path,
+            raw_bytes: bytes,
+            *,
+            pool: PoolMode = "mean",
+            device: DeviceUsed = "cpu",
+        ) -> tuple[np.ndarray, list[UnitRecord]] | None:
+            _ = (raw_bytes, device)
+            if modality != "document":
+                return None
+            doc.write_bytes(repl_doc_bytes)
+            self.observed_path = path
+            self.observed_mode = stat.S_IMODE(path.lstat().st_mode)
+            text = path.read_text(encoding="utf-8")
+            vec = self.encode_texts([text], pool=pool)[0]
+            return vec, [
+                UnitRecord(
+                    unit_id=f"{path}#document=0",
+                    kind="document",
+                    unit_index=0,
+                    text=text,
+                    vector=vec,
+                )
+            ]
+
+    s_backend = _PathReadingSingleBackend()
+    s_store, _s_idx, s_srv, s_sd, s_sp = _make_server(tmp_path / "db_single", s_backend)
+    await s_srv.start()
+    try:
+        s_client = AsyncMediaIndexClient(s_sp)
+        s_emb = await s_client.embed_paths([str(doc)], binary=True)
+        s_item = s_emb.header["items"][0]
+        assert s_item["status"] == "ok" and s_item["sha256"] == orig_doc_sha
+        s_vec = s_emb.vector_for(s_item)
+        assert s_vec is not None
+        assert np.allclose(s_vec, s_backend.encode_texts(["original alpine meadow"])[0])
+        assert s_backend.observed_path is not None
+        assert s_backend.observed_path != doc.resolve()
+        assert s_backend.observed_path.suffix == ".txt"
+        assert s_backend.observed_mode == 0o600
+        assert not s_backend.observed_path.exists()
+    finally:
+        await s_srv.stop()
+        s_store.close()
+        s_sd.cleanup()
+
+
+async def test_r17_empty_txt_with_non_utf8_surrogate_basename_succeeds(tmp_path: Path) -> None:
+    """R17: empty .txt with surrogate-escaped non-UTF-8 byte in basename encodes cleanly."""
+    raw_dir = os.fsencode(tmp_path)
+    bad_txt_bytes = raw_dir + b"/bad\xff.txt"
+    with open(bad_txt_bytes, "wb"):
+        pass
+    bad_txt = os.fsdecode(bad_txt_bytes)
+    empty_sha = hashlib.sha256(b"").hexdigest()
+
+    backend = StubImageBackend(dim=32)
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    await server.start()
+    try:
+        aclient = AsyncMediaIndexClient(sock_path)
+        inline_resp = await aclient.embed_paths([bad_txt], binary=False)
+        assert inline_resp["ok"] is True
+        it_inline = inline_resp["items"][0]
+        assert it_inline["status"] == "ok"
+        assert it_inline["path"] == bad_txt
+        assert it_inline["sha256"] == empty_sha
+
+        bin_resp = await aclient.embed_paths([bad_txt], binary=True)
+        assert bin_resp.header["ok"] is True
+        it_bin = bin_resp.header["items"][0]
+        assert it_bin["status"] == "ok"
+        assert it_bin["path"] == bad_txt
+        assert it_bin["sha256"] == empty_sha
+        bin_vec = bin_resp.vector_for(it_bin)
+        assert bin_vec is not None
+        assert np.allclose(it_inline["vector"], bin_vec)
+
+        searched = await aclient.search_paths([bad_txt], "bad", top_k=5)
+        assert searched["ok"] is True
+        assert len(searched["hits"]) == 1
+        assert searched["hits"][0]["path"] == bad_txt
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_r18_v1_default_vector_does_not_bypass_custom_batch_encoder_sharing_default_space(
+    tmp_path: Path,
+) -> None:
+    """R18: v1 default audio row must not bypass a custom encode_modality_batch sharing space_id."""
+    folder = tmp_path / "audio_shared"
+    folder.mkdir()
+    wav = folder / "melody.wav"
+    _write_wav(wav, freq_hz=440.0, duration_s=0.2)
+
+    class _CustomBatchSharedSpaceBackend(StubImageBackend):
+        def __init__(self) -> None:
+            super().__init__(dim=32, model_id="shared-default-v1", simulate_gpu=False)
+            self.batch_calls = 0
+
+        def encode_modality_batch(
+            self,
+            modality: str,
+            items: Sequence[tuple[str, Path, bytes]],
+            *,
+            pool: PoolMode = "mean",
+            device: DeviceUsed = "cpu",
+        ) -> tuple[dict[str, tuple[np.ndarray, list[UnitRecord]]], dict[str, str]] | None:
+            _ = device
+            if modality != "audio":
+                return None
+            self.batch_calls += 1
+            vec = self.encode_texts(["custom batch sentinel embedding"], pool=pool)[0]
+            out: dict[str, tuple[np.ndarray, list[UnitRecord]]] = {}
+            for key, decode_path, _ in items:
+                out[key] = (
+                    vec,
+                    [
+                        UnitRecord(
+                            unit_id=f"{decode_path}#audio=0",
+                            kind="audio",
+                            unit_index=0,
+                            start_sec=0.5,
+                            end_sec=2.5,
+                            text="Custom batch sentinel audio description",
+                            vector=vec,
+                        )
+                    ],
+                )
+            return out, {}
+
+    shared_store = MediaIndexStore(tmp_path / "shared_db" / "index.db")
+    try:
+        # 1) V1 indexes the WAV using the default pipeline under model_id='shared-default-v1'.
+        v1_backend = StubImageBackend(dim=32, model_id="shared-default-v1", simulate_gpu=False)
+        _, _idx1, srv1, sd1, sp1 = _make_server(tmp_path / "s1", v1_backend, store=shared_store)
+        await srv1.start()
+        try:
+            c1 = AsyncMediaIndexClient(sp1)
+            idx_resp = await c1.request({"cmd": "index_folders", "roots": [str(folder)]})
+            assert idx_resp["ok"] is True
+            assert idx_resp["indexed"] == 1
+            v1_vecs = await c1.request({"cmd": "vectors"})
+            v1_default_vec = np.asarray(v1_vecs["vectors"][str(wav.resolve())], dtype=np.float32)
+        finally:
+            await srv1.stop()
+            sd1.cleanup()
+
+        # 2) V2 runs with custom encode_modality_batch sharing the EXACT same default space_id.
+        custom_backend = _CustomBatchSharedSpaceBackend()
+        assert custom_backend.layout_space_id("mean") == v1_backend.layout_space_id("mean")
+        expected_custom_vec = custom_backend.encode_texts(
+            ["custom batch sentinel embedding"], pool="mean"
+        )[0]
+        assert not np.allclose(v1_default_vec, expected_custom_vec)
+
+        _, _idx2, srv2, sd2, sp2 = _make_server(tmp_path / "s2", custom_backend, store=shared_store)
+        await srv2.start()
+        try:
+            c2 = AsyncMediaIndexClient(sp2)
+            emb = await c2.embed_paths([str(wav)], binary=True)
+            item = emb.header["items"][0]
+            assert item["status"] == "ok"
+            assert custom_backend.batch_calls == 1
+            vec = emb.vector_for(item)
+            assert vec is not None
+            assert np.allclose(vec, expected_custom_vec)
+            assert not np.allclose(vec, v1_default_vec)
+
+            searched = await c2.search_paths([str(wav)], "custom batch sentinel", top_k=5)
+            assert searched["ok"] is True
+            assert custom_backend.batch_calls == 2
+            assert len(searched["hits"]) == 1
+            assert searched["hits"][0]["time_range"] == [0.5, 2.5]
+        finally:
+            await srv2.stop()
+            sd2.cleanup()
+    finally:
+        shared_store.close()
+
+
+async def test_r22_single_image_ocr_exception_does_not_abort_search_paths_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R22: per-image OCR exception reports status='error' without aborting healthy siblings."""
+    boom_img = tmp_path / "boom.png"
+    good_img = tmp_path / "good.png"
+    _write_png(boom_img, (235, 10, 10))
+    _write_png(good_img, (220, 30, 30))
+    boom_bytes = boom_img.read_bytes()
+
+    def _flaky_ocr(raw_bytes: bytes, *args: Any, **kwargs: Any) -> Any:
+        if raw_bytes == boom_bytes:
+            raise RuntimeError("ocr backend crashed on image")
+        return real_extract_image_ocr_unit(raw_bytes, *args, **kwargs)
+
+    monkeypatch.setattr(indexer_mod, "extract_image_ocr_unit", _flaky_ocr)
+
+    backend = StubImageBackend(dim=32)
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    await server.start()
+    try:
+        aclient = AsyncMediaIndexClient(sock_path)
+        res = await aclient.search_paths([str(boom_img), str(good_img)], "red", top_k=10)
+        assert res["ok"] is True
+        hit_paths = [h["path"] for h in res["hits"]]
+        assert hit_paths == [str(good_img)]
+        assert len(res["statuses"]) == 1
+        assert res["statuses"][0]["path"] == str(boom_img)
+        assert res["statuses"][0]["status"] == "error"
+        assert "ocr backend crashed on image" in res["statuses"][0]["error"]
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_r23_four_unchanged_corrupt_wav_copies_all_report_decode_error(
+    tmp_path: Path,
+) -> None:
+    """R23: four identical corrupt WAV copies all report the decode error, not file-changed."""
+    copies: list[Path] = []
+    for i in range(4):
+        p = tmp_path / f"corrupt_{i}.wav"
+        p.write_bytes(b"RIFF_IDENTICAL_CORRUPT_WAV_PAYLOAD")
+        copies.append(p)
+    copy_strs = [str(p) for p in copies]
+
+    backend = StubImageBackend(dim=32)
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    await server.start()
+    try:
+        aclient = AsyncMediaIndexClient(sock_path)
+        emb = await aclient.embed_paths(copy_strs, binary=True)
+        assert emb.header["ok"] is True
+        assert emb.header["total_binary_bytes"] == 0
+        assert len(emb.header["items"]) == 4
+        for item in emb.header["items"]:
+            assert item["status"] == "error"
+            assert "Failed to decode audio file" in item["error"]
+            assert "File changed during encoding" not in item["error"]
+
+        searched = await aclient.search_paths(copy_strs, "corrupt", top_k=10)
+        assert searched["ok"] is True
+        assert searched["hits"] == []
+        assert len(searched["statuses"]) == 4
+        for st in searched["statuses"]:
+            assert st["status"] == "error"
+            assert "Failed to decode audio file" in st["error"]
+            assert "File changed during encoding" not in st["error"]
     finally:
         await server.stop()
         store.close()
