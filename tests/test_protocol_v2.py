@@ -7,6 +7,7 @@ import errno
 import gc
 import hashlib
 import json
+import logging
 import os
 import stat
 import tempfile
@@ -2921,3 +2922,218 @@ async def test_r26_snapshot_enospc_not_cached_as_source_file_failure(
         await server.stop()
         store.close()
         sock_dir.cleanup()
+
+
+async def test_r26_snapshot_enospc_preserved_when_cleanup_raises_eio(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R26: cleanup EIO after snapshot ENOSPC preserves _SnapshotStorageError."""
+    folder = tmp_path / "audio_r26_eio"
+    folder.mkdir()
+    wav = folder / "valid.wav"
+    _write_wav(wav, freq_hz=440.0, duration_s=0.2)
+
+    snap_tmp = tmp_path / "snap_tmp"
+    snap_tmp.mkdir()
+    real_fdopen = os.fdopen
+    real_cleanup = tempfile.TemporaryDirectory.cleanup
+    inject_faults = True
+
+    class _EnospcWriter:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def write(self, data: bytes) -> int:
+            _ = data
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def flush(self) -> None:
+            self._inner.flush()
+
+        def close(self) -> None:
+            self._inner.close()
+
+    def _faulty_fdopen(fd: int, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        fh = real_fdopen(fd, mode, *args, **kwargs)
+        if inject_faults and mode == "wb":
+            return _EnospcWriter(fh)
+        return fh
+
+    def _faulty_cleanup(self: tempfile.TemporaryDirectory[str]) -> None:
+        if inject_faults and Path(self.name).parent == snap_tmp:
+            raise OSError(errno.EIO, "Input/output error during cleanup")
+        real_cleanup(self)
+
+    backend = StubImageBackend(dim=32)
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    monkeypatch.setattr(tempfile, "tempdir", str(snap_tmp))
+    monkeypatch.setattr(os, "fdopen", _faulty_fdopen)
+    monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", _faulty_cleanup)
+    await server.start()
+    try:
+        aclient = AsyncMediaIndexClient(sock_path)
+        resolved_str = str(wav.resolve())
+        with caplog.at_level(logging.WARNING, logger="media_index.indexer"):
+            run1 = await aclient.request({"cmd": "index_folders", "roots": [str(folder)]})
+        assert run1["ok"] is True
+        assert run1["indexed"] == 0
+        assert run1["failed"] == 1
+        assert run1["failed_files"] == 0
+        assert "No space left on device" in run1["errors"][resolved_str]
+        assert store.get_file_failure(resolved_str, backend.layout_space_id("mean")) is None
+        assert any("Input/output error during cleanup" in rec.message for rec in caplog.records)
+
+        inject_faults = False
+        run2 = await aclient.request({"cmd": "index_folders", "roots": [str(folder)]})
+        assert run2["ok"] is True
+        assert run2["indexed"] == 1
+        assert run2["skipped"] == 0
+        assert run2["failed"] == 0
+    finally:
+        inject_faults = False
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_r27_v1_whitespace_text_not_promoted_to_shared_v2_cache(
+    tmp_path: Path,
+) -> None:
+    """R27: persisting a v1-indexed whitespace text file preserves filename provenance."""
+    folder = tmp_path / "docs_r27"
+    folder.mkdir()
+    birds = folder / "birds.txt"
+    birds.write_text("   \n\t  ", encoding="utf-8")
+
+    unindexed_dir = tmp_path / "other_r27"
+    unindexed_dir.mkdir()
+    earthquakes = unindexed_dir / "earthquakes.txt"
+    earthquakes.write_text("   \n\t  ", encoding="utf-8")
+
+    backend = StubImageBackend(dim=32)
+    for use_need_units in (False, True):
+        db_dir = tmp_path / f"db_{int(use_need_units)}"
+        store, _indexer, server, sock_dir, sock_path = _make_server(db_dir, backend)
+        await server.start()
+        try:
+            aclient = AsyncMediaIndexClient(sock_path)
+            idx = await aclient.request({"cmd": "index_folders", "roots": [str(folder)]})
+            assert idx["ok"] is True
+            assert idx["indexed"] == 1
+
+            if use_need_units:
+                scored = await aclient.request(
+                    {
+                        "cmd": "score_paths",
+                        "query": "birds",
+                        "paths": [str(birds)],
+                        "persist": True,
+                    }
+                )
+                assert scored["ok"] is True
+            else:
+                emb1 = await aclient.request(
+                    {"cmd": "embed_paths", "paths": [str(birds)], "persist": True}
+                )
+                assert emb1["ok"] is True
+
+            emb_birds = await aclient.request(
+                {"cmd": "embed_paths", "paths": [str(birds)], "persist": False}
+            )
+            emb_quakes = await aclient.request(
+                {"cmd": "embed_paths", "paths": [str(earthquakes)], "persist": True}
+            )
+            assert emb_birds["ok"] is True
+            assert emb_quakes["ok"] is True
+            birds_vec = np.asarray(emb_birds["items"][0]["vector"], dtype=np.float32)
+            quakes_vec = np.asarray(emb_quakes["items"][0]["vector"], dtype=np.float32)
+            assert not np.allclose(birds_vec, quakes_vec)
+            expected_quakes = np.asarray(
+                backend.encode_texts(["earthquakes.txt"])[0], dtype=np.float32
+            )
+            expected_quakes = expected_quakes / np.linalg.norm(expected_quakes)
+            assert np.allclose(quakes_vec, expected_quakes, atol=1e-5)
+        finally:
+            await server.stop()
+            store.close()
+            sock_dir.cleanup()
+
+
+def test_r28_v2_variant_reads_use_single_sql_snapshot(tmp_path: Path) -> None:
+    """R28: get_v2_variant_vector and load_v2_variant_units each execute one SQL statement."""
+    db_path = tmp_path / "r28.sqlite"
+    writer = MediaIndexStore(db_path)
+    reader = MediaIndexStore(db_path)
+    try:
+        sha = "a" * 64
+        space = "stub:default:mean"
+        ext = "text|v1|pool=mean"
+        v1_vec = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        v2_vec = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32)
+        writer.upsert_v2_variant(
+            sha256=sha,
+            layout_space_id=space,
+            extraction_key=ext,
+            vector=v1_vec,
+            units=[
+                UnitRecord(unit_id="p#u0", kind="text", unit_index=0, text="one", vector=v1_vec)
+            ],
+            source_path="/tmp/p.txt",
+            model_id="stub",
+            representation="single",
+            decode_fallback=False,
+        )
+
+        queries: list[str] = []
+        reader._conn.set_trace_callback(queries.append)
+
+        got_vec = reader.get_v2_variant_vector(
+            sha256=sha, layout_space_id=space, extraction_key=ext
+        )
+        assert got_vec is not None
+        assert np.allclose(got_vec[0], v1_vec)
+        assert got_vec[1] == 1
+        assert len(queries) == 1, f"expected 1 SQL statement, saw {queries}"
+
+        queries.clear()
+        got_units = reader.load_v2_variant_units(
+            sha256=sha, layout_space_id=space, extraction_key=ext, path="/tmp/p.txt"
+        )
+        assert got_units is not None
+        assert np.allclose(got_units[0], v1_vec)
+        assert len(got_units[1]) == 1
+        assert got_units[1][0].vector is not None
+        assert np.allclose(got_units[1][0].vector, v1_vec)
+        assert len(queries) == 1, f"expected 1 SQL statement, saw {queries}"
+
+        writer.upsert_v2_variant(
+            sha256=sha,
+            layout_space_id=space,
+            extraction_key=ext,
+            vector=v2_vec,
+            units=[
+                UnitRecord(unit_id="p#u0", kind="text", unit_index=0, text="a", vector=v2_vec),
+                UnitRecord(unit_id="p#u1", kind="text", unit_index=1, text="b", vector=v2_vec),
+            ],
+            source_path="/tmp/p.txt",
+            model_id="stub",
+            representation="single",
+            decode_fallback=False,
+        )
+        got_vec2 = reader.get_v2_variant_vector(
+            sha256=sha, layout_space_id=space, extraction_key=ext
+        )
+        assert got_vec2 is not None
+        assert np.allclose(got_vec2[0], v2_vec)
+        assert got_vec2[1] == 2
+        got_units2 = reader.load_v2_variant_units(
+            sha256=sha, layout_space_id=space, extraction_key=ext, path="/tmp/p.txt"
+        )
+        assert got_units2 is not None
+        assert np.allclose(got_units2[0], v2_vec)
+        assert len(got_units2[1]) == 2
+    finally:
+        reader.close()
+        writer.close()

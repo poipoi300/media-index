@@ -1933,36 +1933,33 @@ class MediaIndexStore:
         extraction_key: str,
         require_real_decode: bool = True,
     ) -> tuple[np.ndarray, int] | None:
-        """Return ``(vector, unit_count)`` for a persisted v2 variant with matching unit rows."""
+        """Return ``(vector, unit_count)`` for a persisted v2 variant in one SQLite snapshot."""
         clauses = [
-            "file_sha256 = ?",
-            "layout_space_id = ?",
-            "extraction_key = ?",
-            "unit_count > 0",
+            "v.file_sha256 = ?",
+            "v.layout_space_id = ?",
+            "v.extraction_key = ?",
+            "v.unit_count > 0",
         ]
         params: list[object] = [sha256, layout_space_id, extraction_key]
         if require_real_decode:
-            clauses.append("decode_fallback = 0")
+            clauses.append("v.decode_fallback = 0")
         row = self._conn.execute(
             f"""
-            SELECT vector_blob, unit_count
-            FROM v2_variant_vectors
+            SELECT v.vector_blob, v.unit_count, COUNT(u.unit_index) AS actual_units
+            FROM v2_variant_vectors AS v
+            LEFT JOIN v2_variant_units AS u
+                ON u.file_sha256 = v.file_sha256
+                AND u.layout_space_id = v.layout_space_id
+                AND u.extraction_key = v.extraction_key
             WHERE {" AND ".join(clauses)}
+            GROUP BY v.file_sha256, v.layout_space_id, v.extraction_key
             """,
             params,
         ).fetchone()
         if row is None:
             return None
         unit_count = int(row["unit_count"])
-        cnt_row = self._conn.execute(
-            """
-            SELECT COUNT(*) AS n
-            FROM v2_variant_units
-            WHERE file_sha256 = ? AND layout_space_id = ? AND extraction_key = ?
-            """,
-            (sha256, layout_space_id, extraction_key),
-        ).fetchone()
-        if cnt_row is None or int(cnt_row["n"]) != unit_count:
+        if int(row["actual_units"]) != unit_count:
             return None
         vec = np.frombuffer(row["vector_blob"], dtype=np.float32).copy()
         return vec, unit_count
@@ -1976,40 +1973,39 @@ class MediaIndexStore:
         path: str = "",
         require_real_decode: bool = True,
     ) -> tuple[np.ndarray, list[UnitVectorRow]] | None:
-        """Load persisted file vector and unit rows for one exact v2 extraction variant."""
+        """Load file vector and unit rows for one exact v2 variant in a single SQLite snapshot."""
         clauses = [
-            "file_sha256 = ?",
-            "layout_space_id = ?",
-            "extraction_key = ?",
-            "unit_count > 0",
+            "v.file_sha256 = ?",
+            "v.layout_space_id = ?",
+            "v.extraction_key = ?",
+            "v.unit_count > 0",
         ]
         params: list[object] = [sha256, layout_space_id, extraction_key]
         if require_real_decode:
-            clauses.append("decode_fallback = 0")
-        head = self._conn.execute(
+            clauses.append("v.decode_fallback = 0")
+        rows = self._conn.execute(
             f"""
-            SELECT vector_blob, unit_count
-            FROM v2_variant_vectors
+            SELECT
+                v.vector_blob AS file_vector_blob,
+                v.unit_count AS expected_units,
+                u.unit_json,
+                u.dim,
+                u.vector_blob,
+                u.multi_vector_blob
+            FROM v2_variant_vectors AS v
+            JOIN v2_variant_units AS u
+                ON u.file_sha256 = v.file_sha256
+                AND u.layout_space_id = v.layout_space_id
+                AND u.extraction_key = v.extraction_key
             WHERE {" AND ".join(clauses)}
+            ORDER BY u.unit_index
             """,
             params,
-        ).fetchone()
-        if head is None:
-            return None
-        expected_units = int(head["unit_count"])
-        rows = self._conn.execute(
-            """
-            SELECT unit_json, dim, vector_blob, multi_vector_blob
-            FROM v2_variant_units
-            WHERE file_sha256 = ? AND layout_space_id = ? AND extraction_key = ?
-            ORDER BY unit_index
-            """,
-            (sha256, layout_space_id, extraction_key),
         ).fetchall()
-        if len(rows) != expected_units:
+        if not rows or len(rows) != int(rows[0]["expected_units"]):
             return None
 
-        file_vec = np.frombuffer(head["vector_blob"], dtype=np.float32).copy()
+        file_vec = np.frombuffer(rows[0]["file_vector_blob"], dtype=np.float32).copy()
         out: list[UnitVectorRow] = []
         for row in rows:
             meta = json.loads(str(row["unit_json"]))

@@ -621,10 +621,23 @@ class _FileSnapshot:
     _tmpdir: tempfile.TemporaryDirectory[str] | None = None
 
     def close(self) -> None:
-        """Delete any private temporary snapshot directory."""
+        """Delete any private temporary snapshot directory without masking caller errors."""
         if self._tmpdir is not None:
-            self._tmpdir.cleanup()
+            tmpdir = self._tmpdir
             self._tmpdir = None
+            _cleanup_snapshot_tmpdir(tmpdir)
+
+
+def _cleanup_snapshot_tmpdir(tmpdir: tempfile.TemporaryDirectory[str]) -> None:
+    """Best-effort tempdir cleanup that logs OS errors instead of masking the primary failure."""
+    try:
+        tmpdir.cleanup()
+    except OSError as cleanup_exc:
+        logger.warning(
+            "Failed to clean up temporary snapshot directory %s: %s",
+            tmpdir.name,
+            cleanup_exc,
+        )
 
 
 class _SnapshotStorageError(OSError):
@@ -744,7 +757,7 @@ def _create_stable_media_snapshot(
             with suppress(OSError):
                 snap_path.unlink(missing_ok=True)
         if tmpdir_obj is not None:
-            tmpdir_obj.cleanup()
+            _cleanup_snapshot_tmpdir(tmpdir_obj)
         raise
 
 
@@ -819,7 +832,7 @@ def _open_modality_snapshot(
             with suppress(OSError):
                 snap_path.unlink(missing_ok=True)
         if tmpdir_obj is not None:
-            tmpdir_obj.cleanup()
+            _cleanup_snapshot_tmpdir(tmpdir_obj)
         raise
 
 
@@ -3090,28 +3103,6 @@ class MediaIndexer:
         """Variant key scoping persisted v2 vectors and units by extraction pipeline and pool."""
         return f"{extraction_key}|pool={pool}"
 
-    @staticmethod
-    def _unit_record_from_row(row: UnitVectorRow, idx: int) -> UnitRecord:
-        mv = (
-            MultiVectorRecord.from_bytes(row.multi_vector_blob, dim=row.dim)
-            if row.multi_vector_blob is not None
-            else None
-        )
-        return UnitRecord(
-            unit_id=row.unit_id,
-            kind=row.kind,
-            unit_index=idx,
-            page=row.page,
-            box=row.box,
-            start_sec=row.start_sec,
-            end_sec=row.end_sec,
-            text=row.text,
-            transcript=row.transcript,
-            caption=row.caption,
-            vector=row.vector,
-            multi_vector=mv,
-        )
-
     async def _encode_path_checks(
         self,
         indexed_checks: Sequence[tuple[int, _PathCheck]],
@@ -3287,9 +3278,12 @@ class MediaIndexer:
                 if hit_v2_variant:
                     continue
 
-                # 1b) Read-only reuse of a matching default-variant v1 row when absent from v2.
+                # 1b) Read-only, path-scoped reuse of a matching default-variant v1 row.
+                # Never promote legacy v1 rows into the shared content-addressed v2 cache:
+                # v2 extraction populates v2_variant_* with exact filename-fallback provenance.
                 can_reuse_v1 = (
-                    not _has_surrogates(resolved_str)
+                    not persist
+                    and not _has_surrogates(resolved_str)
                     and space_id == default_layout_id
                     and lookup_encoder_tag == "default"
                 )
@@ -3307,53 +3301,17 @@ class MediaIndexer:
                             u.vector is None or int(u.vector.shape[0]) == spec.dimension
                             for u in v1_units
                         ):
-                            v1_file = (
-                                self.store.get_file_vector_by_sha256(
-                                    path=resolved_str,
-                                    layout_space_id=space_id,
-                                    expected_sha256=chk.sha256,
-                                    pipeline_sig=pipeline_sig,
-                                    extraction_key=ext_key,
-                                    require_real_decode=True,
-                                )
-                                if persist
-                                else None
+                            await _maybe_collect_image_bytes(chk, v1_units)
+                            file_vec = next(
+                                (u.vector for u in v1_units if u.vector is not None),
+                                np.zeros(spec.dimension, dtype=np.float32),
                             )
-                            if not persist or (
-                                v1_file is not None and int(v1_file[0].shape[0]) == spec.dimension
-                            ):
-                                if persist:
-                                    assert v1_file is not None
-                                    self._admit()
-                                    self.store.upsert_v2_variant(
-                                        sha256=chk.sha256,
-                                        layout_space_id=space_id,
-                                        extraction_key=variant_keys[0],
-                                        vector=v1_file[0],
-                                        units=[
-                                            self._unit_record_from_row(u, pos)
-                                            for pos, u in enumerate(v1_units)
-                                        ],
-                                        source_path=resolved_str,
-                                        model_id=spec.model_id,
-                                        representation=self.backend.representation,
-                                        decode_fallback=False,
-                                    )
-                                await _maybe_collect_image_bytes(chk, v1_units)
-                                file_vec = (
-                                    v1_file[0]
-                                    if v1_file is not None
-                                    else next(
-                                        (u.vector for u in v1_units if u.vector is not None),
-                                        np.zeros(spec.dimension, dtype=np.float32),
-                                    )
-                                )
-                                results[idx] = _EncodedPathResult(
-                                    vector=file_vec,
-                                    unit_count=len(v1_units),
-                                    units=list(v1_units),
-                                )
-                                continue
+                            results[idx] = _EncodedPathResult(
+                                vector=file_vec,
+                                unit_count=len(v1_units),
+                                units=list(v1_units),
+                            )
+                            continue
                     else:
                         perm = self.store.get_file_vector_by_sha256(
                             path=resolved_str,
@@ -3364,43 +3322,8 @@ class MediaIndexer:
                             require_real_decode=True,
                         )
                         if perm is not None and int(perm[0].shape[0]) == spec.dimension:
-                            if persist:
-                                v1_units = self.store.load_units_for_file(
-                                    path=resolved_str,
-                                    layout_space_id=space_id,
-                                    expected_sha256=chk.sha256,
-                                    pipeline_sig=pipeline_sig,
-                                    extraction_key=ext_key,
-                                    require_real_decode=True,
-                                )
-                                if v1_units and all(
-                                    u.vector is None or int(u.vector.shape[0]) == spec.dimension
-                                    for u in v1_units
-                                ):
-                                    self._admit()
-                                    self.store.upsert_v2_variant(
-                                        sha256=chk.sha256,
-                                        layout_space_id=space_id,
-                                        extraction_key=variant_keys[0],
-                                        vector=perm[0],
-                                        units=[
-                                            self._unit_record_from_row(u, pos)
-                                            for pos, u in enumerate(v1_units)
-                                        ],
-                                        source_path=resolved_str,
-                                        model_id=spec.model_id,
-                                        representation=self.backend.representation,
-                                        decode_fallback=False,
-                                    )
-                                    results[idx] = _EncodedPathResult(
-                                        vector=perm[0], unit_count=len(v1_units)
-                                    )
-                                    continue
-                            else:
-                                results[idx] = _EncodedPathResult(
-                                    vector=perm[0], unit_count=perm[1]
-                                )
-                                continue
+                            results[idx] = _EncodedPathResult(vector=perm[0], unit_count=perm[1])
+                            continue
 
                 if not persist and not need_units:
                     eph = ephemeral.get(chk.sha256)
