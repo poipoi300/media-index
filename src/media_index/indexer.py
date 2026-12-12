@@ -13,8 +13,11 @@ import re
 import secrets
 import stat
 import tempfile
+import threading
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -38,6 +41,7 @@ from media_index.backend import (
 )
 from media_index.documents import (
     DocumentExtractionOptions,
+    ExtractedUnit,
     extract_document_units,
     extract_image_ocr_unit,
 )
@@ -147,6 +151,223 @@ async def _run_in_thread_shielded[T](fn: Callable[..., T], *args: Any, **kwargs:
     if cancelled:
         raise asyncio.CancelledError
     return fut.result()
+
+
+#: Max image windows (and raw image bytes) kept in flight between GPU encoding and CPU OCR
+#: commits so slow multi-second OCR stragglers do not stall the GPU while RAM stays bounded.
+_MAX_IN_FLIGHT_OCR_BATCHES = 12
+_MAX_IN_FLIGHT_OCR_BYTES = 256 * 1024 * 1024
+
+_INDEX_IO_POOL_LOCK = threading.Lock()
+_INDEX_IO_POOL: ThreadPoolExecutor | None = None
+_OCR_POOL_LOCK = threading.Lock()
+_OCR_POOL: ThreadPoolExecutor | None = None
+
+
+def _get_index_io_pool() -> ThreadPoolExecutor:
+    """Bounded worker pool for file reads and CPU tensor preparation (isolated from OCR)."""
+    global _INDEX_IO_POOL
+    if _INDEX_IO_POOL is None:
+        with _INDEX_IO_POOL_LOCK:
+            if _INDEX_IO_POOL is None:
+                workers = min(4, max(2, (os.cpu_count() or 4) // 2))
+                _INDEX_IO_POOL = ThreadPoolExecutor(
+                    max_workers=workers,
+                    thread_name_prefix="mi-idx-io",
+                )
+    return _INDEX_IO_POOL
+
+
+def _get_ocr_pool() -> ThreadPoolExecutor:
+    """Bounded CPU pool for parallel local OCR across cores."""
+    global _OCR_POOL
+    if _OCR_POOL is None:
+        with _OCR_POOL_LOCK:
+            if _OCR_POOL is None:
+                workers = max(2, min(24, (os.cpu_count() or 4) - 2))
+                _OCR_POOL = ThreadPoolExecutor(
+                    max_workers=workers,
+                    thread_name_prefix="mi-ocr",
+                )
+    return _OCR_POOL
+
+
+async def _wait_future_shielded[T](fut: Future[T]) -> T:
+    """Await a ``concurrent.futures.Future`` without returning before its thread finishes."""
+    loop = asyncio.get_running_loop()
+    wrapped = asyncio.wrap_future(fut, loop=loop)
+    cancelled = False
+    while not wrapped.done():
+        try:
+            await asyncio.shield(wrapped)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:
+            if cancelled:
+                break
+            raise
+    if cancelled:
+        raise asyncio.CancelledError
+    return wrapped.result()
+
+
+async def _drain_background_futures(futures: Sequence[Future[Any]]) -> None:
+    """Cancel unstarted futures and wait shielded for running ones (e.g. before closing fds)."""
+    running: list[Future[Any]] = []
+    for fut in futures:
+        if not fut.cancel() and not fut.done():
+            running.append(fut)
+    if not running:
+        return
+    loop = asyncio.get_running_loop()
+    for fut in running:
+        wrapped = asyncio.wrap_future(fut, loop=loop)
+        while not wrapped.done():
+            with suppress(BaseException):
+                await asyncio.shield(wrapped)
+
+
+def _supports_prepared_encode(backend: Any) -> bool:
+    """Return True when ``backend`` supports decoupled prepare+forward without override drift."""
+    prepare_fn = getattr(backend, "prepare_image_bytes", None)
+    encode_prepared_fn = getattr(backend, "encode_prepared_images", None)
+    if not callable(prepare_fn) or not callable(encode_prepared_fn):
+        return False
+    mro = type(backend).__mro__
+    encode_owner = next((cls for cls in mro if "encode_image_bytes" in cls.__dict__), None)
+    prepare_owner = next((cls for cls in mro if "prepare_image_bytes" in cls.__dict__), None)
+    return encode_owner is not None and encode_owner is prepare_owner
+
+
+type _PendingItem = tuple[str, Path, Path, str, int, int, bool]
+type _ReadImageItem = tuple[str, str, Path, Path, bytes, str, int, int, bool]
+type _ReadOtherItem = tuple[str, str, Path, Path, str, bytes, str, int, int, bool]
+type _ReadErrorItem = tuple[str, str, str, int, int, str, bool]
+
+
+@dataclass(slots=True)
+class _ReadWindow:
+    """Off-loop disk read (and optional CPU tensor preparation) for one indexing window."""
+
+    read_images: list[_ReadImageItem]
+    read_others: list[_ReadOtherItem]
+    read_errors: list[_ReadErrorItem]
+    prepared: Any = None
+
+
+@dataclass(slots=True)
+class _InFlightImageBatch:
+    """GPU-encoded image window waiting on background CPU OCR before ordered SQLite commit."""
+
+    read_errors: list[_ReadErrorItem]
+    read_images: list[_ReadImageItem]
+    vectors: dict[str, np.ndarray]
+    batch_errors: dict[str, str]
+    mv_by_path: dict[str, MultiVectorRecord | None]
+    ocr_futures: dict[str, Future[ExtractedUnit]]
+    raw_bytes_total: int = 0
+    completes_step: bool = True
+
+
+def _read_and_prepare_window(
+    chunk: Sequence[_PendingItem],
+    root_fds: dict[str, int],
+    *,
+    prepare_backend: Any | None,
+    use_pool: PoolMode,
+) -> _ReadWindow:
+    """Read regular files in ``chunk`` via anchored fds and optionally pre-prepare image tensors."""
+    read_images: list[_ReadImageItem] = []
+    read_others: list[_ReadOtherItem] = []
+    read_errors: list[_ReadErrorItem] = []
+    for (
+        root_str,
+        file_path,
+        rel_path,
+        kind,
+        st_size,
+        st_mtime_ns,
+        use_deepseek,
+    ) in chunk:
+        path_str = str(file_path)
+        if kind in ("audio", "video"):
+            read_others.append(
+                (
+                    root_str,
+                    path_str,
+                    file_path,
+                    rel_path,
+                    kind,
+                    b"",
+                    "",
+                    st_size,
+                    st_mtime_ns,
+                    use_deepseek,
+                )
+            )
+            continue
+        try:
+            raw_bytes, digest, real_size, real_mtime = read_regular_file_bytes(
+                file_path,
+                root_fd=root_fds[root_str],
+                relative_path=rel_path,
+            )
+        except OSError as exc:
+            read_errors.append(
+                (
+                    root_str,
+                    path_str,
+                    kind,
+                    st_size,
+                    st_mtime_ns,
+                    str(exc),
+                    isinstance(exc, FileNotFoundError),
+                )
+            )
+            continue
+        if kind == "image":
+            read_images.append(
+                (
+                    root_str,
+                    path_str,
+                    file_path,
+                    rel_path,
+                    raw_bytes,
+                    digest,
+                    real_size,
+                    real_mtime,
+                    use_deepseek,
+                )
+            )
+        else:
+            read_others.append(
+                (
+                    root_str,
+                    path_str,
+                    file_path,
+                    rel_path,
+                    kind,
+                    raw_bytes,
+                    digest,
+                    real_size,
+                    real_mtime,
+                    use_deepseek,
+                )
+            )
+
+    prepared: Any = None
+    if prepare_backend is not None and read_images and not read_others:
+        prepared = prepare_backend.prepare_image_bytes(
+            [(item[1], item[4]) for item in read_images],
+            pool=use_pool,
+            device="cpu",
+        )
+    return _ReadWindow(
+        read_images=read_images,
+        read_others=read_others,
+        read_errors=read_errors,
+        prepared=prepared,
+    )
 
 
 @dataclass(slots=True)
@@ -1371,6 +1592,7 @@ class MediaIndexer:
         pending_files = 0
         pending_bytes = 0
         est_seconds = 0.0
+        known_stamps = self.store.get_known_file_stamps(layout_id)
         for resolved in resolved_roots:
             eff_excludes = self._effective_excludes(resolved, excludes)
             if eff_excludes is None:
@@ -1392,7 +1614,9 @@ class MediaIndexer:
                 total += 1
                 total_bytes += size
                 est_seconds += ESTIMATED_SECONDS_BY_KIND.get(kind, ESTIMATED_SECONDS_PER_IMAGE)
-                if self._needs_indexing(str(path), kind, size, mtime_ns, layout_id):
+                if self._needs_indexing(
+                    str(path), kind, size, mtime_ns, layout_id, known_stamps=known_stamps
+                ):
                     pending_files += 1
                     pending_bytes += size
         self._state.total_estimated = total
@@ -1407,13 +1631,27 @@ class MediaIndexer:
         }
 
     def _needs_indexing(
-        self, path: str, kind: str, size: int, mtime_ns: int, layout_id: str
+        self,
+        path: str,
+        kind: str,
+        size: int,
+        mtime_ns: int,
+        layout_id: str,
+        *,
+        known_stamps: tuple[
+            dict[str, tuple[int, int, str]],
+            dict[str, tuple[int, int, str]],
+        ]
+        | None = None,
     ) -> bool:
         """Whether ``index_folders`` would process this file: new, changed, or re-piped.
 
         An unchanged file that failed under the same pipeline is not retried.
         """
         expected_sig = self._pipeline_sig(kind)
+        if known_stamps is not None:
+            stamp = (size, mtime_ns, expected_sig)
+            return known_stamps[0].get(path) != stamp and known_stamps[1].get(path) != stamp
         for lookup in (self.store.get_file_meta, self.store.get_file_failure):
             known = lookup(path, layout_id)
             if (
@@ -1903,11 +2141,15 @@ class MediaIndexer:
         # Listed from the start, so a client sees its folders taken in hand while they wait their
         # turn and while they are walked.
         req.start()
-        pending: list[tuple[str, Path, Path, str, int, int, bool]] = []
+        pending: list[_PendingItem] = []
         skipped = 0
         pruned = 0
         root_fds: dict[str, int] = {}
         error: str | None = None
+        in_flight_images: deque[_InFlightImageBatch] = deque()
+        prefetch_fut: Future[_ReadWindow] | None = None
+        prefetch_cursor: int | None = None
+        active_ocr_futures: list[Future[ExtractedUnit]] = []
         executing = asyncio.current_task()
         if executing is not None:
             self._executing.add(executing)
@@ -1928,6 +2170,7 @@ class MediaIndexer:
                     break
                 await self._turn_changed.wait()
             req.state = "running"
+            known_stamps = self.store.get_known_file_stamps(layout_id)
             for resolved_root in job.roots:
                 root_str = str(resolved_root)
                 eff_excludes = self._effective_excludes(resolved_root, excludes)
@@ -1971,7 +2214,12 @@ class MediaIndexer:
                     if n % _YIELD_EVERY == 0:
                         await asyncio.sleep(0)
                     if not self._needs_indexing(
-                        str(file_path), kind, st_size, st_mtime_ns, layout_id
+                        str(file_path),
+                        kind,
+                        st_size,
+                        st_mtime_ns,
+                        layout_id,
+                        known_stamps=known_stamps,
                     ):
                         skipped += 1
                         continue
@@ -1984,188 +2232,343 @@ class MediaIndexer:
             indexed = 0
             errors: dict[str, str] = {}
             steps_done = 0
+            scheduled_steps = 0
             cursor = 0
             paused_mid_run = False
+            can_prepare = _supports_prepared_encode(self.backend)
+            can_parallel_ocr = self.document_options.deepseek_stage is None
+            has_image_mv = callable(getattr(self.backend, "encode_images_multi_vector", None))
 
-            while cursor < len(pending):
-                effective_req = await self._chunk_device(device)
-                if effective_req is None:
-                    paused_mid_run = True
-                    break
-                window = pending[cursor : cursor + batch_limit]
-                # Files that ended already, before a lease held the chunk up, are not redone.
-                chunk = [item for item in window if str(item[1]) in req.left]
-                read_images: list[tuple[str, str, Path, Path, bytes, str, int, int, bool]] = []
-                read_others: list[tuple[str, str, Path, Path, str, bytes, str, int, int, bool]] = []
+            def _record_read_errors(read_errors: Sequence[_ReadErrorItem]) -> None:
                 for (
-                    root_str,
-                    file_path,
-                    rel_path,
-                    kind,
-                    st_size,
-                    st_mtime_ns,
-                    use_deepseek,
-                ) in chunk:
-                    path_str = str(file_path)
-                    if kind in ("audio", "video"):
-                        read_others.append(
-                            (
-                                root_str,
-                                path_str,
-                                file_path,
-                                rel_path,
-                                kind,
-                                b"",
-                                "",
-                                st_size,
-                                st_mtime_ns,
-                                use_deepseek,
-                            )
+                    err_root,
+                    err_path,
+                    err_kind,
+                    err_size,
+                    err_mtime_ns,
+                    err_msg,
+                    is_not_found,
+                ) in read_errors:
+                    errors[err_path] = err_msg
+                    if not is_not_found:
+                        self.store.record_file_failure(
+                            path=err_path,
+                            root_path=err_root,
+                            size=err_size,
+                            mtime_ns=err_mtime_ns,
+                            layout_space_id=layout_id,
+                            error=err_msg,
+                            pipeline_sig=self._pipeline_sig(err_kind),
                         )
-                        continue
-                    try:
-                        raw_bytes, digest, real_size, real_mtime = read_regular_file_bytes(
-                            file_path,
-                            root_fd=root_fds[root_str],
-                            relative_path=rel_path,
-                        )
-                    except OSError as exc:
-                        err_msg = str(exc)
-                        errors[path_str] = err_msg
-                        if not isinstance(exc, FileNotFoundError):
-                            self.store.record_file_failure(
-                                path=path_str,
-                                root_path=root_str,
-                                size=st_size,
-                                mtime_ns=st_mtime_ns,
-                                layout_space_id=layout_id,
-                                error=err_msg,
-                                pipeline_sig=self._pipeline_sig(kind),
-                            )
-                        req.advance(path_str)
-                        continue
-                    if kind == "image":
-                        read_images.append(
-                            (
-                                root_str,
-                                path_str,
-                                file_path,
-                                rel_path,
-                                raw_bytes,
-                                digest,
-                                real_size,
-                                real_mtime,
-                                use_deepseek,
-                            )
-                        )
+                    req.advance(err_path)
+
+            async def _drain_one_image_batch(batch: _InFlightImageBatch) -> bool:
+                """Commit one GPU-encoded image batch in order; return False if paused."""
+                nonlocal indexed, steps_done, paused_mid_run
+                if not self._pause_event.is_set():
+                    paused_mid_run = True
+                    return False
+                _record_read_errors(batch.read_errors)
+                for (
+                    b_root,
+                    b_path,
+                    b_img_path,
+                    b_rel_path,
+                    b_raw_bytes,
+                    b_digest,
+                    b_size,
+                    b_mtime_ns,
+                    b_use_deepseek,
+                ) in batch.read_images:
+                    if self._control_barrier is not None:
+                        await self._control_barrier()
                     else:
-                        read_others.append(
-                            (
-                                root_str,
-                                path_str,
-                                file_path,
-                                rel_path,
-                                kind,
-                                raw_bytes,
-                                digest,
-                                real_size,
-                                real_mtime,
-                                use_deepseek,
-                            )
+                        await asyncio.sleep(0)
+                    if not self._pause_event.is_set():
+                        paused_mid_run = True
+                        return False
+                    vec = batch.vectors.get(b_path)
+                    if vec is None:
+                        unused_ocr = batch.ocr_futures.pop(b_path, None)
+                        if unused_ocr is not None:
+                            await _drain_background_futures([unused_ocr])
+                        err_msg = batch.batch_errors.get(b_path, "Failed to encode image")
+                        errors[b_path] = err_msg
+                        self.store.record_file_failure(
+                            path=b_path,
+                            root_path=b_root,
+                            size=b_size,
+                            mtime_ns=b_mtime_ns,
+                            layout_space_id=layout_id,
+                            error=err_msg,
                         )
-
-                lease_arrived = False
-                if read_images:
-                    async with self.gpu.inference_slot(effective_req) as device_used:
-                        vectors, batch_errors = await _run_in_thread_shielded(
-                            self.backend.encode_image_bytes,
-                            [(item[1], item[4]) for item in read_images],
-                            pool=use_pool,
-                            device=device_used,
-                        )
-                        image_mvs = await _run_in_thread_shielded(
-                            _image_multi_vectors,
-                            self.backend,
-                            [item[4] for item in read_images],
-                            device_used,
-                        )
-                    mv_by_path = {
-                        item[1]: mv for item, mv in zip(read_images, image_mvs, strict=True)
-                    }
-                    errors.update(batch_errors)
-
-                    for (
-                        root_str,
-                        path_str,
-                        img_path,
-                        rel_path,
-                        raw_bytes,
-                        digest,
-                        size,
-                        mtime_ns,
-                        use_deepseek,
-                    ) in read_images:
-                        if self._control_barrier is not None:
-                            await self._control_barrier()
-                        else:
-                            await asyncio.sleep(0)
-                        if not self._pause_event.is_set():
-                            paused_mid_run = True
-                            break
-                        vec = vectors.get(path_str)
-                        if vec is None:
-                            err_msg = batch_errors.get(path_str, "Failed to encode image")
-                            errors[path_str] = err_msg
-                            self.store.record_file_failure(
-                                path=path_str,
-                                root_path=root_str,
-                                size=size,
-                                mtime_ns=mtime_ns,
-                                layout_space_id=layout_id,
-                                error=err_msg,
-                            )
-                            req.advance(path_str)
-                            continue
+                        req.advance(b_path)
+                        continue
+                    ocr_fut = batch.ocr_futures.pop(b_path, None)
+                    if ocr_fut is not None:
+                        ocr_unit = await _wait_future_shielded(ocr_fut)
+                    else:
                         img_opts = (
                             replace(self.document_options, deepseek_ocr_enabled=True)
-                            if use_deepseek and not self.document_options.deepseek_ocr_enabled
+                            if b_use_deepseek and not self.document_options.deepseek_ocr_enabled
                             else self.document_options
                         )
                         ocr_unit = await _run_in_thread_shielded(
-                            extract_image_ocr_unit, raw_bytes, options=img_opts
+                            extract_image_ocr_unit, b_raw_bytes, options=img_opts
                         )
-                        img_units = [
-                            UnitRecord(
-                                unit_id=f"{path_str}#image=0",
-                                kind="image",
-                                unit_index=0,
-                                box=ocr_unit.box,
-                                char_start=ocr_unit.char_start,
-                                char_end=ocr_unit.char_end,
-                                text=ocr_unit.text,
-                                vector=vec,
-                                multi_vector=mv_by_path.get(path_str),
-                            )
-                        ]
-                        wrote = self._commit_indexed_file(
-                            path=img_path,
-                            root_path=root_str,
-                            raw_bytes=raw_bytes,
-                            digest=digest,
-                            size=size,
-                            mtime_ns=mtime_ns,
+                    img_units = [
+                        UnitRecord(
+                            unit_id=f"{b_path}#image=0",
                             kind="image",
-                            layout_id=layout_id,
-                            vec=vec,
-                            units=img_units,
-                            root_fd=root_fds[root_str],
-                            relative_path=rel_path,
-                            deepseek_ocr=use_deepseek,
+                            unit_index=0,
+                            box=ocr_unit.box,
+                            char_start=ocr_unit.char_start,
+                            char_end=ocr_unit.char_end,
+                            text=ocr_unit.text,
+                            vector=vec,
+                            multi_vector=batch.mv_by_path.get(b_path),
                         )
-                        req.advance(path_str)
-                        if wrote:
-                            indexed += 1
-                            self._state.processed_in_run += 1
+                    ]
+                    wrote = self._commit_indexed_file(
+                        path=b_img_path,
+                        root_path=b_root,
+                        raw_bytes=b_raw_bytes,
+                        digest=b_digest,
+                        size=b_size,
+                        mtime_ns=b_mtime_ns,
+                        kind="image",
+                        layout_id=layout_id,
+                        vec=vec,
+                        units=img_units,
+                        root_fd=root_fds[b_root],
+                        relative_path=b_rel_path,
+                        deepseek_ocr=b_use_deepseek,
+                    )
+                    req.advance(b_path)
+                    if wrote:
+                        indexed += 1
+                        self._state.processed_in_run += 1
+                if batch.completes_step:
+                    steps_done += 1
+                return True
+
+            async def _drain_ready_images(*, max_batches: int | None = None) -> bool:
+                """Drain head batches whose background OCR is already finished."""
+                drained = 0
+                while (
+                    in_flight_images
+                    and (max_batches is None or drained < max_batches)
+                    and all(fut.done() for fut in in_flight_images[0].ocr_futures.values())
+                ):
+                    if not await _drain_one_image_batch(in_flight_images[0]):
+                        return False
+                    in_flight_images.popleft()
+                    drained += 1
+                return True
+
+            def _in_flight_over_limit() -> bool:
+                if len(in_flight_images) >= _MAX_IN_FLIGHT_OCR_BATCHES:
+                    return True
+                return (
+                    len(in_flight_images) > 1
+                    and sum(batch.raw_bytes_total for batch in in_flight_images)
+                    >= _MAX_IN_FLIGHT_OCR_BYTES
+                )
+
+            async def _drain_all_images() -> bool:
+                """Await and commit every in-flight image batch in strict order."""
+                while in_flight_images:
+                    if not await _drain_one_image_batch(in_flight_images[0]):
+                        return False
+                    in_flight_images.popleft()
+                return True
+
+            def _can_prefetch_next(next_pos: int) -> bool:
+                if batch_limit <= 1 or next_pos >= len(pending):
+                    return False
+                if max_steps is not None and scheduled_steps + 1 >= max_steps:
+                    return False
+                if not self._pause_event.is_set():
+                    return False
+                next_win = pending[next_pos : next_pos + batch_limit]
+                return bool(next_win) and all(item[3] == "image" for item in next_win)
+
+            while cursor < len(pending) and (max_steps is None or scheduled_steps < max_steps):
+                if not self._pause_event.is_set():
+                    paused_mid_run = True
+                    break
+                if device != "cpu" and await self.gpu.has_active_yield_block():
+                    if not await _drain_all_images():
+                        break
+                    effective_req = await self._chunk_device(device)
+                    if effective_req is None:
+                        paused_mid_run = True
+                        break
+                else:
+                    effective_req = device
+
+                window = pending[cursor : cursor + batch_limit]
+                if prefetch_fut is not None and prefetch_cursor == cursor:
+                    read_window = await _wait_future_shielded(prefetch_fut)
+                    prefetch_fut = None
+                    prefetch_cursor = None
+                else:
+                    if prefetch_fut is not None:
+                        await _drain_background_futures([prefetch_fut])
+                        prefetch_fut = None
+                        prefetch_cursor = None
+                    # Files that ended already, before a lease held the chunk up, are not redone.
+                    chunk = [item for item in window if str(item[1]) in req.left]
+                    read_window = await _wait_future_shielded(
+                        _get_index_io_pool().submit(
+                            _read_and_prepare_window,
+                            chunk,
+                            root_fds,
+                            prepare_backend=self.backend if can_prepare else None,
+                            use_pool=use_pool,
+                        )
+                    )
+
+                read_images = read_window.read_images
+                read_others = read_window.read_others
+                read_errors = read_window.read_errors
+
+                if read_others and in_flight_images and not await _drain_all_images():
+                    break
+
+                lease_arrived = False
+                if read_images:
+                    pure_image_window = not read_others
+                    if pure_image_window and prefetch_fut is None:
+                        next_pos = cursor + len(window)
+                        if _can_prefetch_next(next_pos):
+                            next_win = pending[next_pos : next_pos + batch_limit]
+                            prefetch_fut = _get_index_io_pool().submit(
+                                _read_and_prepare_window,
+                                next_win,
+                                root_fds,
+                                prepare_backend=self.backend if can_prepare else None,
+                                use_pool=use_pool,
+                            )
+                            prefetch_cursor = next_pos
+
+                    ocr_futures: dict[str, Future[ExtractedUnit]] = {}
+                    if can_parallel_ocr:
+                        ocr_pool = _get_ocr_pool()
+                        prepared_errs = (
+                            read_window.prepared.errors if read_window.prepared is not None else {}
+                        )
+                        for item in read_images:
+                            p_str = item[1]
+                            if p_str in prepared_errs:
+                                continue
+                            img_opts = (
+                                replace(self.document_options, deepseek_ocr_enabled=True)
+                                if item[8] and not self.document_options.deepseek_ocr_enabled
+                                else self.document_options
+                            )
+                            ocr_futures[p_str] = ocr_pool.submit(
+                                extract_image_ocr_unit, item[4], options=img_opts
+                            )
+                        active_ocr_futures = list(ocr_futures.values())
+
+                    try:
+                        async with self.gpu.inference_slot(effective_req) as device_used:
+                            if read_window.prepared is not None:
+                                vectors, batch_errors = await _run_in_thread_shielded(
+                                    self.backend.encode_prepared_images,  # type: ignore[attr-defined]
+                                    read_window.prepared,
+                                    device=device_used,
+                                )
+                            else:
+                                vectors, batch_errors = await _run_in_thread_shielded(
+                                    self.backend.encode_image_bytes,
+                                    [(item[1], item[4]) for item in read_images],
+                                    pool=use_pool,
+                                    device=device_used,
+                                )
+                            if has_image_mv:
+                                image_mvs = await _run_in_thread_shielded(
+                                    _image_multi_vectors,
+                                    self.backend,
+                                    [item[4] for item in read_images],
+                                    device_used,
+                                )
+                            else:
+                                image_mvs = [None] * len(read_images)
+                    except ProtocolError as exc:
+                        if exc.code != "gpu_yield_blocked":
+                            raise
+                        if active_ocr_futures:
+                            await _drain_background_futures(active_ocr_futures)
+                            active_ocr_futures = []
+                        if prefetch_fut is not None:
+                            await _drain_background_futures([prefetch_fut])
+                            prefetch_fut = None
+                            prefetch_cursor = None
+                        if not await _drain_all_images():
+                            break
+                        continue
+
+                    mv_by_path = {
+                        item[1]: mv for item, mv in zip(read_images, image_mvs, strict=True)
+                    }
+                    in_flight_images.append(
+                        _InFlightImageBatch(
+                            read_errors=read_errors,
+                            read_images=read_images,
+                            vectors=vectors,
+                            batch_errors=batch_errors,
+                            mv_by_path=mv_by_path,
+                            ocr_futures=ocr_futures,
+                            raw_bytes_total=sum(len(item[4]) for item in read_images),
+                            completes_step=pure_image_window,
+                        )
+                    )
+                    active_ocr_futures = []
+
+                    if pure_image_window:
+                        cursor += len(window)
+                        scheduled_steps += 1
+                        if not self._pause_event.is_set():
+                            paused_mid_run = True
+                            break
+                        if not await _drain_ready_images(max_batches=1):
+                            break
+                        if not can_parallel_ocr or batch_limit <= 1:
+                            if not await _drain_all_images():
+                                break
+                        else:
+                            while _in_flight_over_limit():
+                                if not await _drain_one_image_batch(in_flight_images[0]):
+                                    break
+                                in_flight_images.popleft()
+                            if paused_mid_run:
+                                break
+                        continue
+
+                    # Mixed window: commit image portion before non-image items.
+                    if not await _drain_all_images():
+                        break
+                elif read_errors:
+                    if in_flight_images and not read_others:
+                        in_flight_images.append(
+                            _InFlightImageBatch(
+                                read_errors=read_errors,
+                                read_images=[],
+                                vectors={},
+                                batch_errors={},
+                                mv_by_path={},
+                                ocr_futures={},
+                                completes_step=True,
+                            )
+                        )
+                        cursor += len(window)
+                        scheduled_steps += 1
+                        if not await _drain_ready_images():
+                            break
+                        continue
+                    _record_read_errors(read_errors)
 
                 if not paused_mid_run and read_others:
                     for (
@@ -2292,8 +2695,10 @@ class MediaIndexer:
 
                 cursor += len(window)
                 steps_done += 1
-                if max_steps is not None and steps_done >= max_steps:
-                    break
+                scheduled_steps += 1
+
+            if not paused_mid_run:
+                await _drain_all_images()
 
             # A chunk a lease held up may have ended some of its files already.
             remaining = len(req.left)
@@ -2323,6 +2728,14 @@ class MediaIndexer:
             error = str(exc) or type(exc).__name__
             raise
         finally:
+            cleanup_futures: list[Future[Any]] = []
+            if prefetch_fut is not None:
+                cleanup_futures.append(prefetch_fut)
+            cleanup_futures.extend(active_ocr_futures)
+            for batch in in_flight_images:
+                cleanup_futures.extend(batch.ocr_futures.values())
+            if cleanup_futures:
+                await _drain_background_futures(cleanup_futures)
             # Its turn ends here unless it waits in the queue, which keeps its place in line.
             if req.state != "paused":
                 self._end(req, error)
@@ -3750,78 +4163,100 @@ class MediaIndexer:
                     active.append((key, group, snap))
                 if not batch_items:
                     continue
-                async with self.gpu.inference_slot(device) as chosen:
-                    device_used = chosen
-                    encoded, enc_errors = await _run_in_thread_shielded(
-                        self.backend.encode_image_bytes,
-                        batch_items,
-                        pool=use_pool,
-                        device=chosen,
-                    )
-                    image_mvs = (
-                        await _run_in_thread_shielded(
-                            _image_multi_vectors,
-                            self.backend,
-                            [raw_b for _, raw_b in batch_items],
-                            chosen,
+                path_ocr_futures: dict[str, Future[ExtractedUnit]] = {}
+                if build_image_units and self.document_options.deepseek_stage is None:
+                    ocr_pool = _get_ocr_pool()
+                    for key, _group, snap in active:
+                        path_ocr_futures[key] = ocr_pool.submit(
+                            extract_image_ocr_unit,
+                            snap.raw_bytes,
+                            options=self.document_options,
                         )
-                        if build_image_units
-                        else [None] * len(batch_items)
-                    )
-                for (key, group, snap), mv in zip(active, image_mvs, strict=True):
-                    _, rep = group[0]
-                    assert rep.resolved is not None
-                    if key in enc_errors:
-                        await _fail_encoded_group(
-                            group, rep.resolved, snap, "error", enc_errors[key]
+                try:
+                    async with self.gpu.inference_slot(device) as chosen:
+                        device_used = chosen
+                        encoded, enc_errors = await _run_in_thread_shielded(
+                            self.backend.encode_image_bytes,
+                            batch_items,
+                            pool=use_pool,
+                            device=chosen,
                         )
-                        continue
-                    vec = encoded.get(key)
-                    if vec is None:
-                        await _fail_encoded_group(
-                            group, rep.resolved, snap, "error", "Backend returned no vector"
-                        )
-                        continue
-                    ocr_unit = None
-                    if build_image_units:
-                        try:
-                            ocr_unit = await _run_in_thread_shielded(
-                                extract_image_ocr_unit,
-                                snap.raw_bytes,
-                                options=self.document_options,
+                        if build_image_units and callable(
+                            getattr(self.backend, "encode_images_multi_vector", None)
+                        ):
+                            image_mvs = await _run_in_thread_shielded(
+                                _image_multi_vectors,
+                                self.backend,
+                                [raw_b for _, raw_b in batch_items],
+                                chosen,
                             )
-                        except Exception as exc:
-                            await _fail_encoded_group(group, rep.resolved, snap, "error", str(exc))
+                        else:
+                            image_mvs = [None] * len(batch_items)
+                    for (key, group, snap), mv in zip(active, image_mvs, strict=True):
+                        _, rep = group[0]
+                        assert rep.resolved is not None
+                        if key in enc_errors:
+                            await _fail_encoded_group(
+                                group, rep.resolved, snap, "error", enc_errors[key]
+                            )
                             continue
-                    rep_units: list[UnitRecord] = []
-                    if ocr_unit is not None:
-                        rep_units = [
-                            UnitRecord(
-                                unit_id=f"{rep.resolved}#image=0",
-                                kind="image",
-                                unit_index=0,
-                                box=ocr_unit.box,
-                                char_start=ocr_unit.char_start,
-                                char_end=ocr_unit.char_end,
-                                text=ocr_unit.text,
-                                vector=np.asarray(vec, dtype=np.float32),
-                                multi_vector=mv,
+                        vec = encoded.get(key)
+                        if vec is None:
+                            await _fail_encoded_group(
+                                group, rep.resolved, snap, "error", "Backend returned no vector"
                             )
-                        ]
-                    await _finalize_encoded_group(
-                        modality="image",
-                        space_id=img_spec.space_id,
-                        spec=img_spec,
-                        group=group,
-                        rep=rep,
-                        snap=snap,
-                        vec=vec,
-                        raw_units=rep_units,
-                        source_unit_path=rep.resolved,
-                        store_image_bytes_for_loc=bool(
-                            collect_image_bytes and ocr_unit is not None and ocr_unit.box is None
-                        ),
-                    )
+                            continue
+                        ocr_unit = None
+                        if build_image_units:
+                            try:
+                                ocr_fut = path_ocr_futures.pop(key, None)
+                                if ocr_fut is not None:
+                                    ocr_unit = await _wait_future_shielded(ocr_fut)
+                                else:
+                                    ocr_unit = await _run_in_thread_shielded(
+                                        extract_image_ocr_unit,
+                                        snap.raw_bytes,
+                                        options=self.document_options,
+                                    )
+                            except Exception as exc:
+                                await _fail_encoded_group(
+                                    group, rep.resolved, snap, "error", str(exc)
+                                )
+                                continue
+                        rep_units: list[UnitRecord] = []
+                        if ocr_unit is not None:
+                            rep_units = [
+                                UnitRecord(
+                                    unit_id=f"{rep.resolved}#image=0",
+                                    kind="image",
+                                    unit_index=0,
+                                    box=ocr_unit.box,
+                                    char_start=ocr_unit.char_start,
+                                    char_end=ocr_unit.char_end,
+                                    text=ocr_unit.text,
+                                    vector=np.asarray(vec, dtype=np.float32),
+                                    multi_vector=mv,
+                                )
+                            ]
+                        await _finalize_encoded_group(
+                            modality="image",
+                            space_id=img_spec.space_id,
+                            spec=img_spec,
+                            group=group,
+                            rep=rep,
+                            snap=snap,
+                            vec=vec,
+                            raw_units=rep_units,
+                            source_unit_path=rep.resolved,
+                            store_image_bytes_for_loc=bool(
+                                collect_image_bytes
+                                and ocr_unit is not None
+                                and ocr_unit.box is None
+                            ),
+                        )
+                finally:
+                    if path_ocr_futures:
+                        await _drain_background_futures(list(path_ocr_futures.values()))
 
         # 5) Standard non-image modalities (pdf, document, audio, video) with strict decoding.
         for _ext_key, group in non_image_queue:

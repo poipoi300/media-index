@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -340,6 +341,67 @@ def extract_rtf_text(raw_rtf: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
+_TESSERACT_NATIVE_FORMATS: frozenset[str] = frozenset(
+    {"PNG", "JPEG", "WEBP", "BMP", "TIFF", "PPM", "PGM", "PBM"}
+)
+# Exclude alpha-bearing modes (RGBA/LA) and tRNS transparency so Leptonica does not composite
+# transparent pixels onto white differently from Pillow's ``convert("RGB")`` path.
+_TESSERACT_PASSTHROUGH_MODES: frozenset[str] = frozenset({"RGB", "L", "1", "P"})
+_EXIF_ORIENTATION_TAG = 0x0112
+
+
+def _tesseract_env() -> dict[str, str]:
+    """Return subprocess environment with single-threaded OpenMP for parallel OCR pools."""
+    env = os.environ.copy()
+    env.setdefault("OMP_THREAD_LIMIT", "1")
+    return env
+
+
+def _is_raw_tesseract_passthrough(img: Image.Image) -> bool:
+    """Return True when Leptonica can read the original bytes directly without re-encoding."""
+    fmt = img.format
+    if fmt not in _TESSERACT_NATIVE_FORMATS:
+        return False
+    if getattr(img, "is_animated", False):
+        return False
+    if img.mode not in _TESSERACT_PASSTHROUGH_MODES:
+        return False
+    if "transparency" in img.info:
+        return False
+    if fmt in {"JPEG", "TIFF", "WEBP"}:
+        try:
+            if img.getexif().get(_EXIF_ORIENTATION_TAG, 1) != 1:
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def _inspect_image_for_ocr(
+    image_bytes: bytes,
+    *,
+    min_side: int = 48,
+    min_std: float = 1.0,
+) -> tuple[bool, int, int, bool]:
+    """Inspect an image once, returning ``(should_ocr, width, height, raw_passthrough_safe)``."""
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            width, height = img.size
+            if width < min_side or height < min_side:
+                return False, width, height, False
+            raw_safe = _is_raw_tesseract_passthrough(img)
+            if img.mode in ("RGB", "L") and max(width, height) > 512:
+                img.draft("L", (512, 512))
+                img.thumbnail((512, 512))
+            gray = img.convert("L")
+            if max(gray.size) > 512:
+                gray.thumbnail((512, 512))
+            arr = np.asarray(gray, dtype=np.float32)
+    except Exception:
+        return False, 0, 0, False
+    return float(arr.std()) >= min_std, width, height, raw_safe
+
+
 def should_attempt_ocr_image(
     image_bytes: bytes,
     *,
@@ -347,18 +409,8 @@ def should_attempt_ocr_image(
     min_std: float = 1.0,
 ) -> bool:
     """Return True when an image is large and high-contrast enough to contain text."""
-    try:
-        with Image.open(io.BytesIO(image_bytes)) as img:
-            width, height = img.size
-            if width < min_side or height < min_side:
-                return False
-            gray = img.convert("L")
-            if max(width, height) > 512:
-                gray.thumbnail((512, 512))
-            arr = np.asarray(gray, dtype=np.float32)
-    except Exception:
-        return False
-    return float(arr.std()) >= min_std
+    should_ocr, _, _, _ = _inspect_image_for_ocr(image_bytes, min_side=min_side, min_std=min_std)
+    return should_ocr
 
 
 _CACHED_TESSERACT_LANGS: tuple[str, ...] | None = None
@@ -503,39 +555,90 @@ def _parse_tesseract_tsv(
     return text, (round(x0_min, 4), round(y0_min, 4), round(x1_max, 4), round(y1_max, 4))
 
 
+def _encode_image_to_bmp(img: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="BMP")
+    return buf.getvalue()
+
+
+def _encode_uncompressed_bmp(image_bytes: bytes) -> tuple[bytes, int, int] | None:
+    """Transcode exotic, alpha-bearing, or EXIF-rotated images to uncompressed RGB BMP."""
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            width, height = img.size
+            return _encode_image_to_bmp(img), width, height
+    except Exception:
+        return None
+
+
+def _exec_tesseract_tsv(
+    payload: bytes,
+    *,
+    lang: str,
+    timeout_s: float,
+) -> tuple[int, bytes] | None:
+    try:
+        proc = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", lang, "--psm", "6", "tsv"],
+            input=payload,
+            capture_output=True,
+            check=False,
+            timeout=timeout_s,
+            env=_tesseract_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return proc.returncode, proc.stdout
+
+
 def run_tesseract_ocr(
     image_bytes: bytes,
     *,
     languages: str = "eng",
     fallback_to_installed: bool = True,
     timeout_s: float = 15.0,
+    _preinspected: tuple[int, int, bool] | None = None,
 ) -> tuple[str, tuple[float, float, float, float] | None]:
     """Run fast local Tesseract OCR on image bytes, returning ``(text, normalized_box)``."""
     lang = resolve_tesseract_language(languages, fallback_to_installed=fallback_to_installed)
     if lang is None:
         return "", None
-    try:
-        with Image.open(io.BytesIO(image_bytes)) as img:
-            width, height = img.size
-            buf = io.BytesIO()
-            img.convert("RGB").save(buf, format="PNG")
-            png_bytes = buf.getvalue()
-    except Exception:
-        return "", None
 
-    try:
-        proc = subprocess.run(
-            ["tesseract", "stdin", "stdout", "-l", lang, "--psm", "6", "tsv"],
-            input=png_bytes,
-            capture_output=True,
-            check=False,
-            timeout=timeout_s,
-        )
-    except (OSError, subprocess.TimeoutExpired):
+    bmp_bytes: bytes | None = None
+    if _preinspected is not None:
+        width, height, raw_safe = _preinspected
+    else:
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as img:
+                width, height = img.size
+                raw_safe = _is_raw_tesseract_passthrough(img)
+                if not raw_safe:
+                    bmp_bytes = _encode_image_to_bmp(img)
+        except Exception:
+            return "", None
+
+    if raw_safe:
+        result = _exec_tesseract_tsv(image_bytes, lang=lang, timeout_s=timeout_s)
+        if result is None:
+            return "", None
+        returncode, stdout = result
+        if returncode == 0:
+            return _parse_tesseract_tsv(stdout.decode("utf-8", errors="replace"), width, height)
+        # Rare corrupt/unsupported stream variant: fall back to a decoded RGB BMP.
+        encoded = _encode_uncompressed_bmp(image_bytes)
+        if encoded is None:
+            return "", None
+        bmp_bytes, width, height = encoded
+    elif bmp_bytes is None:
+        encoded = _encode_uncompressed_bmp(image_bytes)
+        if encoded is None:
+            return "", None
+        bmp_bytes, width, height = encoded
+
+    result = _exec_tesseract_tsv(bmp_bytes, lang=lang, timeout_s=timeout_s)
+    if result is None or result[0] != 0:
         return "", None
-    if proc.returncode != 0:
-        return "", None
-    return _parse_tesseract_tsv(proc.stdout.decode("utf-8", errors="replace"), width, height)
+    return _parse_tesseract_tsv(result[1].decode("utf-8", errors="replace"), width, height)
 
 
 def _extract_pdf_born_digital_pages(raw_bytes: bytes) -> list[str]:
@@ -670,6 +773,7 @@ def _run_ocr(
     options: DocumentExtractionOptions,
     *,
     page: int | None = None,
+    _preinspected: tuple[int, int, bool] | None = None,
 ) -> tuple[str, tuple[float, float, float, float] | None, str | None]:
     """Run configured fast OCR and optional opt-in DeepSeek-OCR 2 escalation."""
     if options.ocr_fn is not None:
@@ -681,6 +785,7 @@ def _run_ocr(
             languages=options.ocr_languages,
             fallback_to_installed=options.ocr_fallback_to_installed,
             timeout_s=options.ocr_timeout_s,
+            _preinspected=_preinspected,
         )
         engine = "tesseract" if text.strip() else None
 
@@ -756,9 +861,13 @@ def extract_image_ocr_unit(
     opts = options or DocumentExtractionOptions()
     if not opts.enable_ocr:
         return ExtractedUnit(unit_index=0, kind="image", text="", char_start=0, char_end=0)
-    if opts.ocr_fn is None and not should_attempt_ocr_image(image_bytes):
-        return ExtractedUnit(unit_index=0, kind="image", text="", char_start=0, char_end=0)
-    text, box, engine = _run_ocr(image_bytes, opts, page=None)
+    preinspected: tuple[int, int, bool] | None = None
+    if opts.ocr_fn is None:
+        should_ocr, width, height, raw_safe = _inspect_image_for_ocr(image_bytes)
+        if not should_ocr:
+            return ExtractedUnit(unit_index=0, kind="image", text="", char_start=0, char_end=0)
+        preinspected = (width, height, raw_safe)
+    text, box, engine = _run_ocr(image_bytes, opts, page=None, _preinspected=preinspected)
     return ExtractedUnit(
         unit_index=0,
         kind="image",

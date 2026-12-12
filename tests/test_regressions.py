@@ -1093,3 +1093,108 @@ async def test_steps_one_indexing_advances_past_35_corrupt_files_and_retries_on_
     assert str(repaired.resolve()) not in st_final["indexing"]["failed_paths"]
     assert str(bad_paths[1].resolve()) not in st_final["indexing"]["failed_paths"]
     store.close()
+
+
+async def test_pipelined_image_indexing_overlaps_ocr_honors_steps_and_pause(
+    tmp_path: Path,
+) -> None:
+    """Multi-batch image indexing runs OCR concurrently with encoding while honoring steps/pause."""
+    import time
+
+    from media_index.documents import DocumentExtractionOptions
+
+    root = tmp_path / "gallery"
+    root.mkdir()
+    valid_paths: list[Path] = []
+    for i in range(9):
+        p = root / f"img_{i:02d}.png"
+        _write_png(p, ((i * 27) % 255, 80, (255 - i * 25) % 255), size=(64, 64))
+        valid_paths.append(p)
+    corrupt = root / "img_99_corrupt.png"
+    corrupt.write_bytes(b"not-a-png")
+
+    active_ocr = 0
+    max_concurrent_ocr = 0
+    ocr_lock = threading.Lock()
+    ocr_overlap_reached = threading.Event()
+
+    def slow_parallel_ocr(raw_bytes: bytes, _lang: str) -> tuple[str, None]:
+        nonlocal active_ocr, max_concurrent_ocr
+        with ocr_lock:
+            active_ocr += 1
+            if active_ocr > max_concurrent_ocr:
+                max_concurrent_ocr = active_ocr
+            if active_ocr >= 2:
+                ocr_overlap_reached.set()
+        try:
+            # Wait briefly so sibling OCR workers overlap deterministically.
+            ocr_overlap_reached.wait(timeout=0.3)
+            time.sleep(0.01)
+            return f"OCR_{len(raw_bytes)}", None
+        finally:
+            with ocr_lock:
+                active_ocr -= 1
+
+    store = MediaIndexStore(tmp_path / "index.db")
+    backend = StubImageBackend(dim=16, simulate_gpu=False)
+    gpu = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: False,
+        supports_gpu=False,
+    )
+    indexer = MediaIndexer(
+        store=store,
+        backend=backend,
+        gpu=gpu,
+        document_options=DocumentExtractionOptions(ocr_fn=slow_parallel_ocr),
+    )
+
+    try:
+        # 1) steps=2 with batch_size=3 indexes 6 files (2 windows) across parallel OCR threads.
+        res1 = await indexer.index_folders([str(root)], steps=2, batch_size=3)
+        assert res1["state"] == "idle"
+        assert res1["indexed"] == 6
+        assert res1["remaining"] == 4
+        assert max_concurrent_ocr >= 2
+
+        # Every indexed image persisted its OCR unit text.
+        layout_id = backend.layout_space_id("mean")
+        unit_rows = store.load_unit_vectors(layout_space_id=layout_id, roots=[str(root.resolve())])
+        units_by_path = {row.path: row for row in unit_rows}
+        assert len(units_by_path) == 6
+        for path in valid_paths[:6]:
+            assert units_by_path[str(path.resolve())].text.startswith("OCR_")
+
+        # 2) Pausing via _control_barrier after 1 more file stops cleanly without losing remaining.
+        paused_once = False
+
+        async def pause_after_one() -> None:
+            nonlocal paused_once
+            runs = (await indexer.status())["indexing"]["runs"]
+            if runs and runs[0]["done_files"] == 1 and not paused_once:
+                paused_once = True
+                indexer.pause()
+
+        indexer.set_control_barrier(pause_after_one)
+        res2 = await indexer.index_folders([str(root)], batch_size=2)
+        assert res2["state"] == "paused"
+        assert res2["indexed"] == 1
+        assert res2["remaining"] == 3
+
+        # 3) Resuming finishes the final 2 valid images + 1 corrupt image failure cleanly.
+        indexer.set_control_barrier(None)
+        res3 = await indexer.resume()
+        assert res3["resumed"] is True
+        assert res3["indexed"] == 2
+        assert res3["failed"] == 1
+        assert res3["remaining"] == 0
+        assert store.get_file_failure(str(corrupt.resolve()), layout_id) is not None
+
+        # 4) get_known_file_stamps keeps indexed and failed stamps separate per path.
+        indexed_stamps, failed_stamps = store.get_known_file_stamps(layout_id)
+        assert len(indexed_stamps) == 9
+        assert str(corrupt.resolve()) in failed_stamps
+        assert str(corrupt.resolve()) not in indexed_stamps
+    finally:
+        store.close()

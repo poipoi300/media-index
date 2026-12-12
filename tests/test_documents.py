@@ -348,3 +348,116 @@ def test_parse_tesseract_tsv_drops_artwork_noise_and_keeps_real_text() -> None:
     real_text, real_box = _parse_tesseract_tsv(real_tsv, 400, 400)
     assert real_text == "ERR_42 ready"
     assert real_box == (0.1, 0.2, 0.7, 0.275)
+
+
+def test_run_tesseract_ocr_native_passthrough_omp_limit_and_bmp_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    from typing import Any
+
+    import media_index.documents as docs
+
+    monkeypatch.setattr(docs, "_CACHED_TESSERACT_LANGS", ("eng",))
+    monkeypatch.delenv("OMP_THREAD_LIMIT", raising=False)
+
+    tsv_ok = (
+        b"level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\t"
+        b"left\ttop\twidth\theight\tconf\ttext\n"
+        b"5\t1\t1\t1\t1\t1\t10\t20\t80\t30\t95.0\tTOKEN99\n"
+    )
+
+    seen_payloads: list[bytes] = []
+    seen_envs: list[dict[str, str] | None] = []
+    fail_first = False
+
+    def fake_run(
+        cmd: list[str],
+        *,
+        input: bytes,
+        env: dict[str, str] | None = None,
+        **_kwargs: Any,
+    ) -> subprocess.CompletedProcess[bytes]:
+        nonlocal fail_first
+        seen_payloads.append(input)
+        seen_envs.append(env)
+        if fail_first:
+            fail_first = False
+            return subprocess.CompletedProcess(cmd, 1, b"", b"corrupt stream")
+        return subprocess.CompletedProcess(cmd, 0, tsv_ok, b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # 1) Standard PNG passes original bytes directly (no PNG re-encode) with OMP_THREAD_LIMIT=1.
+    img = _render_text_image(["TOKEN99"], width=200, height=100)
+    png_buf = io.BytesIO()
+    img.save(png_buf, format="PNG")
+    png_raw = png_buf.getvalue()
+
+    text, box = docs.run_tesseract_ocr(png_raw)
+    assert text == "TOKEN99"
+    assert box == (0.05, 0.2, 0.45, 0.5)
+    assert len(seen_payloads) == 1
+    assert seen_payloads[0] == png_raw
+    assert seen_envs[0] is not None and seen_envs[0].get("OMP_THREAD_LIMIT") == "1"
+
+    # 2) Exotic format (GIF) and EXIF-rotated JPEG transcode to fast uncompressed BMP.
+    seen_payloads.clear()
+    gif_buf = io.BytesIO()
+    img.save(gif_buf, format="GIF")
+    text_gif, _ = docs.run_tesseract_ocr(gif_buf.getvalue())
+    assert text_gif == "TOKEN99"
+    assert len(seen_payloads) == 1 and seen_payloads[0].startswith(b"BM")
+
+    seen_payloads.clear()
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    rot_buf = io.BytesIO()
+    img.save(rot_buf, format="JPEG", exif=exif)
+    text_rot, _ = docs.run_tesseract_ocr(rot_buf.getvalue())
+    assert text_rot == "TOKEN99"
+    assert len(seen_payloads) == 1 and seen_payloads[0].startswith(b"BM")
+
+    # 3) If native passthrough fails (rc != 0), fallback retries with uncompressed BMP.
+    seen_payloads.clear()
+    fail_first = True
+    text_fb, _ = docs.run_tesseract_ocr(png_raw)
+    assert text_fb == "TOKEN99"
+    assert len(seen_payloads) == 2
+    assert seen_payloads[0] == png_raw
+    assert seen_payloads[1].startswith(b"BM")
+
+    # 4) Alpha-bearing images (RGBA, LA, palette tRNS) route through RGB BMP so transparent
+    # pixels are not composited onto white by Leptonica.
+    seen_payloads.clear()
+    rgba = Image.new("RGBA", (200, 100), color=(0, 0, 0, 0))
+    rgba_buf = io.BytesIO()
+    rgba.save(rgba_buf, format="PNG")
+    docs.run_tesseract_ocr(rgba_buf.getvalue())
+    assert len(seen_payloads) == 1 and seen_payloads[0].startswith(b"BM")
+
+    seen_payloads.clear()
+    pal = Image.new("P", (200, 100), color=0)
+    pal.putpalette([0, 0, 0, 255, 255, 255] + [0] * (254 * 3))
+    pal_buf = io.BytesIO()
+    pal.save(pal_buf, format="PNG", transparency=0)
+    docs.run_tesseract_ocr(pal_buf.getvalue())
+    assert len(seen_payloads) == 1 and seen_payloads[0].startswith(b"BM")
+
+
+def test_real_tesseract_ocr_preserves_rgb_text_on_transparent_rgba_png() -> None:
+    if shutil.which("tesseract") is None:
+        pytest.skip("tesseract not available")
+    # White text on transparent black background: convert("RGB") preserves white-on-black
+    # contrast, whereas raw Leptonica passthrough would composite onto white and drop the text.
+    rgba = Image.new("RGBA", (900, 220), color=(0, 0, 0, 0))
+    draw = ImageDraw.Draw(rgba)
+    font = _load_crisp_font(size=44)
+    draw.text((40, 70), "ALPHA GUARD 7319", fill=(255, 255, 255, 255), font=font)
+    buf = io.BytesIO()
+    rgba.save(buf, format="PNG")
+
+    unit = extract_image_ocr_unit(buf.getvalue())
+    assert unit.ocr_used is True
+    assert "ALPHA" in unit.text.upper()
+    assert "7319" in unit.text.upper()

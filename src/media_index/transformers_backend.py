@@ -7,9 +7,11 @@ import importlib
 import importlib.util
 import io
 import math
+import os
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from itertools import batched
 from typing import Any, Literal
@@ -86,6 +88,47 @@ KNOWN_LAYOUT_MODELS: dict[str, LayoutModelSpec] = {
 }
 
 DEFAULT_LAYOUT_MODEL_ID = "google/siglip2-so400m-patch14-384"
+
+_DECODE_POOL_LOCK = threading.Lock()
+_DECODE_POOL: ThreadPoolExecutor | None = None
+_PREPARE_POOL_LOCK = threading.Lock()
+_PREPARE_POOL: ThreadPoolExecutor | None = None
+
+
+def _get_decode_pool() -> ThreadPoolExecutor:
+    """Shared bounded CPU pool for parallel PIL image decode + resize."""
+    global _DECODE_POOL
+    if _DECODE_POOL is None:
+        with _DECODE_POOL_LOCK:
+            if _DECODE_POOL is None:
+                workers = min(8, max(2, (os.cpu_count() or 4) // 2))
+                _DECODE_POOL = ThreadPoolExecutor(
+                    max_workers=workers,
+                    thread_name_prefix="mi-img-decode",
+                )
+    return _DECODE_POOL
+
+
+def _get_prepare_pool() -> ThreadPoolExecutor:
+    """Separate 2-worker pool for double-buffered processor preparation (avoids nested deadlock)."""
+    global _PREPARE_POOL
+    if _PREPARE_POOL is None:
+        with _PREPARE_POOL_LOCK:
+            if _PREPARE_POOL is None:
+                _PREPARE_POOL = ThreadPoolExecutor(
+                    max_workers=2,
+                    thread_name_prefix="mi-img-prep",
+                )
+    return _PREPARE_POOL
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedImageBatch:
+    """Pre-decoded and processor-collated image chunks ready for device forward pass."""
+
+    pool: PoolMode
+    chunks: tuple[tuple[tuple[str, ...], dict[str, Any]], ...]
+    errors: dict[str, str]
 
 
 def transformers_available() -> bool:
@@ -525,11 +568,14 @@ class TransformersLayoutBackend:
         *,
         images: Sequence[Image.Image] | None = None,
         texts: Sequence[str] | None = None,
+        already_resized: bool = False,
     ) -> dict[str, Any]:
         conversations: list[list[dict[str, Any]]] = []
         resized_images: list[Image.Image] | None = None
         if images is not None:
-            resized_images = [smart_resize_qwen3_vl(img) for img in images]
+            resized_images = (
+                list(images) if already_resized else [smart_resize_qwen3_vl(img) for img in images]
+            )
             for _ in resized_images:
                 conversations.append(
                     [
@@ -573,6 +619,21 @@ class TransformersLayoutBackend:
             raw: dict[str, Any] = processor(**proc_kwargs)
         return raw
 
+    def _forward_siglip_image_inputs(
+        self,
+        model: Any,
+        raw_inputs: Mapping[str, Any],
+        *,
+        target_device: Any,
+    ) -> np.ndarray:
+        inputs = self._move_inputs(raw_inputs, target_device)
+        with self._torch.inference_mode():
+            feats = _extract_feature_tensor(
+                model.get_image_features(pixel_values=inputs["pixel_values"])
+            )
+            arr = feats.detach().to(device="cpu", dtype=self._torch.float32).numpy()
+        return _l2_normalize_rows(arr)
+
     def _encode_siglip_images(
         self,
         model: Any,
@@ -582,13 +643,7 @@ class TransformersLayoutBackend:
         target_device: Any,
     ) -> np.ndarray:
         raw_inputs = self._prepare_siglip_images(processor, images)
-        inputs = self._move_inputs(raw_inputs, target_device)
-        with self._torch.inference_mode():
-            feats = _extract_feature_tensor(
-                model.get_image_features(pixel_values=inputs["pixel_values"])
-            )
-            arr = feats.detach().to(device="cpu", dtype=self._torch.float32).numpy()
-        return _l2_normalize_rows(arr)
+        return self._forward_siglip_image_inputs(model, raw_inputs, target_device=target_device)
 
     def _encode_siglip_texts(
         self,
@@ -608,6 +663,22 @@ class TransformersLayoutBackend:
             arr = feats.detach().to(device="cpu", dtype=self._torch.float32).numpy()
         return _l2_normalize_rows(arr)
 
+    def _forward_qwen3_vl_inputs(
+        self,
+        model: Any,
+        raw_inputs: Mapping[str, Any],
+        *,
+        target_device: Any,
+    ) -> np.ndarray:
+        if not raw_inputs:
+            return np.zeros((0, self._dim), dtype=np.float32)
+        inputs = self._move_inputs(raw_inputs, target_device)
+        with self._torch.inference_mode():
+            outputs = model(**inputs)
+            feats = self._pool_last_token(outputs.last_hidden_state, inputs["attention_mask"])
+            arr = feats.detach().to(device="cpu", dtype=self._torch.float32).numpy()
+        return _l2_normalize_rows(arr)
+
     def _encode_qwen3_vl_batch(
         self,
         model: Any,
@@ -618,14 +689,7 @@ class TransformersLayoutBackend:
         target_device: Any,
     ) -> np.ndarray:
         raw_inputs = self._prepare_qwen3_vl_inputs(processor, images=images, texts=texts)
-        if not raw_inputs:
-            return np.zeros((0, self._dim), dtype=np.float32)
-        inputs = self._move_inputs(raw_inputs, target_device)
-        with self._torch.inference_mode():
-            outputs = model(**inputs)
-            feats = self._pool_last_token(outputs.last_hidden_state, inputs["attention_mask"])
-            arr = feats.detach().to(device="cpu", dtype=self._torch.float32).numpy()
-        return _l2_normalize_rows(arr)
+        return self._forward_qwen3_vl_inputs(model, raw_inputs, target_device=target_device)
 
     def _validate_pool_and_device(self, pool: PoolMode, device: DeviceUsed) -> None:
         self._validate_pool(pool)
@@ -641,6 +705,116 @@ class TransformersLayoutBackend:
             oriented = ImageOps.exif_transpose(img)
             return oriented.convert("RGB")
 
+    def _decode_image_for_model(self, raw_bytes: bytes) -> Image.Image:
+        img = self.decode_image_rgb(raw_bytes)
+        if self._family == "qwen3_vl":
+            return smart_resize_qwen3_vl(img)
+        return img
+
+    def _decode_images_batch(
+        self,
+        items: Sequence[tuple[str, bytes]],
+    ) -> tuple[list[tuple[str, Image.Image]], dict[str, str]]:
+        decoded: list[tuple[str, Image.Image]] = []
+        errors: dict[str, str] = {}
+        if len(items) <= 1:
+            for key, raw_bytes in items:
+                try:
+                    decoded.append((key, self._decode_image_for_model(raw_bytes)))
+                except Exception as exc:
+                    errors[key] = str(exc)
+            return decoded, errors
+
+        pool = _get_decode_pool()
+        futs = [
+            (key, pool.submit(self._decode_image_for_model, raw_bytes)) for key, raw_bytes in items
+        ]
+        for key, fut in futs:
+            try:
+                decoded.append((key, fut.result()))
+            except Exception as exc:
+                errors[key] = str(exc)
+        return decoded, errors
+
+    def _prepare_image_chunk(
+        self,
+        processor: Any,
+        imgs: Sequence[Image.Image],
+        *,
+        already_resized: bool = False,
+    ) -> dict[str, Any]:
+        if self._family == "qwen3_vl":
+            return self._prepare_qwen3_vl_inputs(
+                processor,
+                images=imgs,
+                already_resized=already_resized,
+            )
+        return self._prepare_siglip_images(processor, imgs)
+
+    def _forward_prepared_image_chunk(
+        self,
+        model: Any,
+        raw_inputs: Mapping[str, Any],
+        *,
+        target_device: Any,
+    ) -> np.ndarray:
+        if self._family == "qwen3_vl":
+            return self._forward_qwen3_vl_inputs(model, raw_inputs, target_device=target_device)
+        return self._forward_siglip_image_inputs(model, raw_inputs, target_device=target_device)
+
+    def prepare_image_bytes(
+        self,
+        items: Sequence[tuple[str, bytes]],
+        *,
+        pool: PoolMode = "mean",
+        device: DeviceUsed = "cpu",
+    ) -> PreparedImageBatch:
+        """Decode and run the CPU processor without acquiring the GPU model lock."""
+        self._validate_pool_and_device(pool, device)
+        if not items:
+            return PreparedImageBatch(pool=pool, chunks=(), errors={})
+
+        decoded, errors = self._decode_images_batch(items)
+        if not decoded:
+            return PreparedImageBatch(pool=pool, chunks=(), errors=errors)
+
+        processor = self._get_processor()
+        prepared_chunks: list[tuple[tuple[str, ...], dict[str, Any]]] = []
+        for chunk in batched(decoded, self._batch_size):
+            keys = tuple(k for k, _ in chunk)
+            imgs = [im for _, im in chunk]
+            raw_inputs = self._prepare_image_chunk(
+                processor,
+                imgs,
+                already_resized=(self._family == "qwen3_vl"),
+            )
+            prepared_chunks.append((keys, raw_inputs))
+        return PreparedImageBatch(pool=pool, chunks=tuple(prepared_chunks), errors=errors)
+
+    def encode_prepared_images(
+        self,
+        prepared: PreparedImageBatch,
+        *,
+        device: DeviceUsed = "cpu",
+    ) -> tuple[dict[str, np.ndarray], dict[str, str]]:
+        """Run device forward passes on a :class:`PreparedImageBatch`."""
+        self._validate_pool_and_device(prepared.pool, device)
+        errors = dict(prepared.errors)
+        if not prepared.chunks:
+            return {}, errors
+
+        vectors: dict[str, np.ndarray] = {}
+        with self._use_model(device) as (model, target_device):
+            for keys, raw_inputs in prepared.chunks:
+                mat = self._forward_prepared_image_chunk(
+                    model,
+                    raw_inputs,
+                    target_device=target_device,
+                )
+                for key, row in zip(keys, mat, strict=True):
+                    vectors[key] = np.asarray(row, dtype=np.float32)
+        return vectors, errors
+
     def encode_image_bytes(
         self,
         items: Sequence[tuple[str, bytes]],
@@ -653,39 +827,53 @@ class TransformersLayoutBackend:
         if not items:
             return {}, {}
 
-        decoded: list[tuple[str, Image.Image]] = []
-        errors: dict[str, str] = {}
-        for key, raw_bytes in items:
-            try:
-                decoded.append((key, self.decode_image_rgb(raw_bytes)))
-            except Exception as exc:
-                errors[key] = str(exc)
+        if len(items) <= self._batch_size:
+            prepared = self.prepare_image_bytes(items, pool=pool, device=device)
+            return self.encode_prepared_images(prepared, device=device)
 
-        if not decoded:
-            return {}, errors
-
-        processor = self._get_processor()
+        raw_chunks = list(batched(items, self._batch_size))
+        prep_pool = _get_prepare_pool()
         vectors: dict[str, np.ndarray] = {}
-        with self._use_model(device) as (model, target_device):
-            for chunk in batched(decoded, self._batch_size):
-                keys = [k for k, _ in chunk]
-                imgs = [im for _, im in chunk]
-                if self._family == "qwen3_vl":
-                    mat = self._encode_qwen3_vl_batch(
-                        model,
-                        processor,
-                        images=imgs,
-                        target_device=target_device,
-                    )
-                else:
-                    mat = self._encode_siglip_images(
-                        model,
-                        processor,
-                        imgs,
-                        target_device=target_device,
-                    )
-                for key, row in zip(keys, mat, strict=True):
-                    vectors[key] = np.asarray(row, dtype=np.float32)
+        errors: dict[str, str] = {}
+        current = self.prepare_image_bytes(raw_chunks[0], pool=pool, device=device)
+        next_fut: Future[PreparedImageBatch] | None = None
+        model_ctx: tuple[Any, Any] | None = None
+
+        with ExitStack() as stack:
+            try:
+                for idx in range(len(raw_chunks)):
+                    if idx + 1 < len(raw_chunks):
+                        next_fut = prep_pool.submit(
+                            self.prepare_image_bytes,
+                            raw_chunks[idx + 1],
+                            pool=pool,
+                            device=device,
+                        )
+                    else:
+                        next_fut = None
+
+                    errors.update(current.errors)
+                    if current.chunks:
+                        if model_ctx is None:
+                            model_ctx = stack.enter_context(self._use_model(device))
+                        model, target_device = model_ctx
+                        for keys, raw_inputs in current.chunks:
+                            mat = self._forward_prepared_image_chunk(
+                                model,
+                                raw_inputs,
+                                target_device=target_device,
+                            )
+                            for key, row in zip(keys, mat, strict=True):
+                                vectors[key] = np.asarray(row, dtype=np.float32)
+
+                    if next_fut is not None:
+                        current = next_fut.result()
+                        next_fut = None
+            finally:
+                if next_fut is not None:
+                    next_fut.cancel()
+                    with suppress(BaseException):
+                        next_fut.result()
 
         return vectors, errors
 

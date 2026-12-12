@@ -1315,3 +1315,54 @@ def test_qwen3_vl_family_defaults_to_v2_preprocessing_for_local_snapshots(
 
     assert make().preprocess_version == "v2"
     assert make(preprocess_version="v1").preprocess_version == "v1"
+
+
+def test_prepared_and_multichunk_encode_match_single_chunk_and_skip_model_on_all_corrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_torch = _make_fake_torch(cuda_available=True)
+    monkeypatch.setattr(
+        "media_index.transformers_backend._require_torch_and_transformers",
+        lambda: (fake_torch, SimpleNamespace()),
+    )
+    model_loads = 0
+
+    def counting_factory(dev: Any, _dt: Any) -> _FakeSiglipModel:
+        nonlocal model_loads
+        model_loads += 1
+        return _FakeSiglipModel(16, str(dev))
+
+    backend = TransformersLayoutBackend(
+        model_id=DEFAULT_LAYOUT_MODEL_ID,
+        family="siglip",
+        dim=16,
+        batch_size=2,
+        model_factory=counting_factory,
+        processor_factory=lambda: _FakeSiglipProcessor(hold_ms=2.0),
+    )
+
+    # Multi-chunk input where every item is corrupt must not instantiate the GPU model.
+    bad_items = [(f"bad_{i}", b"not-an-image") for i in range(5)]
+    bad_vecs, bad_errs = backend.encode_image_bytes(bad_items, device="gpu")
+    assert bad_vecs == {}
+    assert set(bad_errs) == {k for k, _ in bad_items}
+    assert model_loads == 0
+    assert backend.gpu_resident is False
+
+    # Multi-chunk double-buffered encode matches decoupled prepare + encode_prepared_images.
+    items = [
+        ("c0", _make_png_bytes((240, 20, 20))),
+        ("c1", _make_png_bytes((20, 240, 20))),
+        ("bad", b"corrupt-payload"),
+        ("c2", _make_png_bytes((20, 20, 240))),
+        ("c3", _make_png_bytes((240, 240, 20))),
+        ("c4", _make_png_bytes((240, 20, 240))),
+    ]
+    multi_vecs, multi_errs = backend.encode_image_bytes(items, device="gpu")
+    prepared = backend.prepare_image_bytes(items, pool="mean", device="cpu")
+    prep_vecs, prep_errs = backend.encode_prepared_images(prepared, device="gpu")
+
+    assert set(multi_errs) == {"bad"} == set(prep_errs)
+    assert set(multi_vecs) == {"c0", "c1", "c2", "c3", "c4"} == set(prep_vecs)
+    for key in multi_vecs:
+        assert np.allclose(multi_vecs[key], prep_vecs[key], atol=1e-6)

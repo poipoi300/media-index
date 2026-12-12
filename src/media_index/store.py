@@ -739,6 +739,40 @@ class MediaIndexStore:
             pipeline_sig=str(row["pipeline_sig"]),
         )
 
+    def get_known_file_stamps(
+        self, layout_space_id: str
+    ) -> tuple[dict[str, tuple[int, int, str]], dict[str, tuple[int, int, str]]]:
+        """Bulk-load ``(size, mtime_ns, pipeline_sig)`` maps for indexed and failed files."""
+        indexed: dict[str, tuple[int, int, str]] = {}
+        for row in self._conn.execute(
+            """
+            SELECT path, source_size, source_mtime_ns, pipeline_sig
+            FROM file_vectors
+            WHERE layout_space_id = ?
+            """,
+            (layout_space_id,),
+        ).fetchall():
+            indexed[str(row["path"])] = (
+                int(row["source_size"]),
+                int(row["source_mtime_ns"]),
+                str(row["pipeline_sig"]),
+            )
+        failed: dict[str, tuple[int, int, str]] = {}
+        for row in self._conn.execute(
+            """
+            SELECT path, source_size, source_mtime_ns, pipeline_sig
+            FROM file_failures
+            WHERE layout_space_id = ?
+            """,
+            (layout_space_id,),
+        ).fetchall():
+            failed[str(row["path"])] = (
+                int(row["source_size"]),
+                int(row["source_mtime_ns"]),
+                str(row["pipeline_sig"]),
+            )
+        return indexed, failed
+
     def record_file_failure(
         self,
         *,
