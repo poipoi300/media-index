@@ -1790,3 +1790,133 @@ async def test_vectors_generation_bumps_on_prune_and_clock_stays_monotonic_acros
         assert list(v_delta["vectors"].keys()) == [str(img3.resolve())]
     finally:
         store2.close()
+
+
+async def test_indexer_unloads_gpu_models_when_queue_empties(tmp_path: Path) -> None:
+    """When an indexing run finishes with no queued jobs, GPU models unload automatically."""
+    db_path = tmp_path / "index.db"
+    root = tmp_path / "imgs"
+    root.mkdir()
+    _write_png(root / "a.png", (10, 20, 30), size=(16, 16))
+    _write_png(root / "b.png", (40, 50, 60), size=(16, 16))
+
+    backend = StubImageBackend(dim=16, simulate_gpu=True)
+    unload_calls = {"count": 0}
+    orig_unload = backend.unload_gpu
+
+    def tracked_unload() -> None:
+        unload_calls["count"] += 1
+        orig_unload()
+
+    class _EnoughVram:
+        def driver_vram_free_bytes(self) -> int:
+            return 24 * 1024 * 1024 * 1024
+
+    store = MediaIndexStore(db_path)
+    gpu = GpuResourceManager(
+        peak_vram_mib=256,
+        unload_callback=tracked_unload,
+        is_gpu_resident=lambda: backend.gpu_resident,
+        supports_gpu=True,
+        vram_probe=_EnoughVram(),
+        idle_unload_s=0.2,
+        post_index_unload_s=0.03,
+    )
+    indexer = MediaIndexer(store=store, backend=backend, gpu=gpu)
+    try:
+        res = await indexer.index_folders([str(root)], batch_size=2, device="gpu")
+        assert res["indexed"] == 2
+        assert backend.gpu_resident is True
+        await asyncio.sleep(0.08)
+        assert backend.gpu_resident is False
+        assert unload_calls["count"] == 1
+    finally:
+        gpu.cancel_idle_unload()
+        store.close()
+
+
+async def test_video_prefetch_crosses_window_boundary_even_when_active_video_exceeds_byte_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Large active video must not stall CPU prefetch of upcoming videos across windows."""
+    import hashlib
+    import threading
+    from typing import Any
+
+    import numpy as np
+
+    import media_index.indexer as idx_mod
+
+    db_path = tmp_path / "index.db"
+    root = tmp_path / "vids"
+    root.mkdir()
+    payload = b"fake-mp4-data"
+    real_digest = hashlib.sha256(payload).hexdigest()
+    vids = [root / f"clip_{i}.mp4" for i in range(4)]
+    for v in vids:
+        v.write_bytes(payload)
+
+    started_decode: list[str] = []
+    decode_lock = threading.Lock()
+    gpu_entered_first = threading.Event()
+    allow_first_gpu_finish = threading.Event()
+    saw_ahead_during_first_gpu = {"ok": False}
+
+    def fake_prepare_video_item_cpu(file_path: Path, **_kwargs: Any) -> idx_mod._PreparedVideoMedia:
+        with decode_lock:
+            started_decode.append(file_path.name)
+            if gpu_entered_first.is_set() and len(started_decode) >= 3:
+                saw_ahead_during_first_gpu["ok"] = True
+        st = file_path.stat()
+        return idx_mod._PreparedVideoMedia(
+            digest=real_digest,
+            size=st.st_size,
+            mtime_ns=st.st_mtime_ns,
+            stat_sig=None,
+            unchanged_during_decode=True,
+            segments=[],
+            prepared_segments=[],
+            audio_samples=np.zeros(0, dtype=np.float32),
+            sample_rate=16000,
+            # Exceed byte cap on every single video to verify active video + min lookahead overlap.
+            nbytes=idx_mod._MAX_VIDEO_PREFETCH_BYTES + 1024,
+        )
+
+    monkeypatch.setattr(idx_mod, "_prepare_video_item_cpu", fake_prepare_video_item_cpu)
+
+    backend = StubImageBackend(dim=16, simulate_gpu=False)
+    store = MediaIndexStore(db_path)
+    gpu = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: False,
+        supports_gpu=False,
+    )
+    indexer = MediaIndexer(store=store, backend=backend, gpu=gpu)
+
+    orig_build = indexer._build_non_image_units
+
+    async def tracked_build(**kwargs: Any) -> Any:
+        if kwargs["path"].name == "clip_0.mp4":
+            gpu_entered_first.set()
+            # Give background CPU prefetch threads a moment to decode clip_1 and clip_2
+            # across the batch_size=2 window boundary while clip_0 is encoding.
+            for _ in range(40):
+                with decode_lock:
+                    if len(started_decode) >= 3:
+                        saw_ahead_during_first_gpu["ok"] = True
+                        break
+                await asyncio.sleep(0.01)
+            allow_first_gpu_finish.set()
+        return await orig_build(**kwargs)
+
+    monkeypatch.setattr(indexer, "_build_non_image_units", tracked_build)
+    try:
+        # batch_size=2 puts clip_0 & clip_1 in window 1 and clip_2 & clip_3 in window 2.
+        res = await indexer.index_folders([str(root)], batch_size=2, device="cpu")
+        assert res["indexed"] == 4
+        assert saw_ahead_during_first_gpu["ok"], f"only decoded {started_decode} during clip_0"
+    finally:
+        allow_first_gpu_finish.set()
+        store.close()

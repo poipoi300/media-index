@@ -25,7 +25,7 @@ from media_index.backend import (
     transformers_available,
 )
 from media_index.client import MediaIndexClient
-from media_index.gpu_manager import GpuResourceManager
+from media_index.gpu_manager import DEFAULT_IDLE_UNLOAD_S, GpuResourceManager
 from media_index.indexer import MediaIndexer
 from media_index.server import MediaIndexServer, default_db_path, default_socket_path
 from media_index.store import MediaIndexStore
@@ -113,6 +113,28 @@ def _resolve_peak_vram_mib(cli_value: int | None) -> int | None:
     return parsed
 
 
+def _resolve_idle_unload_s(cli_value: str | None) -> float | None:
+    raw = (
+        cli_value
+        if cli_value is not None
+        else os.environ.get("MEDIA_INDEX_IDLE_UNLOAD_S", "").strip()
+    )
+    if not raw:
+        return DEFAULT_IDLE_UNLOAD_S
+    if raw.lower() in {"off", "none", "false", "disabled"}:
+        return None
+    try:
+        parsed = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"MEDIA_INDEX_IDLE_UNLOAD_S / --idle-unload-s must be a non-negative number "
+            f"or 'off', got {raw!r}"
+        ) from exc
+    if parsed < 0.0:
+        raise ValueError(f"--idle-unload-s must be >= 0 or 'off', got {raw!r}")
+    return parsed
+
+
 def _build_runtime(
     db_path: Path,
     *,
@@ -122,6 +144,7 @@ def _build_runtime(
     allow_gpu: bool = True,
     asr: AsrBackend | None = None,
     captioner: AudioCaptioner | None = None,
+    idle_unload_s: float | None = DEFAULT_IDLE_UNLOAD_S,
 ) -> tuple[MediaIndexStore, MediaIndexer]:
     backend = create_backend(
         backend_kind,
@@ -155,6 +178,7 @@ def _build_runtime(
         is_gpu_resident=lambda: backend.gpu_resident or any(m.gpu_resident for m in audio_gpu),
         supports_gpu=backend.supports_gpu,
         unloaded_vram_mib=unloaded_vram_mib,
+        idle_unload_s=idle_unload_s,
     )
     indexer = MediaIndexer(
         store=store,
@@ -230,6 +254,13 @@ def _add_backend_arguments(parser: argparse.ArgumentParser) -> None:
         help="Audio window captioner (default: MEDIA_INDEX_AUDIO_CAPTIONER, else "
         "'paraspeechclap' when torch and transformers are installed)",
     )
+    parser.add_argument(
+        "--idle-unload-s",
+        default=None,
+        help="Seconds of inactivity with no queued jobs before unloading GPU models, "
+        f"or 'off' to keep models resident (default: {DEFAULT_IDLE_UNLOAD_S:g}s; "
+        "indexing queue drain unloads after at most 2s)",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -288,6 +319,7 @@ def main(argv: list[str] | None = None) -> int:
             peak_vram = _resolve_peak_vram_mib(args.peak_vram_mib)
             asr = _resolve_asr(args.asr)
             captioner = _resolve_captioner(args.audio_captioner)
+            idle_unload_s = _resolve_idle_unload_s(args.idle_unload_s)
         except ValueError as exc:
             parser.error(str(exc))
 
@@ -300,6 +332,7 @@ def main(argv: list[str] | None = None) -> int:
                 allow_gpu=not args.cpu_only,
                 asr=asr,
                 captioner=captioner,
+                idle_unload_s=idle_unload_s,
             )
         except (RuntimeError, ValueError) as exc:
             print(f"media-index: {exc}", file=sys.stderr)

@@ -316,3 +316,88 @@ async def test_admission_reads_residency_before_sampling_free_vram() -> None:
     )
     async with mgr.inference_slot("auto") as dev:
         assert dev == "cpu"
+
+
+async def test_idle_auto_unload_fires_when_no_work_queued_and_cancels_on_new_slot() -> None:
+    """GPU models unload automatically after idle grace unless new work arrives."""
+    resident = {"value": False}
+    unloads = {"count": 0}
+    pending = {"queued": False}
+
+    def unload() -> None:
+        unloads["count"] += 1
+        resident["value"] = False
+
+    mgr = GpuResourceManager(
+        peak_vram_mib=256,
+        unload_callback=unload,
+        is_gpu_resident=lambda: resident["value"],
+        vram_probe=FakeVramProbe(free_mib=16000),
+        idle_unload_s=0.04,
+        has_pending_work=lambda: pending["queued"],
+    )
+
+    # First RPC loads model; a second RPC arriving within grace cancels the unload timer.
+    async with mgr.inference_slot("gpu"):
+        resident["value"] = True
+    await asyncio.sleep(0.015)
+    assert resident["value"] is True
+    async with mgr.inference_slot("gpu"):
+        assert unloads["count"] == 0
+
+    # Pending queued work prevents unload even after grace expires.
+    pending["queued"] = True
+    mgr.schedule_idle_unload(delay_s=0.02)
+    await asyncio.sleep(0.05)
+    assert resident["value"] is True
+    assert unloads["count"] == 0
+
+    # Once queued work drains, post-index unload frees VRAM cleanly.
+    pending["queued"] = False
+    mgr.schedule_idle_unload(delay_s=0.02)
+    await asyncio.sleep(0.06)
+    assert resident["value"] is False
+    assert unloads["count"] == 1
+
+
+async def test_idle_unload_holds_lock_until_unload_worker_finishes_on_cancel() -> None:
+    """Cancelling an in-flight idle unload must not admit a GPU slot before unload finishes."""
+    import threading
+
+    unload_started = threading.Event()
+    allow_unload_finish = threading.Event()
+    unload_finished = threading.Event()
+    resident = {"value": True}
+
+    def slow_unload() -> None:
+        unload_started.set()
+        allow_unload_finish.wait(timeout=5.0)
+        resident["value"] = False
+        unload_finished.set()
+
+    mgr = GpuResourceManager(
+        peak_vram_mib=256,
+        unload_callback=slow_unload,
+        is_gpu_resident=lambda: resident["value"],
+        vram_probe=FakeVramProbe(free_mib=16000),
+        idle_unload_s=0.0,
+    )
+    mgr.schedule_idle_unload(delay_s=0.0)
+    while not unload_started.is_set():
+        await asyncio.sleep(0.005)
+
+    # Cancel while slow_unload is running and try to enter a GPU slot concurrently.
+    mgr.cancel_idle_unload()
+    slot_entered = asyncio.Event()
+
+    async def acquire_slot() -> None:
+        async with mgr.inference_slot("gpu"):
+            assert unload_finished.is_set(), "GPU slot entered while unload was still running"
+            slot_entered.set()
+
+    slot_task = asyncio.create_task(acquire_slot())
+    await asyncio.sleep(0.02)
+    assert not slot_entered.is_set()
+    allow_unload_finish.set()
+    await slot_task
+    assert slot_entered.is_set()

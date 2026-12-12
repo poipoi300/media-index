@@ -808,7 +808,7 @@ class TransformersLayoutBackend:
                 imgs,
                 already_resized=(self._family == "qwen3_vl"),
             )
-            prepared_chunks.append((keys, self._pin_inputs_if_gpu_resident(raw_inputs)))
+            prepared_chunks.append((keys, raw_inputs))
         return PreparedImageBatch(pool=pool, chunks=tuple(prepared_chunks), errors=errors)
 
     def encode_prepared_images(
@@ -979,7 +979,7 @@ class TransformersLayoutBackend:
                 padding=True,
                 return_tensors="pt",
             )
-        return self._pin_inputs_if_gpu_resident(raw)
+        return raw
 
     def encode_prepared_video_frames(
         self,

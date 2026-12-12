@@ -18,6 +18,8 @@ DEFAULT_HEADROOM_MIB = 2048
 MAX_LEASE_TTL_S = 60.0
 DEFAULT_LEASE_TTL_S = 30.0
 IDLE_LEASE_CAP_S = 60.0
+DEFAULT_IDLE_UNLOAD_S = 15.0
+DEFAULT_POST_INDEX_UNLOAD_S = 2.0
 
 
 class VramProbe(Protocol):
@@ -116,6 +118,9 @@ class GpuResourceManager:
         headroom_mib: int = DEFAULT_HEADROOM_MIB,
         clock: Callable[[], float] | None = None,
         unloaded_vram_mib: Callable[[bool], int] | None = None,
+        idle_unload_s: float | None = None,
+        post_index_unload_s: float | None = None,
+        has_pending_work: Callable[[], bool] | None = None,
     ) -> None:
         """``unloaded_vram_mib(with_audio)``, when given, is the budget of the models a slot
         would still have to load (the audio models only when ``with_audio``); admission then
@@ -128,6 +133,18 @@ class GpuResourceManager:
         self._supports_gpu = supports_gpu
         self._vram_probe: VramProbe = vram_probe or NvidiaSmiVramProbe()
         self._clock: Callable[[], float] = clock or time.monotonic
+        self._idle_unload_s: float | None = (
+            max(0.0, float(idle_unload_s)) if idle_unload_s is not None else None
+        )
+        if post_index_unload_s is not None:
+            self._post_index_unload_s: float | None = max(0.0, float(post_index_unload_s))
+        elif self._idle_unload_s is not None:
+            self._post_index_unload_s = min(DEFAULT_POST_INDEX_UNLOAD_S, self._idle_unload_s)
+        else:
+            self._post_index_unload_s = None
+        self._has_pending_work: Callable[[], bool] | None = has_pending_work
+        self._idle_unload_task: asyncio.Task[None] | None = None
+        self._idle_unload_closed = False
 
         self._lock = asyncio.Lock()
         self._idle_event = asyncio.Event()
@@ -140,6 +157,79 @@ class GpuResourceManager:
     def supports_gpu(self) -> bool:
         """Whether the active backend supports CUDA/GPU inference."""
         return self._supports_gpu
+
+    @property
+    def post_index_unload_s(self) -> float | None:
+        """Seconds to wait after indexing drains with no queued work before unloading GPU models."""
+        return self._post_index_unload_s
+
+    def set_has_pending_work(self, callback: Callable[[], bool] | None) -> None:
+        """Register a fast check indicating whether indexing jobs are running or queued."""
+        self._has_pending_work = callback
+
+    def cancel_idle_unload(self) -> None:
+        """Cancel any scheduled idle GPU unload task."""
+        task = self._idle_unload_task
+        self._idle_unload_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def close_idle_unload(self) -> None:
+        """Permanently disable idle GPU unload scheduling during daemon shutdown."""
+        self._idle_unload_closed = True
+        self.cancel_idle_unload()
+
+    def schedule_idle_unload(self, *, delay_s: float | None = None) -> None:
+        """Schedule an automatic GPU unload once ``delay_s`` passes with no active/queued work."""
+        effective_delay = self._idle_unload_s if delay_s is None else delay_s
+        if (
+            self._idle_unload_closed
+            or effective_delay is None
+            or effective_delay < 0.0
+            or not self._supports_gpu
+        ):
+            return
+        if self._has_pending_work is not None and self._has_pending_work():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self.cancel_idle_unload()
+
+        async def _unload_when_idle(wait_s: float) -> None:
+            try:
+                if wait_s > 0.0:
+                    await asyncio.sleep(wait_s)
+                async with self._lock:
+                    if self._idle_unload_closed or self._active_gpu_rpcs > 0:
+                        return
+                    if self._has_pending_work is not None and self._has_pending_work():
+                        return
+                    if not self._is_gpu_resident():
+                        return
+                    # Shield the unload worker so cancellation never releases ``_lock``
+                    # while ``unload_callback`` is still executing in the thread pool.
+                    unload_fut = asyncio.ensure_future(asyncio.to_thread(self._unload_callback))
+                    cancelled = False
+                    while not unload_fut.done():
+                        try:
+                            await asyncio.shield(unload_fut)
+                        except asyncio.CancelledError:
+                            cancelled = True
+                        except Exception:
+                            if cancelled:
+                                break
+                            raise
+                    if cancelled:
+                        raise asyncio.CancelledError
+            except asyncio.CancelledError:
+                return
+            finally:
+                if self._idle_unload_task is asyncio.current_task():
+                    self._idle_unload_task = None
+
+        self._idle_unload_task = loop.create_task(_unload_when_idle(float(effective_delay)))
 
     def validate_device_capability(self, requested: DeviceRequest) -> None:
         """Reject explicit ``gpu`` requests on CPU-only backends regardless of cache hits."""
@@ -198,6 +288,7 @@ class GpuResourceManager:
 
                 if admitted:
                     chosen = "gpu"
+                    self.cancel_idle_unload()
                     self._active_gpu_rpcs += 1
                     self._idle_event.clear()
                     counted_gpu = True
@@ -219,6 +310,10 @@ class GpuResourceManager:
                     self._active_gpu_rpcs = max(0, self._active_gpu_rpcs - 1)
                     if self._active_gpu_rpcs == 0:
                         self._idle_event.set()
+                        if self._idle_unload_s is not None and (
+                            self._has_pending_work is None or not self._has_pending_work()
+                        ):
+                            self.schedule_idle_unload(delay_s=self._idle_unload_s)
 
     async def evict_if_idle(
         self,
@@ -243,6 +338,7 @@ class GpuResourceManager:
                 async with self._lock:
                     self._prune_expired(self._clock())
                     if self._active_gpu_rpcs == 0:
+                        self.cancel_idle_unload()
                         self._unload_callback()
                         free_bytes = self._vram_probe.driver_vram_free_bytes()
                         # Start the lease clock AFTER unload & telemetry so the

@@ -173,7 +173,7 @@ def _get_index_io_pool() -> ThreadPoolExecutor:
     if _INDEX_IO_POOL is None:
         with _INDEX_IO_POOL_LOCK:
             if _INDEX_IO_POOL is None:
-                workers = min(4, max(2, (os.cpu_count() or 4) // 2))
+                workers = min(6, max(2, (os.cpu_count() or 4) // 2))
                 _INDEX_IO_POOL = ThreadPoolExecutor(
                     max_workers=workers,
                     thread_name_prefix="mi-idx-io",
@@ -527,13 +527,16 @@ _KIND_ORDER: dict[str, int] = {
     "video": 5,
 }
 #: Bounded RAM DataLoader caps (pre-prepared GPU batches + raw bytes + prepared tensors).
-_MAX_READY_GPU_BATCHES = 16
-_MAX_DATALOADER_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB (raw + prepared tensors)
+_MAX_READY_GPU_BATCHES = 8
+_MAX_COMMIT_BACKLOG = 12
+_MIN_READY_GPU_BATCHES = 2
+_MAX_DATALOADER_BYTES = 3 * 1024 * 1024 * 1024  # 3 GiB (raw + prepared tensors)
 #: Number of CPU-fallback batches before ``device="auto"`` re-checks GPU admission.
 _CPU_RETRY_GPU_BATCHES = 2
 #: Number of videos (and max RAM bytes) to CPU-decode ahead of the GPU consumer.
-_VIDEO_PREFETCH_AHEAD = 2
-_MAX_VIDEO_PREFETCH_BYTES = 512 * 1024 * 1024  # 512 MiB
+_VIDEO_PREFETCH_AHEAD = 4
+_MIN_VIDEO_PREFETCH_AHEAD = 3  # active video + at least 2 decoding ahead
+_MAX_VIDEO_PREFETCH_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 
 
 @dataclass(slots=True)
@@ -1715,6 +1718,7 @@ class MediaIndexer:
         #: Observed per-kind EWMA throughput across runs on this daemon (bytes/s and files/s).
         self._kind_bps: dict[str, float] = {}
         self._kind_fps: dict[str, float] = {}
+        self.gpu.set_has_pending_work(lambda: bool(self._in_state("waiting", "running")))
 
     def add_root(
         self,
@@ -2267,6 +2271,7 @@ class MediaIndexer:
                             prep_tensors,
                             device=device_used,
                         )
+                        prepared_segments[seg_i] = None
                     else:
                         native_frames = (
                             list(seg.pil_frames)
@@ -2736,7 +2741,8 @@ class MediaIndexer:
                 stop_event = threading.Event()
                 ready_cond = threading.Condition()
                 ready_q: deque[_ReadyImageBatch | None] = deque()
-                buffered_batches = 0
+                ready_batches = 0
+                commit_batches = 0
                 buffered_bytes = 0
                 commit_q: asyncio.Queue[_EncodedImageBatch | None] = asyncio.Queue()
                 unconsumed_ready: list[_ReadyImageBatch] = []
@@ -2745,20 +2751,27 @@ class MediaIndexer:
                 gpu_exc: BaseException | None = None
                 yield_triggered = False
 
-                def _release_budget(byte_delta: int, *, finish_batch: bool = True) -> None:
-                    nonlocal buffered_batches, buffered_bytes
+                def _release_budget(
+                    byte_delta: int,
+                    *,
+                    enter_commit: bool = False,
+                    finish_commit: bool = False,
+                ) -> None:
+                    nonlocal commit_batches, buffered_bytes
                     with ready_cond:
-                        if finish_batch:
-                            buffered_batches = max(0, buffered_batches - 1)
+                        if enter_commit:
+                            commit_batches += 1
+                        if finish_commit:
+                            commit_batches = max(0, commit_batches - 1)
                         buffered_bytes = max(0, buffered_bytes - byte_delta)
                         ready_cond.notify_all()
 
                 def _producer_main() -> None:
-                    nonlocal buffered_batches, buffered_bytes, producer_exc
+                    nonlocal ready_batches, buffered_bytes, producer_exc
                     io_pool = _get_index_io_pool()
                     ocr_pool = _get_ocr_pool() if can_parallel_ocr else None
                     io_futs: deque[tuple[int, Future[_ReadWindow]]] = deque()
-                    io_ahead = 2
+                    io_ahead = 4
                     win_iter = iter(windows)
                     exhausted = False
                     try:
@@ -2769,10 +2782,11 @@ class MediaIndexer:
                                         not stop_event.is_set()
                                         and self._pause_event.is_set()
                                         and (
-                                            buffered_batches + len(io_futs)
-                                            >= _MAX_READY_GPU_BATCHES
+                                            ready_batches + len(io_futs) >= _MAX_READY_GPU_BATCHES
+                                            or commit_batches >= _MAX_COMMIT_BACKLOG
                                             or (
-                                                buffered_batches > 0
+                                                ready_batches + len(io_futs)
+                                                >= _MIN_READY_GPU_BATCHES
                                                 and buffered_bytes >= _MAX_DATALOADER_BYTES
                                             )
                                         )
@@ -2843,7 +2857,7 @@ class MediaIndexer:
                                     unconsumed_ready.append(batch)
                                     break
                                 ready_q.append(batch)
-                                buffered_batches += 1
+                                ready_batches += 1
                                 buffered_bytes += raw_bytes + prepared_bytes
                                 ready_cond.notify_all()
                     except BaseException as exc:
@@ -2860,7 +2874,7 @@ class MediaIndexer:
                             ready_cond.notify_all()
 
                 def _gpu_consumer_main(device_used: DeviceUsed) -> None:
-                    nonlocal gpu_exc, yield_triggered
+                    nonlocal gpu_exc, yield_triggered, ready_batches
                     cpu_fallback_batches = 0
                     try:
                         while True:
@@ -2900,6 +2914,9 @@ class MediaIndexer:
                                 if not ready_q:
                                     break
                                 ready_batch = ready_q.popleft()
+                                if ready_batch is not None:
+                                    ready_batches = max(0, ready_batches - 1)
+                                    ready_cond.notify_all()
                             if ready_batch is None:
                                 break
                             active_batch: _ReadyImageBatch | None = ready_batch
@@ -2937,8 +2954,7 @@ class MediaIndexer:
                                     vectors, batch_errors = {}, {}
                                     image_mvs = []
                                 rw.prepared = None
-                                if ready_batch.prepared_bytes > 0:
-                                    _release_budget(ready_batch.prepared_bytes, finish_batch=False)
+                                _release_budget(ready_batch.prepared_bytes, enter_commit=True)
                                 mv_by_path = {
                                     item[1]: mv
                                     for item, mv in zip(rw.read_images, image_mvs, strict=True)
@@ -3130,7 +3146,7 @@ class MediaIndexer:
                             daemon_bps=self._kind_bps,
                             daemon_fps=self._kind_fps,
                         )
-                        _release_budget(encoded.raw_bytes, finish_batch=True)
+                        _release_budget(encoded.raw_bytes, finish_commit=True)
                         if batch_paused:
                             break
                         cursor += encoded.window_len
@@ -3202,9 +3218,10 @@ class MediaIndexer:
                     while img_end < len(pending) and pending[img_end][3] == "image":
                         img_end += 1
                     img_count = img_end - cursor
-                    # If non-image items follow, only stream full batch_limit windows so a
-                    # short trailing image slice still shares its step window with non-images.
-                    if img_end < len(pending):
+                    # When a bounded step count is requested and non-images follow, only stream
+                    # full batch_limit windows so a short trailing image slice shares its step
+                    # window with following non-images. Continuous runs stream all images.
+                    if max_steps is not None and img_end < len(pending):
                         img_end = cursor + (img_count // batch_limit) * batch_limit
                     if max_steps is not None:
                         rem_steps = max(0, max_steps - steps_done)
@@ -3221,7 +3238,64 @@ class MediaIndexer:
                             continue
                         continue
 
+                def _schedule_video_prefetch(
+                    start_pos: int,
+                    *,
+                    cur_pos: int,
+                    cur_steps: int,
+                    current_path: str | None = None,
+                ) -> None:
+                    """Keep up to ``_VIDEO_PREFETCH_AHEAD`` videos CPU-decoding across window
+                    boundaries so GPU video encoding does not starve between files or windows."""
+                    video_pool = _get_video_cpu_pool()
+                    prefetch_end = (
+                        len(pending)
+                        if max_steps is None
+                        else min(len(pending), cur_pos + (max_steps - cur_steps) * batch_limit)
+                    )
+                    lookahead_bytes = sum(
+                        fut.result().nbytes
+                        for p, fut in video_prefetch.items()
+                        if p != current_path
+                        and fut.done()
+                        and not fut.cancelled()
+                        and fut.exception() is None
+                    )
+                    max_lookahead = _VIDEO_PREFETCH_AHEAD if batch_limit > 1 else 1
+                    min_lookahead = _MIN_VIDEO_PREFETCH_AHEAD if batch_limit > 1 else 1
+                    submitted_ahead = 0
+                    for pos in range(start_pos, prefetch_end):
+                        ahead_root, ahead_path, ahead_rel, ahead_kind, *_ = pending[pos]
+                        if ahead_kind != "video":
+                            continue
+                        ahead_str = str(ahead_path)
+                        if ahead_str not in req.left:
+                            continue
+                        if ahead_str not in video_prefetch:
+                            if (
+                                submitted_ahead >= min_lookahead
+                                and lookahead_bytes >= _MAX_VIDEO_PREFETCH_BYTES
+                            ):
+                                break
+                            video_prefetch[ahead_str] = video_pool.submit(
+                                _prepare_video_item_cpu,
+                                ahead_path,
+                                root_fd=root_fds[ahead_root],
+                                relative_path=ahead_rel,
+                                audio_options=self.audio_options,
+                                backend=self.backend,
+                                can_prepare_video=can_prepare_video,
+                                native_video=native_video,
+                            )
+                        submitted_ahead += 1
+                        if submitted_ahead >= max_lookahead:
+                            break
+
                 window = pending[cursor : cursor + batch_limit]
+                # Start CPU video prefetching immediately if videos are coming up in this window
+                # (overlapping PyAV decode with any trailing image reads/GPU forward in the window).
+                if any(item[3] == "video" for item in window):
+                    _schedule_video_prefetch(cursor, cur_pos=cursor, cur_steps=steps_done)
                 # Files that ended already, before a lease held the chunk up, are not redone.
                 chunk = [item for item in window if str(item[1]) in req.left]
                 read_window = await _wait_future_shielded(
@@ -3353,8 +3427,7 @@ class MediaIndexer:
                         _advance_paths(err_paths)
 
                 if not paused_mid_run and read_others:
-                    video_pool = _get_video_cpu_pool()
-                    for idx_other, (
+                    for (
                         root_str,
                         path_str,
                         file_path,
@@ -3365,7 +3438,7 @@ class MediaIndexer:
                         size,
                         mtime_ns,
                         use_deepseek,
-                    ) in enumerate(read_others):
+                    ) in read_others:
                         if self._control_barrier is not None:
                             await self._control_barrier()
                         else:
@@ -3374,39 +3447,15 @@ class MediaIndexer:
                             paused_mid_run = True
                             break
 
-                        # Keep up to _VIDEO_PREFETCH_AHEAD upcoming videos CPU-decoding outside
-                        # gpu.inference_slot while respecting _MAX_VIDEO_PREFETCH_BYTES.
+                        # Keep upcoming videos CPU-decoding outside gpu.inference_slot across
+                        # window boundaries without letting the active video's size stall prefetch.
                         if kind == "video":
-                            prefetched_bytes = sum(
-                                fut.result().nbytes
-                                for fut in video_prefetch.values()
-                                if fut.done() and not fut.cancelled() and fut.exception() is None
+                            _schedule_video_prefetch(
+                                cursor,
+                                cur_pos=cursor,
+                                cur_steps=steps_done,
+                                current_path=path_str,
                             )
-                            max_lookahead = _VIDEO_PREFETCH_AHEAD if batch_limit > 1 else 1
-                            submitted_ahead = 0
-                            for ahead_item in read_others[idx_other:]:
-                                if ahead_item[4] != "video":
-                                    continue
-                                ahead_path = ahead_item[1]
-                                if ahead_path not in video_prefetch:
-                                    if (
-                                        submitted_ahead > 0
-                                        and prefetched_bytes >= _MAX_VIDEO_PREFETCH_BYTES
-                                    ):
-                                        break
-                                    video_prefetch[ahead_path] = video_pool.submit(
-                                        _prepare_video_item_cpu,
-                                        ahead_item[2],
-                                        root_fd=root_fds[ahead_item[0]],
-                                        relative_path=ahead_item[3],
-                                        audio_options=self.audio_options,
-                                        backend=self.backend,
-                                        can_prepare_video=can_prepare_video,
-                                        native_video=native_video,
-                                    )
-                                submitted_ahead += 1
-                                if submitted_ahead >= max_lookahead:
-                                    break
 
                         media_snap: _FileSnapshot | None = None
                         prepared_video: _PreparedVideoMedia | None = None
@@ -3602,6 +3651,8 @@ class MediaIndexer:
             # Its counters stay; what it had left is walked again should it resume.
             req.left = {}
             self._pass_turn()
+            if not self._in_state("waiting", "running"):
+                self.gpu.schedule_idle_unload(delay_s=self.gpu.post_index_unload_s)
             for fd in root_fds.values():
                 os.close(fd)
             if executing is not None:

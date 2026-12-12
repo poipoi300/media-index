@@ -197,6 +197,7 @@ class MediaIndexServer:
         # Admission closes first, and every task running a request ends, whatever started it,
         # before clients drain and before whoever owns the store closes it.
         self.indexer.stop_admitting()
+        self.indexer.gpu.close_idle_unload()
         self._stopping = True
         self._stop_event.set()
         if self._server is not None:
@@ -208,6 +209,7 @@ class MediaIndexServer:
         await self.indexer.end_requests()
         if self._client_tasks:
             await asyncio.gather(*list(self._client_tasks), return_exceptions=True)
+        self.indexer.gpu.close_idle_unload()
         if self._server is not None:
             with suppress(Exception):
                 await self._server.wait_closed()
