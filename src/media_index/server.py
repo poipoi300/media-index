@@ -510,8 +510,12 @@ class MediaIndexServer:
                 if raw_code is MISSING or raw_code is None
                 else validate_bool(raw_code, "include_code")
             )
+            est_device = validate_device(req.get("device", MISSING))
             return await self.indexer.estimate(
-                roots, excludes=kept_excludes, include_code=est_include_code
+                roots,
+                excludes=kept_excludes,
+                include_code=est_include_code,
+                device=est_device,
             )
 
         if cmd == "index_folders":

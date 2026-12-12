@@ -239,6 +239,91 @@ class GpuResourceManager:
                 "Active embedding backend is CPU-only and does not support GPU inference.",
             )
 
+    def _required_vram_mib(self, with_audio: bool) -> int:
+        if self._unloaded_vram_mib is not None:
+            return self._unloaded_vram_mib(with_audio) + self._headroom_mib
+        if self._is_gpu_resident():
+            return self._headroom_mib
+        return self._peak_vram_mib + self._headroom_mib
+
+    def _predict_from_sample(
+        self,
+        free_bytes: int | None,
+        *,
+        need_embed: bool,
+        need_audio: bool,
+        pre_need_embed_mib: int,
+        pre_need_audio_mib: int,
+    ) -> tuple[DeviceUsed, DeviceUsed]:
+        """Compute ``(embed_device, audio_device)`` under ``self._lock`` using conservative
+        ``max(pre_need, post_need)`` budgets so a model loading or unloading during the probe
+        cannot combine pre-load free VRAM with post-load residency."""
+        if self._leases or self._eviction_waiters > 0 or free_bytes is None:
+            return ("cpu", "cpu")
+        eff_embed_mib = max(pre_need_embed_mib, self._required_vram_mib(False))
+        eff_audio_mib = max(pre_need_audio_mib, self._required_vram_mib(True))
+        embed_dev: DeviceUsed = (
+            "gpu" if (not need_embed or free_bytes >= eff_embed_mib * 1024 * 1024) else "cpu"
+        )
+        if need_audio:
+            audio_dev: DeviceUsed = "gpu" if free_bytes >= eff_audio_mib * 1024 * 1024 else "cpu"
+        else:
+            audio_dev = embed_dev
+        if not need_embed and need_audio:
+            embed_dev = audio_dev
+        return (embed_dev, audio_dev)
+
+    async def predict_devices(
+        self,
+        requested: DeviceRequest = "auto",
+        *,
+        need_embed: bool = True,
+        need_audio: bool = False,
+    ) -> tuple[DeviceUsed, DeviceUsed]:
+        """Predict ``(embed_device, audio_device)`` without reserving a slot or blocking the loop.
+
+        Takes at most one off-loop VRAM sample and skips probing when no pending work requires it
+        or when GPU admission is already ruled out. Captures admission budgets before probing so
+        residency changes during the probe stay conservative.
+        """
+        if requested == "cpu" or not self._supports_gpu:
+            return ("cpu", "cpu")
+        if requested == "gpu":
+            return ("gpu", "gpu")
+        if not need_embed and not need_audio:
+            async with self._lock:
+                self._prune_expired(self._clock())
+                dev: DeviceUsed = "cpu" if (self._leases or self._eviction_waiters > 0) else "gpu"
+                return (dev, dev)
+
+        async with self._lock:
+            self._prune_expired(self._clock())
+            if self._leases or self._eviction_waiters > 0:
+                return ("cpu", "cpu")
+            pre_need_embed = self._required_vram_mib(False)
+            pre_need_audio = self._required_vram_mib(True)
+
+        free_bytes = await asyncio.to_thread(self._vram_probe.driver_vram_free_bytes)
+
+        async with self._lock:
+            self._prune_expired(self._clock())
+            return self._predict_from_sample(
+                free_bytes,
+                need_embed=need_embed,
+                need_audio=need_audio,
+                pre_need_embed_mib=pre_need_embed,
+                pre_need_audio_mib=pre_need_audio,
+            )
+
+    async def predict_device(
+        self, requested: DeviceRequest = "auto", *, with_audio: bool = False
+    ) -> DeviceUsed:
+        """Predict which device ``inference_slot`` would grant right now without reserving it."""
+        embed_dev, audio_dev = await self.predict_devices(
+            requested, need_embed=not with_audio, need_audio=with_audio
+        )
+        return audio_dev if with_audio else embed_dev
+
     def _prune_expired(self, now: float) -> None:
         expired = [lid for lid, lease in self._leases.items() if lease.expires_at <= now]
         for lid in expired:
@@ -442,8 +527,24 @@ class GpuResourceManager:
         now = self._clock()
         return any(lease.expires_at > now for lease in tuple(self._leases.values()))
 
-    async def status_dict(self) -> dict[str, Any]:
-        """Return GPU and lease telemetry for the ``status`` command."""
+    async def status_and_auto_devices(
+        self,
+        *,
+        predict_auto: bool = False,
+        need_embed: bool = False,
+        need_audio: bool = False,
+    ) -> tuple[dict[str, Any], tuple[DeviceUsed, DeviceUsed] | None]:
+        """Return GPU telemetry and optional ``auto`` device prediction from one off-loop sample."""
+        pre_need_embed = 0
+        pre_need_audio = 0
+        if predict_auto and self._supports_gpu:
+            async with self._lock:
+                self._prune_expired(self._clock())
+                pre_need_embed = self._required_vram_mib(False)
+                pre_need_audio = self._required_vram_mib(True)
+
+        free_bytes = await asyncio.to_thread(self._vram_probe.driver_vram_free_bytes)
+
         async with self._lock:
             now = self._clock()
             self._prune_expired(now)
@@ -457,11 +558,31 @@ class GpuResourceManager:
                 }
                 for lease in self._leases.values()
             ]
-            return {
+            status_out = {
                 "gpu_resident": self._is_gpu_resident(),
                 "supports_gpu": self._supports_gpu,
-                "driver_vram_free_bytes": self._vram_probe.driver_vram_free_bytes(),
+                "driver_vram_free_bytes": free_bytes,
                 "peak_vram_mib": self._peak_vram_mib,
                 "active_gpu_rpcs": self._active_gpu_rpcs,
                 "active_leases": leases,
             }
+            auto_devices: tuple[DeviceUsed, DeviceUsed] | None = None
+            if predict_auto:
+                if not self._supports_gpu:
+                    auto_devices = ("cpu", "cpu")
+                else:
+                    # Always evaluate both embed and audio admission budgets from the shared
+                    # off-loop sample so a run starting mid-probe never inherits the other tier.
+                    auto_devices = self._predict_from_sample(
+                        free_bytes,
+                        need_embed=True,
+                        need_audio=True,
+                        pre_need_embed_mib=pre_need_embed,
+                        pre_need_audio_mib=pre_need_audio,
+                    )
+            return status_out, auto_devices
+
+    async def status_dict(self) -> dict[str, Any]:
+        """Return GPU and lease telemetry for the ``status`` command."""
+        status_out, _ = await self.status_and_auto_devices(predict_auto=False)
+        return status_out

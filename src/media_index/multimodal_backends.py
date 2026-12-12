@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
@@ -470,6 +470,33 @@ class HybridLayoutRetrievalBackend:
     @property
     def gpu_resident(self) -> bool:
         return self.retrieval_backend.gpu_resident or self.layout_backend.gpu_resident
+
+    @property
+    def cpu_resident(self) -> bool:
+        return bool(getattr(self.retrieval_backend, "cpu_resident", False)) or bool(
+            getattr(self.layout_backend, "cpu_resident", False)
+        )
+
+    @property
+    def component_backends(self) -> tuple[EmbeddingBackend, ...]:
+        """Underlying component backends that load independently."""
+        if self.retrieval_backend is self.layout_backend:
+            return (self.layout_backend,)
+        return (self.layout_backend, self.retrieval_backend)
+
+    def components_for_kinds(self, kinds: Iterable[str]) -> tuple[EmbeddingBackend, ...]:
+        """Return the distinct component backends that indexing ``kinds`` can actually invoke."""
+        if self.retrieval_backend is self.layout_backend:
+            return (self.layout_backend,)
+        kind_set = set(kinds)
+        if not kind_set:
+            return ()
+        uses_retrieval = bool(kind_set - {"image"}) or callable(
+            getattr(self.retrieval_backend, "encode_images_multi_vector", None)
+        )
+        if uses_retrieval:
+            return (self.layout_backend, self.retrieval_backend)
+        return (self.layout_backend,)
 
     def layout_space_id(self, pool: PoolMode = "mean") -> str:
         return self.layout_backend.layout_space_id(pool)

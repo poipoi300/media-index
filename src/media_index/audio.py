@@ -283,6 +283,10 @@ class FasterWhisperAsrBackend:
     def gpu_resident(self) -> bool:
         return "gpu" in self._models
 
+    @property
+    def cpu_resident(self) -> bool:
+        return "cpu" in self._models
+
     def unload_gpu(self) -> None:
         with self._load_locks["gpu"]:
             if self._models.pop("gpu", None) is not None:

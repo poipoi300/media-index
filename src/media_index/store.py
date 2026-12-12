@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import time
@@ -234,6 +235,43 @@ class UnitVectorRow:
     dim: int
     vector: np.ndarray | None
     multi_vector_blob: bytes | None
+
+
+@dataclass(frozen=True, slots=True)
+class ThroughputRate:
+    """Persisted EWMA indexing throughput for one ``(pipeline_key, device, kind)`` slice."""
+
+    pipeline_key: str
+    device: str
+    kind: str
+    bytes_per_sec: float | None
+    files_per_sec: float | None
+    sample_files: int = 0
+    sample_bytes: int = 0
+    updated_at: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class ThroughputRateDelta:
+    """Associative EWMA observation delta for flush-invariant atomic SQLite merging.
+
+    Each valid observation ``x`` updates ``init`` (the seed EWMA if no DB row exists yet),
+    ``decay *= (1 - alpha)``, and ``num = (1 - alpha) * num + alpha * x``. Merging onto an
+    existing DB value ``db_val`` via ``decay * db_val + num`` produces the exact same EWMA
+    regardless of how observations are grouped across flushes.
+    """
+
+    pipeline_key: str
+    device: str
+    kind: str
+    bps_init: float | None = None
+    bps_decay: float = 1.0
+    bps_num: float = 0.0
+    fps_init: float | None = None
+    fps_decay: float = 1.0
+    fps_num: float = 0.0
+    sample_files: int = 0
+    sample_bytes: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -511,6 +549,21 @@ class MediaIndexStore:
                     CREATE TABLE IF NOT EXISTS store_meta (
                         key TEXT PRIMARY KEY,
                         value TEXT NOT NULL
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS throughput_rates (
+                        pipeline_key TEXT NOT NULL,
+                        device TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        bytes_per_sec REAL,
+                        files_per_sec REAL,
+                        sample_files INTEGER NOT NULL DEFAULT 0,
+                        sample_bytes INTEGER NOT NULL DEFAULT 0,
+                        updated_at REAL NOT NULL,
+                        PRIMARY KEY (pipeline_key, device, kind)
                     )
                     """
                 )
@@ -2200,3 +2253,244 @@ class MediaIndexStore:
                 )
             )
         return file_vec, out
+
+    def load_throughput_rates(self) -> dict[tuple[str, str, str], ThroughputRate]:
+        """Load persisted EWMA throughput rates keyed by ``(pipeline_key, device, kind)``."""
+        rows = self._conn.execute(
+            """
+            SELECT
+                pipeline_key,
+                device,
+                kind,
+                bytes_per_sec,
+                files_per_sec,
+                sample_files,
+                sample_bytes,
+                updated_at
+            FROM throughput_rates
+            """
+        ).fetchall()
+        out: dict[tuple[str, str, str], ThroughputRate] = {}
+        for row in rows:
+            raw_bps = row["bytes_per_sec"]
+            raw_fps = row["files_per_sec"]
+            bps = (
+                float(raw_bps)
+                if raw_bps is not None and math.isfinite(float(raw_bps)) and float(raw_bps) > 0.0
+                else None
+            )
+            fps = (
+                float(raw_fps)
+                if raw_fps is not None and math.isfinite(float(raw_fps)) and float(raw_fps) > 0.0
+                else None
+            )
+            if bps is None and fps is None:
+                continue
+            rate = ThroughputRate(
+                pipeline_key=str(row["pipeline_key"]),
+                device=str(row["device"]),
+                kind=str(row["kind"]),
+                bytes_per_sec=bps,
+                files_per_sec=fps,
+                sample_files=max(0, int(row["sample_files"])),
+                sample_bytes=max(0, int(row["sample_bytes"])),
+                updated_at=float(row["updated_at"]),
+            )
+            out[(rate.pipeline_key, rate.device, rate.kind)] = rate
+        return out
+
+    def upsert_throughput_rates(self, rates: Sequence[ThroughputRate]) -> None:
+        """Persist one or more EWMA throughput rows in a single atomic transaction."""
+        rows_to_write: list[tuple[str, str, str, float | None, float | None, int, int]] = []
+        for rate in rates:
+            bps = (
+                float(rate.bytes_per_sec)
+                if rate.bytes_per_sec is not None
+                and math.isfinite(rate.bytes_per_sec)
+                and rate.bytes_per_sec > 0.0
+                else None
+            )
+            fps = (
+                float(rate.files_per_sec)
+                if rate.files_per_sec is not None
+                and math.isfinite(rate.files_per_sec)
+                and rate.files_per_sec > 0.0
+                else None
+            )
+            if bps is None and fps is None:
+                continue
+            rows_to_write.append(
+                (
+                    rate.pipeline_key,
+                    rate.device,
+                    rate.kind,
+                    bps,
+                    fps,
+                    max(0, int(rate.sample_files)),
+                    max(0, int(rate.sample_bytes)),
+                )
+            )
+        if not rows_to_write:
+            return
+        with self._write_transaction() as now:
+            self._conn.executemany(
+                """
+                INSERT INTO throughput_rates(
+                    pipeline_key,
+                    device,
+                    kind,
+                    bytes_per_sec,
+                    files_per_sec,
+                    sample_files,
+                    sample_bytes,
+                    updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(pipeline_key, device, kind) DO UPDATE SET
+                    bytes_per_sec = excluded.bytes_per_sec,
+                    files_per_sec = excluded.files_per_sec,
+                    sample_files = excluded.sample_files,
+                    sample_bytes = excluded.sample_bytes,
+                    updated_at = excluded.updated_at
+                """,
+                [(*row, now) for row in rows_to_write],
+            )
+
+    def merge_throughput_rates(self, deltas: Sequence[ThroughputRateDelta]) -> list[ThroughputRate]:
+        """Atomically merge associative EWMA deltas into ``throughput_rates``.
+
+        Reads each existing row inside ``BEGIN IMMEDIATE`` so concurrent writers combine their
+        sample counts and preserve exact per-observation EWMA decay regardless of flush timing.
+        """
+        valid_deltas: list[ThroughputRateDelta] = []
+        for delta in deltas:
+            has_bps = (
+                delta.bps_init is not None
+                and math.isfinite(delta.bps_init)
+                and delta.bps_init > 0.0
+                and math.isfinite(delta.bps_decay)
+                and 0.0 <= delta.bps_decay < 1.0
+                and math.isfinite(delta.bps_num)
+                and delta.bps_num > 0.0
+            )
+            has_fps = (
+                delta.fps_init is not None
+                and math.isfinite(delta.fps_init)
+                and delta.fps_init > 0.0
+                and math.isfinite(delta.fps_decay)
+                and 0.0 <= delta.fps_decay < 1.0
+                and math.isfinite(delta.fps_num)
+                and delta.fps_num > 0.0
+            )
+            if not has_bps and not has_fps:
+                continue
+            valid_deltas.append(
+                ThroughputRateDelta(
+                    pipeline_key=delta.pipeline_key,
+                    device=delta.device,
+                    kind=delta.kind,
+                    bps_init=float(delta.bps_init) if has_bps and delta.bps_init else None,
+                    bps_decay=float(delta.bps_decay) if has_bps else 1.0,
+                    bps_num=float(delta.bps_num) if has_bps else 0.0,
+                    fps_init=float(delta.fps_init) if has_fps and delta.fps_init else None,
+                    fps_decay=float(delta.fps_decay) if has_fps else 1.0,
+                    fps_num=float(delta.fps_num) if has_fps else 0.0,
+                    sample_files=max(0, int(delta.sample_files)),
+                    sample_bytes=max(0, int(delta.sample_bytes)),
+                )
+            )
+        if not valid_deltas:
+            return []
+        merged_out: list[ThroughputRate] = []
+        with self._write_transaction() as now:
+            for d in valid_deltas:
+                row = self._conn.execute(
+                    """
+                    SELECT bytes_per_sec, files_per_sec, sample_files, sample_bytes
+                    FROM throughput_rates
+                    WHERE pipeline_key = ? AND device = ? AND kind = ?
+                    """,
+                    (d.pipeline_key, d.device, d.kind),
+                ).fetchone()
+                if row is None:
+                    new_bps = d.bps_init
+                    new_fps = d.fps_init
+                    total_files = d.sample_files
+                    total_bytes = d.sample_bytes
+                else:
+                    raw_db_bps = row["bytes_per_sec"]
+                    raw_db_fps = row["files_per_sec"]
+                    db_bps = (
+                        float(raw_db_bps)
+                        if raw_db_bps is not None
+                        and math.isfinite(float(raw_db_bps))
+                        and float(raw_db_bps) > 0.0
+                        else None
+                    )
+                    db_fps = (
+                        float(raw_db_fps)
+                        if raw_db_fps is not None
+                        and math.isfinite(float(raw_db_fps))
+                        and float(raw_db_fps) > 0.0
+                        else None
+                    )
+                    db_files = max(0, int(row["sample_files"]))
+                    db_bytes = max(0, int(row["sample_bytes"]))
+                    total_files = db_files + d.sample_files
+                    total_bytes = db_bytes + d.sample_bytes
+                    if d.bps_init is not None:
+                        new_bps = (
+                            d.bps_decay * db_bps + d.bps_num if db_bps is not None else d.bps_init
+                        )
+                    else:
+                        new_bps = db_bps
+                    if d.fps_init is not None:
+                        new_fps = (
+                            d.fps_decay * db_fps + d.fps_num if db_fps is not None else d.fps_init
+                        )
+                    else:
+                        new_fps = db_fps
+                self._conn.execute(
+                    """
+                    INSERT INTO throughput_rates(
+                        pipeline_key,
+                        device,
+                        kind,
+                        bytes_per_sec,
+                        files_per_sec,
+                        sample_files,
+                        sample_bytes,
+                        updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(pipeline_key, device, kind) DO UPDATE SET
+                        bytes_per_sec = excluded.bytes_per_sec,
+                        files_per_sec = excluded.files_per_sec,
+                        sample_files = excluded.sample_files,
+                        sample_bytes = excluded.sample_bytes,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        d.pipeline_key,
+                        d.device,
+                        d.kind,
+                        new_bps,
+                        new_fps,
+                        total_files,
+                        total_bytes,
+                        now,
+                    ),
+                )
+                merged_out.append(
+                    ThroughputRate(
+                        pipeline_key=d.pipeline_key,
+                        device=d.device,
+                        kind=d.kind,
+                        bytes_per_sec=new_bps,
+                        files_per_sec=new_fps,
+                        sample_files=total_files,
+                        sample_bytes=total_bytes,
+                        updated_at=now,
+                    )
+                )
+        return merged_out

@@ -8,9 +8,11 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import re
 import secrets
+import sqlite3
 import stat
 import threading
 import time
@@ -27,6 +29,9 @@ from PIL import Image
 
 from media_index.audio import (
     AudioPipelineOptions,
+    DeterministicAcousticCaptioner,
+    GpuAudioModel,
+    NullAsrBackend,
     VideoVisualSegment,
     audio_pipeline_signature,
     extract_audio_units,
@@ -75,6 +80,8 @@ from media_index.protocol import (
 from media_index.store import (
     IndexedFileWrite,
     MediaIndexStore,
+    ThroughputRate,
+    ThroughputRateDelta,
     UnitRecord,
     UnitVectorRow,
     classify_file_kind,
@@ -100,6 +107,26 @@ ESTIMATED_SECONDS_BY_KIND: dict[str, float] = {
     "audio": 0.60,
     "video": 1.20,
 }
+#: Flush dirty calibrated throughput rates to SQLite at most every N seconds during long runs.
+_RATE_PERSIST_INTERVAL_S = 15.0
+#: Modalities whose indexing time scales primarily with file byte size rather than file count.
+_BYTE_PRIMARY_KINDS: frozenset[str] = frozenset({"video", "audio", "pdf"})
+
+
+@dataclass(frozen=True, slots=True)
+class _ColdPrior:
+    """Size- and file-count-aware cold-start time prior for one modality."""
+
+    sec_per_file: float
+    bytes_per_sec: float = 0.0
+
+    def estimate(self, files: int, n_bytes: int) -> float:
+        if files <= 0:
+            return 0.0
+        base = files * self.sec_per_file
+        if self.bytes_per_sec > 0.0 and n_bytes > 0:
+            return base + (n_bytes / self.bytes_per_sec)
+        return base
 
 
 # Visual video segment units end in ``#vseg=<n>``; matching the suffix keeps a ``#vseg=`` in
@@ -334,6 +361,9 @@ class _EncodedImageBatch:
     mv_by_path: dict[str, MultiVectorRecord | None]
     ocr_futures: dict[str, Future[ExtractedUnit]]
     raw_bytes: int
+    device_used: DeviceUsed = "cpu"
+    included_cold_load: bool = False
+    gpu_elapsed_s: float = 0.0
 
 
 @dataclass(slots=True)
@@ -552,6 +582,7 @@ class _KindProgress:
     window_seconds: float = 0.0
     bytes_per_sec: float | None = None
     files_per_sec: float | None = None
+    last_device: DeviceUsed | None = None
 
 
 @dataclass(eq=False, slots=True)
@@ -580,12 +611,13 @@ class _Request:
     total_bytes: int = 0
     done_files: int = 0
     done_bytes: int = 0
-    #: Each file still to end, by path, at ``(size, kind)`` discovery found.
-    left: dict[str, tuple[int, str]] = field(default_factory=dict)
-    by_kind: dict[str, _KindProgress] = field(default_factory=dict)
-    _pending_rate: dict[str, list[int]] = field(default_factory=dict)
+    #: Each file still to end, by path, at ``(size, kind, deepseek_ocr)`` discovery found.
+    left: dict[str, tuple[int, str, bool]] = field(default_factory=dict)
+    by_slice: dict[tuple[str, bool], _KindProgress] = field(default_factory=dict)
+    _pending_rate: dict[tuple[str, bool], list[int]] = field(default_factory=dict)
     _last_tick_at: float | None = None
     _last_kind: str | None = None
+    last_device: DeviceUsed | None = None
 
     @property
     def roots(self) -> list[str]:
@@ -597,173 +629,442 @@ class _Request:
         self.scanning = True
         self.total_files = self.total_bytes = self.done_files = self.done_bytes = 0
         self.left = {}
-        self.by_kind = {}
+        self.by_slice = {}
         self._pending_rate = {}
         self._last_tick_at = None
         self._last_kind = None
+        self.last_device = None
 
-    def found(self, files: Iterable[tuple[str, int, str]], *, now: float | None = None) -> None:
-        """The walk ended with ``files`` to index: ``(path, size, kind)``."""
-        left: dict[str, tuple[int, str]] = {}
-        by_kind: dict[str, _KindProgress] = {}
-        for path, size, kind in files:
-            left[path] = (size, kind)
-        for size, kind in left.values():
-            ks = by_kind.get(kind)
+    def found(
+        self,
+        files: Iterable[tuple[str, int, str] | tuple[str, int, str, bool]],
+        *,
+        now: float | None = None,
+    ) -> None:
+        """The walk ended with ``files`` to index: ``(path, size, kind[, deepseek_ocr])``."""
+        left: dict[str, tuple[int, str, bool]] = {}
+        by_slice: dict[tuple[str, bool], _KindProgress] = {}
+        for item in files:
+            if len(item) == 4:
+                path, size, kind, use_ds = item
+                use_deepseek = bool(use_ds) and kind in ("image", "pdf")
+            else:
+                path, size, kind = item
+                use_deepseek = False
+            if path not in left:
+                left[path] = (size, kind, use_deepseek)
+        for size, kind, use_deepseek in left.values():
+            s_key = (kind, use_deepseek)
+            ks = by_slice.get(s_key)
             if ks is None:
                 ks = _KindProgress()
-                by_kind[kind] = ks
+                by_slice[s_key] = ks
             ks.total_files += 1
             ks.total_bytes += size
         self.left = left
-        self.by_kind = by_kind
+        self.by_slice = by_slice
         self._pending_rate = {}
         self.total_files = len(left)
-        self.total_bytes = sum(size for size, _ in left.values())
+        self.total_bytes = sum(size for size, _, _ in left.values())
         self.scanning = False
         self._last_tick_at = now if now is not None else time.monotonic()
         self._last_kind = None
+        self.last_device = None
 
     def note_activity(self, now: float | None = None) -> None:
         """Reset rate-sampling anchor after a pause or GPU yield hold."""
         self._last_tick_at = now if now is not None else time.monotonic()
 
+    @staticmethod
+    def _emit_window_rate(
+        slice_key: tuple[str, bool],
+        ks: _KindProgress,
+        *,
+        device_used: DeviceUsed | None,
+        daemon_bps: dict[tuple[str, bool], float] | None = None,
+        daemon_fps: dict[tuple[str, bool], float] | None = None,
+        on_rate_sample: Callable[[str, bool, DeviceUsed, float, float, int, int], None]
+        | None = None,
+    ) -> None:
+        if ks.window_seconds <= 0.0 or ks.window_files <= 0:
+            ks.window_bytes = 0
+            ks.window_files = 0
+            ks.window_seconds = 0.0
+            return
+        inst_bps = ks.window_bytes / ks.window_seconds
+        inst_fps = ks.window_files / ks.window_seconds
+        alpha = 0.3
+        if inst_bps > 0.0:
+            ks.bytes_per_sec = (
+                inst_bps
+                if ks.bytes_per_sec is None
+                else alpha * inst_bps + (1.0 - alpha) * ks.bytes_per_sec
+            )
+            if daemon_bps is not None:
+                prev_bps = daemon_bps.get(slice_key)
+                daemon_bps[slice_key] = (
+                    inst_bps if prev_bps is None else alpha * inst_bps + (1.0 - alpha) * prev_bps
+                )
+        if inst_fps > 0.0:
+            ks.files_per_sec = (
+                inst_fps
+                if ks.files_per_sec is None
+                else alpha * inst_fps + (1.0 - alpha) * ks.files_per_sec
+            )
+            if daemon_fps is not None:
+                prev_fps = daemon_fps.get(slice_key)
+                daemon_fps[slice_key] = (
+                    inst_fps if prev_fps is None else alpha * inst_fps + (1.0 - alpha) * prev_fps
+                )
+        if on_rate_sample is not None and device_used is not None:
+            kind, use_deepseek = slice_key
+            on_rate_sample(
+                kind,
+                use_deepseek,
+                device_used,
+                inst_bps,
+                inst_fps,
+                ks.window_files,
+                ks.window_bytes,
+            )
+        ks.window_bytes = 0
+        ks.window_files = 0
+        ks.window_seconds = 0.0
+
+    def _switch_slice_device(
+        self,
+        slice_key: tuple[str, bool],
+        ks: _KindProgress,
+        device_used: DeviceUsed,
+        *,
+        daemon_bps: dict[tuple[str, bool], float] | None = None,
+        daemon_fps: dict[tuple[str, bool], float] | None = None,
+        on_rate_sample: Callable[[str, bool, DeviceUsed, float, float, int, int], None]
+        | None = None,
+    ) -> None:
+        """Finalize any buffered window under the old device before switching ``ks``."""
+        if ks.last_device is not None and ks.last_device != device_used:
+            if ks.window_files > 0 and ks.window_seconds >= 0.05:
+                self._emit_window_rate(
+                    slice_key,
+                    ks,
+                    device_used=ks.last_device,
+                    daemon_bps=daemon_bps,
+                    daemon_fps=daemon_fps,
+                    on_rate_sample=on_rate_sample,
+                )
+            else:
+                ks.window_bytes = 0
+                ks.window_files = 0
+                ks.window_seconds = 0.0
+            ks.bytes_per_sec = None
+            ks.files_per_sec = None
+        ks.last_device = device_used
+
     def flush_rate(
         self,
         *,
         now: float | None = None,
-        daemon_bps: dict[str, float] | None = None,
-        daemon_fps: dict[str, float] | None = None,
+        device_used: DeviceUsed | None = None,
+        daemon_bps: dict[tuple[str, bool], float] | None = None,
+        daemon_fps: dict[tuple[str, bool], float] | None = None,
+        on_rate_sample: Callable[[str, bool, DeviceUsed, float, float, int, int], None]
+        | None = None,
+        skip_rate_sample: bool = False,
+        min_dt: float | None = None,
+        fallback_slices: Iterable[tuple[str, bool]] = (),
+        slice_durations: dict[tuple[str, bool], float] | None = None,
+        discarded: bool = False,
     ) -> None:
         """Apply accumulated file/byte counts since the last rate tick to EWMA speeds."""
-        per_kind = self._pending_rate
-        if not per_kind:
-            return
+        per_slice = self._pending_rate
         self._pending_rate = {}
         ts = now if now is not None else time.monotonic()
-        primary_kind = next(iter(per_kind))
+        if skip_rate_sample:
+            # Always finalize/reset any switched slice and advance the timing anchor past
+            # cold model load — even when every file in the cold batch failed (empty per_slice).
+            target_slices: set[tuple[str, bool]] = set(per_slice) | set(fallback_slices)
+            if device_used is not None:
+                self.last_device = device_used
+                for slice_key in target_slices:
+                    ks = self.by_slice.get(slice_key)
+                    if ks is not None:
+                        self._switch_slice_device(
+                            slice_key,
+                            ks,
+                            device_used,
+                            daemon_bps=daemon_bps,
+                            daemon_fps=daemon_fps,
+                            on_rate_sample=on_rate_sample,
+                        )
+            if math.isfinite(ts):
+                self._last_tick_at = ts
+            if per_slice:
+                self._last_kind = next(iter(per_slice))[0]
+            elif target_slices:
+                self._last_kind = next(iter(target_slices))[0]
+            return
+        if not per_slice:
+            if (fallback_slices or discarded) and math.isfinite(ts):
+                self._last_tick_at = ts
+            return
+        primary_slice = next(iter(per_slice))
+        if device_used is not None:
+            self.last_device = device_used
+        if not math.isfinite(ts):
+            return
         if self._last_tick_at is None:
             self._last_tick_at = ts
-            self._last_kind = primary_kind
+            self._last_kind = primary_slice[0]
+            if device_used is not None:
+                for slice_key in per_slice:
+                    ks = self.by_slice.get(slice_key)
+                    if ks is not None:
+                        self._switch_slice_device(
+                            slice_key,
+                            ks,
+                            device_used,
+                            daemon_bps=daemon_bps,
+                            daemon_fps=daemon_fps,
+                            on_rate_sample=on_rate_sample,
+                        )
             return
-        dt = max(0.0, ts - self._last_tick_at)
+        raw_dt = ts - self._last_tick_at
         self._last_tick_at = ts
-        if self._last_kind != primary_kind:
-            self._last_kind = primary_kind
-            dt = min(dt, 10.0)
+        self._last_kind = primary_slice[0]
+        # Switch devices before checking dt so an old unflushed window isn't lost on invalid dt.
+        if device_used is not None:
+            for slice_key in per_slice:
+                ks = self.by_slice[slice_key]
+                self._switch_slice_device(
+                    slice_key,
+                    ks,
+                    device_used,
+                    daemon_bps=daemon_bps,
+                    daemon_fps=daemon_fps,
+                    on_rate_sample=on_rate_sample,
+                )
+        has_valid_min_dt = min_dt is not None and math.isfinite(min_dt) and min_dt > 0.0
+        if has_valid_min_dt:
+            assert min_dt is not None
+            base_dt = raw_dt if (math.isfinite(raw_dt) and raw_dt >= 0.0) else 0.0
+            dt = max(base_dt, min_dt)
         else:
-            dt = min(dt, 60.0)
-        total_batch_files = sum(v[0] for v in per_kind.values())
-        for kind, (n_files, n_bytes) in per_kind.items():
-            ks = self.by_kind[kind]
-            kind_dt = dt * (n_files / total_batch_files) if total_batch_files > 0 else dt
+            if not math.isfinite(raw_dt) or raw_dt <= 0.0:
+                return
+            dt = raw_dt
+        total_batch_files = sum(v[0] for v in per_slice.values())
+        measured_by_slice: dict[tuple[str, bool], float] = {}
+        measured_total = 0.0
+        if slice_durations:
+            for slice_key in per_slice:
+                val = slice_durations.get(slice_key, 0.0)
+                if math.isfinite(val) and val > 0.0:
+                    measured_by_slice[slice_key] = val
+                    measured_total += val
+        for slice_key, (n_files, n_bytes) in per_slice.items():
+            kind, _ = slice_key
+            ks = self.by_slice[slice_key]
+            if measured_total > 0.0:
+                own_dt = measured_by_slice.get(slice_key, 0.0)
+                if measured_total <= dt:
+                    shared_dt = dt - measured_total
+                    share = (n_files / total_batch_files) if total_batch_files > 0 else 1.0
+                    kind_dt = own_dt + shared_dt * share
+                else:
+                    kind_dt = dt * (own_dt / measured_total)
+            else:
+                kind_dt = dt * (n_files / total_batch_files) if total_batch_files > 0 else dt
             ks.window_bytes += n_bytes
             ks.window_files += n_files
             ks.window_seconds += kind_dt
             min_window = 0.05 if kind in ("video", "audio") else 0.4
             if ks.window_seconds >= min_window:
-                inst_bps = ks.window_bytes / ks.window_seconds
-                inst_fps = ks.window_files / ks.window_seconds
-                alpha = 0.3
-                ks.bytes_per_sec = (
-                    inst_bps
-                    if ks.bytes_per_sec is None
-                    else alpha * inst_bps + (1.0 - alpha) * ks.bytes_per_sec
+                self._emit_window_rate(
+                    slice_key,
+                    ks,
+                    device_used=ks.last_device or device_used,
+                    daemon_bps=daemon_bps,
+                    daemon_fps=daemon_fps,
+                    on_rate_sample=on_rate_sample,
                 )
-                ks.files_per_sec = (
-                    inst_fps
-                    if ks.files_per_sec is None
-                    else alpha * inst_fps + (1.0 - alpha) * ks.files_per_sec
+
+    def finalize_rates(
+        self,
+        *,
+        daemon_bps: dict[tuple[str, bool], float] | None = None,
+        daemon_fps: dict[tuple[str, bool], float] | None = None,
+        on_rate_sample: Callable[[str, bool, DeviceUsed, float, float, int, int], None]
+        | None = None,
+    ) -> None:
+        """Flush any accumulated steady-state windows >= 50 ms when a run finishes or pauses."""
+        for slice_key, ks in self.by_slice.items():
+            if ks.window_files > 0 and ks.window_seconds >= 0.05:
+                self._emit_window_rate(
+                    slice_key,
+                    ks,
+                    device_used=ks.last_device or self.last_device,
+                    daemon_bps=daemon_bps,
+                    daemon_fps=daemon_fps,
+                    on_rate_sample=on_rate_sample,
                 )
-                if daemon_bps is not None and inst_bps > 0.0:
-                    prev_bps = daemon_bps.get(kind)
-                    daemon_bps[kind] = (
-                        inst_bps
-                        if prev_bps is None
-                        else alpha * inst_bps + (1.0 - alpha) * prev_bps
-                    )
-                if daemon_fps is not None and inst_fps > 0.0:
-                    prev_fps = daemon_fps.get(kind)
-                    daemon_fps[kind] = (
-                        inst_fps
-                        if prev_fps is None
-                        else alpha * inst_fps + (1.0 - alpha) * prev_fps
-                    )
-                ks.window_bytes = 0
-                ks.window_files = 0
-                ks.window_seconds = 0.0
 
     def advance_batch(
         self,
         paths: Sequence[str],
         *,
         now: float | None = None,
-        daemon_bps: dict[str, float] | None = None,
-        daemon_fps: dict[str, float] | None = None,
+        device_used: DeviceUsed | None = None,
+        daemon_bps: dict[tuple[str, bool], float] | None = None,
+        daemon_fps: dict[tuple[str, bool], float] | None = None,
+        on_rate_sample: Callable[[str, bool, DeviceUsed, float, float, int, int], None]
+        | None = None,
         update_rate: bool = True,
+        skip_rate_sample: bool = False,
+        min_dt: float | None = None,
     ) -> None:
         """Advance progress for one or more finished files under one shared timing sample."""
+        touched_slices: set[tuple[str, bool]] = set()
         for path in paths:
             entry = self.left.pop(path, None)
             if entry is None:
                 continue
-            size, kind = entry
+            size, kind, use_deepseek = entry
+            slice_key = (kind, use_deepseek)
+            touched_slices.add(slice_key)
             self.done_files += 1
             self.done_bytes += size
-            ks = self.by_kind.get(kind)
+            ks = self.by_slice.get(slice_key)
             if ks is None:
                 ks = _KindProgress(total_files=1, total_bytes=size)
-                self.by_kind[kind] = ks
+                self.by_slice[slice_key] = ks
             ks.done_files += 1
             ks.done_bytes += size
-            acc = self._pending_rate.get(kind)
-            if acc is None:
-                self._pending_rate[kind] = [1, size]
-            else:
-                acc[0] += 1
-                acc[1] += size
+            if update_rate:
+                acc = self._pending_rate.get(slice_key)
+                if acc is None:
+                    self._pending_rate[slice_key] = [1, size]
+                else:
+                    acc[0] += 1
+                    acc[1] += size
         if update_rate:
-            self.flush_rate(now=now, daemon_bps=daemon_bps, daemon_fps=daemon_fps)
+            self.flush_rate(
+                now=now,
+                device_used=device_used,
+                daemon_bps=daemon_bps,
+                daemon_fps=daemon_fps,
+                on_rate_sample=on_rate_sample,
+                skip_rate_sample=skip_rate_sample,
+                min_dt=min_dt,
+                fallback_slices=touched_slices,
+            )
 
     def advance(
         self,
         path: str,
         *,
         now: float | None = None,
-        daemon_bps: dict[str, float] | None = None,
-        daemon_fps: dict[str, float] | None = None,
+        device_used: DeviceUsed | None = None,
+        daemon_bps: dict[tuple[str, bool], float] | None = None,
+        daemon_fps: dict[tuple[str, bool], float] | None = None,
+        on_rate_sample: Callable[[str, bool, DeviceUsed, float, float, int, int], None]
+        | None = None,
         update_rate: bool = True,
+        record_pending_rate: bool = True,
+        skip_rate_sample: bool = False,
+        min_dt: float | None = None,
     ) -> None:
         """``path`` ended, indexed or failed: it counts at its discovered size, once."""
-        self.advance_batch(
-            (path,),
-            now=now,
-            daemon_bps=daemon_bps,
-            daemon_fps=daemon_fps,
-            update_rate=update_rate,
+        entry = self.left.pop(path, None)
+        if entry is None:
+            return
+        size, kind, use_deepseek = entry
+        slice_key = (kind, use_deepseek)
+        self.done_files += 1
+        self.done_bytes += size
+        ks = self.by_slice.get(slice_key)
+        if ks is None:
+            ks = _KindProgress(total_files=1, total_bytes=size)
+            self.by_slice[slice_key] = ks
+        ks.done_files += 1
+        ks.done_bytes += size
+        if record_pending_rate:
+            acc = self._pending_rate.get(slice_key)
+            if acc is None:
+                self._pending_rate[slice_key] = [1, size]
+            else:
+                acc[0] += 1
+                acc[1] += size
+        if update_rate:
+            self.flush_rate(
+                now=now,
+                device_used=device_used,
+                daemon_bps=daemon_bps,
+                daemon_fps=daemon_fps,
+                on_rate_sample=on_rate_sample,
+                skip_rate_sample=skip_rate_sample,
+                min_dt=min_dt,
+                fallback_slices=(slice_key,),
+            )
+
+    def _effective_slice_rates(
+        self,
+        slice_key: tuple[str, bool],
+        ks: _KindProgress,
+        *,
+        daemon_bps: dict[tuple[str, bool], float] | None = None,
+        daemon_fps: dict[tuple[str, bool], float] | None = None,
+        expected_device_by_slice: dict[tuple[str, bool], DeviceUsed] | None = None,
+    ) -> tuple[float | None, float | None]:
+        expected_dev = (
+            expected_device_by_slice.get(slice_key)
+            if expected_device_by_slice is not None
+            else None
         )
+        local_matches = expected_dev is None or ks.last_device == expected_dev
+        bps = (ks.bytes_per_sec if local_matches else None) or (
+            daemon_bps.get(slice_key) if daemon_bps else None
+        )
+        fps = (ks.files_per_sec if local_matches else None) or (
+            daemon_fps.get(slice_key) if daemon_fps else None
+        )
+        return bps, fps
 
     def eta_seconds(
         self,
-        daemon_bps: dict[str, float] | None = None,
-        daemon_fps: dict[str, float] | None = None,
+        daemon_bps: dict[tuple[str, bool], float] | None = None,
+        daemon_fps: dict[tuple[str, bool], float] | None = None,
+        *,
+        expected_device_by_slice: dict[tuple[str, bool], DeviceUsed] | None = None,
+        prior_seconds: Callable[[str, bool, int, int], float] | None = None,
+        cold_load_seconds: float = 0.0,
     ) -> float | None:
-        """Estimate remaining seconds across every unfinished modality."""
+        """Estimate remaining seconds across every unfinished modality slice."""
         if self.scanning:
             return None
         total_eta = 0.0
-        for kind, ks in self.by_kind.items():
+        has_remaining = False
+        for slice_key, ks in self.by_slice.items():
+            kind, use_deepseek = slice_key
             rem_files = max(0, ks.total_files - ks.done_files)
             if rem_files == 0:
                 continue
+            has_remaining = True
             rem_bytes = max(0, ks.total_bytes - ks.done_bytes)
-            bps = ks.bytes_per_sec or (daemon_bps.get(kind) if daemon_bps else None)
-            fps = ks.files_per_sec or (daemon_fps.get(kind) if daemon_fps else None)
-            if kind in ("video", "audio"):
+            bps, fps = self._effective_slice_rates(
+                slice_key,
+                ks,
+                daemon_bps=daemon_bps,
+                daemon_fps=daemon_fps,
+                expected_device_by_slice=expected_device_by_slice,
+            )
+            if kind in _BYTE_PRIMARY_KINDS:
                 if bps is not None and bps > 0.0 and rem_bytes > 0:
                     total_eta += rem_bytes / bps
                 elif fps is not None and fps > 0.0:
                     total_eta += rem_files / fps
+                elif prior_seconds is not None:
+                    total_eta += prior_seconds(kind, use_deepseek, rem_files, rem_bytes)
                 else:
                     total_eta += rem_files * ESTIMATED_SECONDS_BY_KIND.get(
                         kind, ESTIMATED_SECONDS_PER_IMAGE
@@ -773,40 +1074,71 @@ class _Request:
                     total_eta += rem_files / fps
                 elif bps is not None and bps > 0.0 and rem_bytes > 0:
                     total_eta += rem_bytes / bps
+                elif prior_seconds is not None:
+                    total_eta += prior_seconds(kind, use_deepseek, rem_files, rem_bytes)
                 else:
                     total_eta += rem_files * ESTIMATED_SECONDS_BY_KIND.get(
                         kind, ESTIMATED_SECONDS_PER_IMAGE
                     )
+        if has_remaining and cold_load_seconds > 0.0:
+            total_eta += cold_load_seconds
         return round(total_eta, 1)
 
     def _by_kind_summary(
         self,
         *,
-        daemon_bps: dict[str, float] | None = None,
-        daemon_fps: dict[str, float] | None = None,
+        daemon_bps: dict[tuple[str, bool], float] | None = None,
+        daemon_fps: dict[tuple[str, bool], float] | None = None,
+        expected_device_by_slice: dict[tuple[str, bool], DeviceUsed] | None = None,
     ) -> dict[str, dict[str, Any]]:
-        by_kind_out: dict[str, dict[str, Any]] = {}
-        for kind in sorted(self.by_kind, key=lambda k: (_KIND_ORDER.get(k, 99), k)):
-            ks = self.by_kind[kind]
+        grouped: dict[str, list[tuple[tuple[str, bool], _KindProgress]]] = {}
+        for slice_key, ks in self.by_slice.items():
             if ks.total_files <= 0:
                 continue
-            bps = ks.bytes_per_sec or (daemon_bps.get(kind) if daemon_bps else None)
-            fps = ks.files_per_sec or (daemon_fps.get(kind) if daemon_fps else None)
+            grouped.setdefault(slice_key[0], []).append((slice_key, ks))
+        by_kind_out: dict[str, dict[str, Any]] = {}
+        for kind in sorted(grouped, key=lambda k: (_KIND_ORDER.get(k, 99), k)):
+            entries = grouped[kind]
+            tot_files = sum(ks.total_files for _, ks in entries)
+            done_files = sum(ks.done_files for _, ks in entries)
+            tot_bytes = sum(ks.total_bytes for _, ks in entries)
+            done_bytes = sum(ks.done_bytes for _, ks in entries)
+            # Prefer rate from an unfinished slice (or the first slice with a rate).
+            chosen_bps: float | None = None
+            chosen_fps: float | None = None
+            ordered = sorted(entries, key=lambda item: (item[1].done_files >= item[1].total_files,))
+            for slice_key, ks in ordered:
+                bps, fps = self._effective_slice_rates(
+                    slice_key,
+                    ks,
+                    daemon_bps=daemon_bps,
+                    daemon_fps=daemon_fps,
+                    expected_device_by_slice=expected_device_by_slice,
+                )
+                if chosen_bps is None and bps is not None:
+                    chosen_bps = bps
+                if chosen_fps is None and fps is not None:
+                    chosen_fps = fps
+                if chosen_bps is not None and chosen_fps is not None:
+                    break
             by_kind_out[kind] = {
-                "total_files": ks.total_files,
-                "done_files": ks.done_files,
-                "total_bytes": ks.total_bytes,
-                "done_bytes": ks.done_bytes,
-                "bytes_per_sec": round(bps, 1) if bps is not None else None,
-                "files_per_sec": round(fps, 3) if fps is not None else None,
+                "total_files": tot_files,
+                "done_files": done_files,
+                "total_bytes": tot_bytes,
+                "done_bytes": done_bytes,
+                "bytes_per_sec": round(chosen_bps, 1) if chosen_bps is not None else None,
+                "files_per_sec": round(chosen_fps, 3) if chosen_fps is not None else None,
             }
         return by_kind_out
 
     def progress(
         self,
         *,
-        daemon_bps: dict[str, float] | None = None,
-        daemon_fps: dict[str, float] | None = None,
+        daemon_bps: dict[tuple[str, bool], float] | None = None,
+        daemon_fps: dict[tuple[str, bool], float] | None = None,
+        expected_device_by_slice: dict[tuple[str, bool], DeviceUsed] | None = None,
+        prior_seconds: Callable[[str, bool, int, int], float] | None = None,
+        cold_load_seconds: float = 0.0,
     ) -> dict[str, Any]:
         return {
             "scanning": self.scanning,
@@ -814,36 +1146,64 @@ class _Request:
             "total_bytes": self.total_bytes,
             "done_files": self.done_files,
             "done_bytes": self.done_bytes,
-            "eta_seconds": self.eta_seconds(daemon_bps, daemon_fps),
-            "by_kind": self._by_kind_summary(daemon_bps=daemon_bps, daemon_fps=daemon_fps),
+            "eta_seconds": self.eta_seconds(
+                daemon_bps,
+                daemon_fps,
+                expected_device_by_slice=expected_device_by_slice,
+                prior_seconds=prior_seconds,
+                cold_load_seconds=cold_load_seconds,
+            ),
+            "by_kind": self._by_kind_summary(
+                daemon_bps=daemon_bps,
+                daemon_fps=daemon_fps,
+                expected_device_by_slice=expected_device_by_slice,
+            ),
         }
 
     def as_run(
         self,
         *,
-        daemon_bps: dict[str, float] | None = None,
-        daemon_fps: dict[str, float] | None = None,
+        daemon_bps: dict[tuple[str, bool], float] | None = None,
+        daemon_fps: dict[tuple[str, bool], float] | None = None,
+        expected_device_by_slice: dict[tuple[str, bool], DeviceUsed] | None = None,
+        prior_seconds: Callable[[str, bool, int, int], float] | None = None,
+        cold_load_seconds: float = 0.0,
     ) -> dict[str, Any]:
         """Its ``status`` ``runs`` entry, while it waits or runs."""
         return {
             "request": self.id,
             "roots": self.roots,
             "state": "running",
-            **self.progress(daemon_bps=daemon_bps, daemon_fps=daemon_fps),
+            **self.progress(
+                daemon_bps=daemon_bps,
+                daemon_fps=daemon_fps,
+                expected_device_by_slice=expected_device_by_slice,
+                prior_seconds=prior_seconds,
+                cold_load_seconds=cold_load_seconds,
+            ),
         }
 
     def as_dict(
         self,
         *,
-        daemon_bps: dict[str, float] | None = None,
-        daemon_fps: dict[str, float] | None = None,
+        daemon_bps: dict[tuple[str, bool], float] | None = None,
+        daemon_fps: dict[tuple[str, bool], float] | None = None,
+        expected_device_by_slice: dict[tuple[str, bool], DeviceUsed] | None = None,
+        prior_seconds: Callable[[str, bool, int, int], float] | None = None,
+        cold_load_seconds: float = 0.0,
     ) -> dict[str, Any]:
         """Its ``status`` ``requests`` entry."""
         return {
             "request": self.id,
             "roots": self.roots,
             "state": self.state,
-            **self.progress(daemon_bps=daemon_bps, daemon_fps=daemon_fps),
+            **self.progress(
+                daemon_bps=daemon_bps,
+                daemon_fps=daemon_fps,
+                expected_device_by_slice=expected_device_by_slice,
+                prior_seconds=prior_seconds,
+                cold_load_seconds=cold_load_seconds,
+            ),
             "error": self.error,
         }
 
@@ -1715,10 +2075,436 @@ class MediaIndexer:
         #: When requests end, for how long ``status`` keeps them.
         self.clock: Callable[[], float] = time.monotonic
         self._control_barrier: Callable[[], Awaitable[None]] | None = None
-        #: Observed per-kind EWMA throughput across runs on this daemon (bytes/s and files/s).
-        self._kind_bps: dict[str, float] = {}
-        self._kind_fps: dict[str, float] = {}
+        #: Persisted per-(pipeline_key, device, kind) EWMA throughput loaded from SQLite.
+        self._throughput_rates: dict[tuple[str, str, str], ThroughputRate] = (
+            self.store.load_throughput_rates()
+        )
+        #: Unflushed associative EWMA deltas merged atomically into SQLite on flush.
+        self._pending_rate_deltas: dict[tuple[str, str, str], ThroughputRateDelta] = {}
+        self._last_rate_persist_at: float = 0.0
         self.gpu.set_has_pending_work(lambda: bool(self._in_state("waiting", "running")))
+
+    def _deepseek_mode(self, kind: str, folder_deepseek: bool = False) -> str:
+        """Effective DeepSeek-OCR 2 policy for ``kind``: ``none``, ``auto``, or ``forced``."""
+        if kind not in ("image", "pdf") or self.document_options.deepseek_stage is None:
+            return "none"
+        forced = bool(self.document_options.deepseek_ocr_enabled or folder_deepseek)
+        if kind == "pdf":
+            if forced:
+                return "forced"
+            return "auto" if self.document_options.enable_ocr else "none"
+        if not self.document_options.enable_ocr:
+            return "none"
+        return "forced" if forced else "auto"
+
+    def _effective_deepseek(self, kind: str, folder_deepseek: bool = False) -> bool:
+        """Whether forced DeepSeek-OCR 2 execution applies to ``kind`` under current options."""
+        return self._deepseek_mode(kind, folder_deepseek) == "forced"
+
+    def _rate_pipeline_key(self, kind: str, *, deepseek_ocr: bool = False) -> str:
+        """Stable throughput calibration key for ``kind`` under the active backend and stages."""
+        parts = [f"model={self.backend.model_id}"]
+        if kind in ("image", "pdf"):
+            parts.append(f"ocr={int(bool(self.document_options.enable_ocr))}")
+            ds_mode = self._deepseek_mode(kind, deepseek_ocr)
+            if ds_mode == "forced":
+                parts.append("deepseek=1")
+            elif ds_mode == "auto":
+                parts.append("deepseek=auto")
+        elif kind == "audio":
+            parts.append(f"audio={audio_pipeline_signature(self.audio_options)}")
+        elif kind == "video":
+            native = int(bool(getattr(self.backend, "supports_native_video", False)))
+            parts.append(f"native={native}")
+            parts.append(f"audio={audio_pipeline_signature(self.audio_options)}")
+        return "|".join(parts)
+
+    def _lookup_rate(
+        self, kind: str, device: DeviceUsed, *, deepseek_ocr: bool = False
+    ) -> ThroughputRate | None:
+        return self._throughput_rates.get(
+            (self._rate_pipeline_key(kind, deepseek_ocr=deepseek_ocr), device, kind)
+        )
+
+    def _record_rate_sample(
+        self,
+        kind: str,
+        deepseek_ocr: bool,
+        device: DeviceUsed,
+        inst_bps: float,
+        inst_fps: float,
+        n_files: int,
+        n_bytes: int,
+    ) -> None:
+        """Fold one steady-state throughput observation into memory and periodically persist."""
+        valid_bps = math.isfinite(inst_bps) and inst_bps > 0.0
+        valid_fps = math.isfinite(inst_fps) and inst_fps > 0.0
+        if not valid_bps and not valid_fps:
+            return
+        p_key = self._rate_pipeline_key(kind, deepseek_ocr=deepseek_ocr)
+        key = (p_key, device, kind)
+        alpha = 0.3
+        beta = 1.0 - alpha
+
+        prev_rate = self._throughput_rates.get(key)
+        if valid_bps:
+            new_bps: float | None = (
+                inst_bps
+                if prev_rate is None or prev_rate.bytes_per_sec is None
+                else alpha * inst_bps + beta * prev_rate.bytes_per_sec
+            )
+        else:
+            new_bps = prev_rate.bytes_per_sec if prev_rate is not None else None
+        if valid_fps:
+            new_fps: float | None = (
+                inst_fps
+                if prev_rate is None or prev_rate.files_per_sec is None
+                else alpha * inst_fps + beta * prev_rate.files_per_sec
+            )
+        else:
+            new_fps = prev_rate.files_per_sec if prev_rate is not None else None
+        self._throughput_rates[key] = ThroughputRate(
+            pipeline_key=p_key,
+            device=device,
+            kind=kind,
+            bytes_per_sec=new_bps,
+            files_per_sec=new_fps,
+            sample_files=(prev_rate.sample_files if prev_rate is not None else 0)
+            + max(0, int(n_files)),
+            sample_bytes=(prev_rate.sample_bytes if prev_rate is not None else 0)
+            + max(0, int(n_bytes)),
+            updated_at=prev_rate.updated_at if prev_rate is not None else 0.0,
+        )
+
+        prev_d = self._pending_rate_deltas.get(key)
+        if valid_bps:
+            bps_init: float | None = (
+                inst_bps
+                if prev_d is None or prev_d.bps_init is None
+                else alpha * inst_bps + beta * prev_d.bps_init
+            )
+            bps_decay = (prev_d.bps_decay if prev_d is not None else 1.0) * beta
+            bps_num = (prev_d.bps_num if prev_d is not None else 0.0) * beta + alpha * inst_bps
+        else:
+            bps_init = prev_d.bps_init if prev_d is not None else None
+            bps_decay = prev_d.bps_decay if prev_d is not None else 1.0
+            bps_num = prev_d.bps_num if prev_d is not None else 0.0
+        if valid_fps:
+            fps_init: float | None = (
+                inst_fps
+                if prev_d is None or prev_d.fps_init is None
+                else alpha * inst_fps + beta * prev_d.fps_init
+            )
+            fps_decay = (prev_d.fps_decay if prev_d is not None else 1.0) * beta
+            fps_num = (prev_d.fps_num if prev_d is not None else 0.0) * beta + alpha * inst_fps
+        else:
+            fps_init = prev_d.fps_init if prev_d is not None else None
+            fps_decay = prev_d.fps_decay if prev_d is not None else 1.0
+            fps_num = prev_d.fps_num if prev_d is not None else 0.0
+        self._pending_rate_deltas[key] = ThroughputRateDelta(
+            pipeline_key=p_key,
+            device=device,
+            kind=kind,
+            bps_init=bps_init,
+            bps_decay=bps_decay,
+            bps_num=bps_num,
+            fps_init=fps_init,
+            fps_decay=fps_decay,
+            fps_num=fps_num,
+            sample_files=(prev_d.sample_files if prev_d is not None else 0) + max(0, int(n_files)),
+            sample_bytes=(prev_d.sample_bytes if prev_d is not None else 0) + max(0, int(n_bytes)),
+        )
+        self._persist_dirty_rates(force=False)
+
+    def _persist_dirty_rates(self, *, force: bool = False) -> None:
+        """Atomically merge dirty calibrated rate deltas into SQLite on a time budget or run end."""
+        if not self._pending_rate_deltas:
+            return
+        now = self.clock()
+        if not force and (now - self._last_rate_persist_at) < _RATE_PERSIST_INTERVAL_S:
+            return
+        dirty_keys = tuple(self._pending_rate_deltas)
+        rows = [self._pending_rate_deltas[k] for k in dirty_keys]
+        try:
+            merged = self.store.merge_throughput_rates(rows)
+        except sqlite3.Error as exc:
+            logger.debug("Skipping throughput rate persistence: %s", exc)
+            return
+        for k in dirty_keys:
+            self._pending_rate_deltas.pop(k, None)
+        for rate in merged:
+            self._throughput_rates[(rate.pipeline_key, rate.device, rate.kind)] = rate
+        self._last_rate_persist_at = now
+
+    def _backend_components(self, kinds: Iterable[str] | None = None) -> tuple[Any, ...]:
+        if kinds is not None:
+            for_kinds = getattr(self.backend, "components_for_kinds", None)
+            if callable(for_kinds):
+                return tuple(for_kinds(kinds))
+        comps = getattr(self.backend, "component_backends", None)
+        if comps:
+            return tuple(comps)
+        return (self.backend,)
+
+    @staticmethod
+    def _component_vram_tier_mib(comp: Any) -> int:
+        configured = getattr(comp, "configured_peak_vram_mib", None)
+        if configured is not None:
+            return max(0, int(configured))
+        return max(0, int(getattr(comp, "peak_vram_mib", 0)))
+
+    def _model_vram_tier_mib(self) -> int:
+        """Model size indicator in MiB, preserved even in CPU-only mode when available."""
+        comps = self._backend_components()
+        if len(comps) > 1:
+            return sum(self._component_vram_tier_mib(c) for c in comps)
+        return self._component_vram_tier_mib(comps[0])
+
+    def _model_compute_scale(self) -> float:
+        """Relative compute factor derived from model size tier."""
+        vram_mib = self._model_vram_tier_mib()
+        if vram_mib == 0:
+            if not self.backend.supports_gpu and "stub" in self.backend.model_id.lower():
+                return 0.25
+            return 0.6
+        if vram_mib <= 4096:
+            return 0.6
+        if vram_mib <= 8192:
+            return 1.0
+        return 1.6
+
+    @classmethod
+    def _component_cold_load_seconds(cls, comp: Any, device: DeviceUsed) -> float:
+        """Estimated cold-start load duration for one embedding component, or 0 for stubs."""
+        vram_mib = cls._component_vram_tier_mib(comp)
+        if vram_mib == 0:
+            return 0.0
+        if vram_mib <= 4096:
+            return 3.0 if device == "gpu" else 4.0
+        if vram_mib <= 8192:
+            return 8.0 if device == "gpu" else 10.0
+        return 15.0 if device == "gpu" else 20.0
+
+    @staticmethod
+    def _component_resident(comp: Any, device: DeviceUsed) -> bool:
+        if device == "gpu":
+            return bool(getattr(comp, "gpu_resident", False))
+        return bool(getattr(comp, "cpu_resident", False))
+
+    def _audio_model_cold_load_seconds(self, model: GpuAudioModel, device: DeviceUsed) -> float:
+        """Estimated cold-start load duration for one lazy audio model."""
+        if model.peak_vram_mib <= 0:
+            return 0.0
+        if device == "cpu":
+            return 4.0
+        return 1.5 if model.peak_vram_mib <= 2048 else 2.5
+
+    def _residency_snapshot(
+        self,
+        device: DeviceUsed,
+        *,
+        kinds: Iterable[str],
+        with_audio: bool,
+    ) -> tuple[bool, ...]:
+        """Snapshot residency of every non-trivial model component reachable by a batch."""
+        flags: list[bool] = []
+        for comp in self._backend_components(kinds):
+            if self._component_cold_load_seconds(comp, device) > 0.0:
+                flags.append(self._component_resident(comp, device))
+        if with_audio:
+            for model in (self.audio_options.asr, self.audio_options.captioner):
+                if isinstance(model, GpuAudioModel) and model.peak_vram_mib > 0:
+                    resident = (
+                        bool(model.gpu_resident)
+                        if device == "gpu"
+                        else bool(getattr(model, "cpu_resident", False))
+                    )
+                    flags.append(resident)
+        return tuple(flags)
+
+    @staticmethod
+    def _did_cold_load(before: tuple[bool, ...], after: tuple[bool, ...]) -> bool:
+        """True iff at least one tracked model transitioned from unloaded to resident."""
+        return any((not b) and a for b, a in zip(before, after, strict=True))
+
+    def _is_model_cold_for_batch(
+        self,
+        device: DeviceUsed,
+        *,
+        with_audio: bool,
+        kinds: Iterable[str] | None = None,
+    ) -> bool:
+        """True when at least one reachable non-trivial model is currently unloaded."""
+        target_kinds = (
+            kinds if kinds is not None else (("audio", "video") if with_audio else ("image",))
+        )
+        return any(
+            not resident
+            for resident in self._residency_snapshot(
+                device, kinds=target_kinds, with_audio=with_audio
+            )
+        )
+
+    def _cold_load_seconds(
+        self,
+        pending_kinds: Iterable[str],
+        *,
+        embed_device: DeviceUsed,
+        audio_device: DeviceUsed,
+    ) -> float:
+        """Total expected cold-load time for models needed by ``pending_kinds`` not yet resident."""
+        kinds = set(pending_kinds)
+        if not kinds:
+            return 0.0
+        non_audio_kinds = kinds - {"audio", "video"}
+        audio_kinds = kinds & {"audio", "video"}
+        load_s = 0.0
+        seen_comp_dev: set[tuple[int, DeviceUsed]] = set()
+        for kind_group, dev in ((non_audio_kinds, embed_device), (audio_kinds, audio_device)):
+            if not kind_group:
+                continue
+            for comp in self._backend_components(kind_group):
+                cd = (id(comp), dev)
+                if cd in seen_comp_dev:
+                    continue
+                seen_comp_dev.add(cd)
+                if not self._component_resident(comp, dev):
+                    load_s += self._component_cold_load_seconds(comp, dev)
+        if audio_kinds:
+            for model in (self.audio_options.asr, self.audio_options.captioner):
+                if isinstance(model, GpuAudioModel):
+                    resident = (
+                        bool(model.gpu_resident)
+                        if audio_device == "gpu"
+                        else bool(getattr(model, "cpu_resident", False))
+                    )
+                    if not resident:
+                        load_s += self._audio_model_cold_load_seconds(model, audio_device)
+        return load_s
+
+    def _cold_prior_seconds(
+        self,
+        kind: str,
+        files: int,
+        n_bytes: int,
+        *,
+        device: DeviceUsed,
+        deepseek_ocr: bool = False,
+    ) -> float:
+        """Size-, device-, and pipeline-aware cold-start time estimate for ``kind``."""
+        if files <= 0:
+            return 0.0
+        scale = self._model_compute_scale()
+        use_ocr = bool(self.document_options.enable_ocr)
+        use_deepseek = self._effective_deepseek(kind, deepseek_ocr)
+        asr = self.audio_options.asr
+        cap = self.audio_options.captioner
+        has_asr = asr is not None and not isinstance(asr, NullAsrBackend)
+        has_neural_cap = cap is not None and not isinstance(cap, DeterministicAcousticCaptioner)
+
+        if kind == "image":
+            base_per_file = (0.04 if device == "gpu" else 0.35) * scale
+            if not use_ocr:
+                base_per_file *= 0.65
+            if use_deepseek:
+                base_per_file += 0.25 if device == "gpu" else 1.5
+            return _ColdPrior(
+                sec_per_file=base_per_file,
+                bytes_per_sec=200_000_000.0 if device == "gpu" else 100_000_000.0,
+            ).estimate(files, n_bytes)
+
+        if kind == "pdf":
+            ocr_factor = 1.0 if use_ocr else 0.55
+            if use_deepseek:
+                ocr_factor *= 2.5
+            sec_per_file = (0.10 if device == "gpu" else 0.30) * scale
+            bps = (400_000.0 if device == "gpu" else 80_000.0) / (scale * ocr_factor)
+            return _ColdPrior(sec_per_file=sec_per_file, bytes_per_sec=bps).estimate(files, n_bytes)
+
+        if kind in ("document", "code"):
+            sec_per_file = (0.015 if device == "gpu" else 0.06) * scale
+            bps = (250_000.0 if device == "gpu" else 50_000.0) / scale
+            return _ColdPrior(sec_per_file=sec_per_file, bytes_per_sec=bps).estimate(files, n_bytes)
+
+        if kind == "audio":
+            if has_asr and has_neural_cap:
+                sec_per_file, bps = (0.10, 800_000.0) if device == "gpu" else (0.25, 115_000.0)
+            elif has_asr:
+                sec_per_file, bps = (0.10, 1_000_000.0) if device == "gpu" else (0.25, 150_000.0)
+            elif has_neural_cap:
+                sec_per_file, bps = (0.10, 2_500_000.0) if device == "gpu" else (0.25, 450_000.0)
+            else:
+                sec_per_file = (0.05 if device == "gpu" else 0.10) * scale
+                bps = (4_000_000.0 if device == "gpu" else 1_500_000.0) / scale
+            return _ColdPrior(sec_per_file=sec_per_file, bytes_per_sec=bps).estimate(files, n_bytes)
+
+        if kind == "video":
+            has_audio_models = has_asr or has_neural_cap
+            sec_per_file = (0.35 if device == "gpu" else 0.80) * scale
+            if has_audio_models:
+                bps = (4_000_000.0 if device == "gpu" else 650_000.0) / scale
+            else:
+                bps = (6_000_000.0 if device == "gpu" else 1_000_000.0) / scale
+            return _ColdPrior(sec_per_file=sec_per_file, bytes_per_sec=bps).estimate(files, n_bytes)
+
+        return files * ESTIMATED_SECONDS_BY_KIND.get(kind, ESTIMATED_SECONDS_PER_IMAGE)
+
+    def _request_devices(
+        self, req: _Request, *, auto_devices: tuple[DeviceUsed, DeviceUsed] | None
+    ) -> tuple[DeviceUsed, DeviceUsed]:
+        if req.job.device == "cpu" or not self.gpu.supports_gpu:
+            return ("cpu", "cpu")
+        if req.job.device == "gpu":
+            return ("gpu", "gpu")
+        if auto_devices is not None:
+            return auto_devices
+        fallback: DeviceUsed = "cpu" if self.gpu.should_yield_gpu() else "gpu"
+        return (fallback, fallback)
+
+    def _request_eta_context(
+        self,
+        req: _Request,
+        *,
+        auto_devices: tuple[DeviceUsed, DeviceUsed] | None = None,
+    ) -> tuple[
+        dict[tuple[str, bool], float],
+        dict[tuple[str, bool], float],
+        dict[tuple[str, bool], DeviceUsed],
+        Callable[[str, bool, int, int], float],
+        float,
+    ]:
+        embed_dev, audio_dev = self._request_devices(req, auto_devices=auto_devices)
+        daemon_bps: dict[tuple[str, bool], float] = {}
+        daemon_fps: dict[tuple[str, bool], float] = {}
+        expected_device_by_slice: dict[tuple[str, bool], DeviceUsed] = {}
+        unfinished_kinds: list[str] = []
+        for slice_key, ks in req.by_slice.items():
+            kind, use_deepseek = slice_key
+            expected_dev = audio_dev if kind in ("audio", "video") else embed_dev
+            expected_device_by_slice[slice_key] = expected_dev
+            rate = self._lookup_rate(kind, expected_dev, deepseek_ocr=use_deepseek)
+            if rate is not None:
+                if rate.bytes_per_sec is not None:
+                    daemon_bps[slice_key] = rate.bytes_per_sec
+                if rate.files_per_sec is not None:
+                    daemon_fps[slice_key] = rate.files_per_sec
+            if ks.total_files > ks.done_files:
+                unfinished_kinds.append(kind)
+        cold_load_s = (
+            self._cold_load_seconds(
+                unfinished_kinds, embed_device=embed_dev, audio_device=audio_dev
+            )
+            if req.state in ("waiting", "running") and unfinished_kinds
+            else 0.0
+        )
+
+        def _prior(kind: str, use_deepseek: bool, rem_files: int, rem_bytes: int) -> float:
+            kind_dev = audio_dev if kind in ("audio", "video") else embed_dev
+            return self._cold_prior_seconds(
+                kind, rem_files, rem_bytes, device=kind_dev, deepseek_ocr=use_deepseek
+            )
+
+        return daemon_bps, daemon_fps, expected_device_by_slice, _prior, cold_load_s
 
     def add_root(
         self,
@@ -1935,14 +2721,20 @@ class MediaIndexer:
         excludes: Sequence[str] | None = None,
         *,
         include_code: bool | None = None,
+        device: DeviceRequest = "auto",
     ) -> dict[str, Any]:
         """Count discoverable files by kind under ``roots``, their bytes, and those still to index.
 
         ``pending_files``/``pending_bytes`` are what ``index_folders`` would process now: new
         files, changed ones, and ones whose pipeline changed. Unchanged failures are not pending.
         """
+        self.gpu.validate_device_capability(device)
         return await self._estimate(
-            _resolve_roots(roots), excludes, include_code=include_code, pool=self.default_pool
+            _resolve_roots(roots),
+            excludes,
+            include_code=include_code,
+            pool=self.default_pool,
+            device=device,
         )
 
     async def _estimate(
@@ -1952,6 +2744,7 @@ class MediaIndexer:
         *,
         include_code: bool | None,
         pool: PoolMode,
+        device: DeviceRequest = "auto",
     ) -> dict[str, Any]:
         """:meth:`estimate` of folders already resolved, pending for ``pool``'s layout."""
         layout_id = self.backend.layout_space_id(pool)
@@ -1965,12 +2758,17 @@ class MediaIndexer:
         pending_counts: dict[str, int] = {}
         total_bytes_by_kind: dict[str, int] = {}
         pending_bytes_by_kind: dict[str, int] = {}
+        pending_slices: dict[tuple[str, bool], list[int]] = {}
         total = 0
         total_bytes = 0
         pending_files = 0
         pending_bytes = 0
         known_stamps = self.store.get_known_file_stamps(layout_id)
-        for resolved in resolved_roots:
+        seen_paths: set[str] = set()
+        # Walk deeper (more specific) roots first so overlapping [parent, child] and
+        # [child, parent] resolve identical per-folder settings regardless of root order.
+        walk_roots = sorted(resolved_roots, key=lambda r: -len(r.parts))
+        for resolved in walk_roots:
             eff_excludes = self._effective_excludes(resolved, excludes)
             if eff_excludes is None:
                 continue
@@ -1980,6 +2778,7 @@ class MediaIndexer:
                 if include_code is not None
                 else (cfg.include_code if cfg is not None else False)
             )
+            folder_deepseek = bool(cfg.deepseek_ocr) if cfg is not None else False
             # The walk runs off the event loop so searches keep answering meanwhile.
             found, _ = await _run_in_thread_shielded(
                 _discover_with_stats, resolved, eff_excludes, include_code=eff_code
@@ -1987,40 +2786,72 @@ class MediaIndexer:
             for n, (path, _rel, kind, size, mtime_ns) in enumerate(found, start=1):
                 if n % _YIELD_EVERY == 0:
                     await asyncio.sleep(0)
+                path_str = str(path)
+                if path_str in seen_paths:
+                    continue
+                seen_paths.add(path_str)
                 counts[kind] = counts.get(kind, 0) + 1
                 total_bytes_by_kind[kind] = total_bytes_by_kind.get(kind, 0) + size
                 total += 1
                 total_bytes += size
                 if self._needs_indexing(
-                    str(path), kind, size, mtime_ns, layout_id, known_stamps=known_stamps
+                    path_str, kind, size, mtime_ns, layout_id, known_stamps=known_stamps
                 ):
                     pending_files += 1
                     pending_bytes += size
                     pending_counts[kind] = pending_counts.get(kind, 0) + 1
                     pending_bytes_by_kind[kind] = pending_bytes_by_kind.get(kind, 0) + size
+                    use_ds = self._effective_deepseek(kind, folder_deepseek)
+                    s_acc = pending_slices.get((kind, use_ds))
+                    if s_acc is None:
+                        pending_slices[(kind, use_ds)] = [1, size]
+                    else:
+                        s_acc[0] += 1
+                        s_acc[1] += size
+        pending_kinds = set(pending_counts)
+        has_non_audio = bool(pending_kinds - {"audio", "video"})
+        has_audio_or_video = bool(pending_kinds & {"audio", "video"})
+        embed_device, audio_device = await self.gpu.predict_devices(
+            device, need_embed=has_non_audio, need_audio=has_audio_or_video
+        )
         est_seconds = 0.0
-        for kind, p_count in pending_counts.items():
-            p_bytes = pending_bytes_by_kind.get(kind, 0)
-            bps = self._kind_bps.get(kind)
-            fps = self._kind_fps.get(kind)
-            if kind in ("video", "audio"):
-                if bps is not None and bps > 0.0 and p_bytes > 0:
-                    est_seconds += p_bytes / bps
+        for (kind, use_ds), (s_count, s_bytes) in pending_slices.items():
+            kind_device = audio_device if kind in ("audio", "video") else embed_device
+            rate = self._lookup_rate(kind, kind_device, deepseek_ocr=use_ds)
+            bps = rate.bytes_per_sec if rate is not None else None
+            fps = rate.files_per_sec if rate is not None else None
+            if kind in _BYTE_PRIMARY_KINDS:
+                if bps is not None and bps > 0.0 and s_bytes > 0:
+                    est_seconds += s_bytes / bps
                 elif fps is not None and fps > 0.0:
-                    est_seconds += p_count / fps
+                    est_seconds += s_count / fps
                 else:
-                    est_seconds += p_count * ESTIMATED_SECONDS_BY_KIND.get(
-                        kind, ESTIMATED_SECONDS_PER_IMAGE
+                    est_seconds += self._cold_prior_seconds(
+                        kind,
+                        s_count,
+                        s_bytes,
+                        device=kind_device,
+                        deepseek_ocr=use_ds,
                     )
             else:
                 if fps is not None and fps > 0.0:
-                    est_seconds += p_count / fps
-                elif bps is not None and bps > 0.0 and p_bytes > 0:
-                    est_seconds += p_bytes / bps
+                    est_seconds += s_count / fps
+                elif bps is not None and bps > 0.0 and s_bytes > 0:
+                    est_seconds += s_bytes / bps
                 else:
-                    est_seconds += p_count * ESTIMATED_SECONDS_BY_KIND.get(
-                        kind, ESTIMATED_SECONDS_PER_IMAGE
+                    est_seconds += self._cold_prior_seconds(
+                        kind,
+                        s_count,
+                        s_bytes,
+                        device=kind_device,
+                        deepseek_ocr=use_ds,
                     )
+        cold_load_s = self._cold_load_seconds(
+            pending_kinds, embed_device=embed_device, audio_device=audio_device
+        )
+        est_seconds += cold_load_s
+        only_audio_video = bool(pending_kinds) and pending_kinds.issubset({"audio", "video"})
+        estimated_device: DeviceUsed = audio_device if only_audio_video else embed_device
         self._state.total_estimated = total
         return {
             "roots": [str(root) for root in resolved_roots],
@@ -2032,6 +2863,8 @@ class MediaIndexer:
             "pending_bytes": pending_bytes,
             "pending_counts": pending_counts,
             "pending_bytes_by_kind": pending_bytes_by_kind,
+            "estimated_device": estimated_device,
+            "cold_load_seconds": round(cold_load_s, 2),
             "estimated_seconds": round(est_seconds, 2),
         }
 
@@ -2463,7 +3296,11 @@ class MediaIndexer:
         # Taken whenever consent may be asked, as ``estimate`` takes it, off the event loop: of
         # the folders the request resolved, for its pool, so it counts the work it would do.
         estimate = await self._estimate(
-            job.roots, job.excludes, include_code=job.include_code, pool=job.pool
+            job.roots,
+            job.excludes,
+            include_code=job.include_code,
+            pool=job.pool,
+            device=job.device,
         )
         pending = {key: estimate[key] for key in ("pending_files", "pending_bytes")}
         # Shutdown may have begun while it was estimated.
@@ -2591,6 +3428,7 @@ class MediaIndexer:
         # turn and while they are walked.
         req.start()
         pending: list[_PendingItem] = []
+        seen_pending: set[str] = set()
         skipped = 0
         pruned = 0
         root_fds: dict[str, int] = {}
@@ -2617,7 +3455,10 @@ class MediaIndexer:
                 await self._turn_changed.wait()
             req.state = "running"
             known_stamps = self.store.get_known_file_stamps(layout_id)
-            for resolved_root in job.roots:
+            # Walk deeper (more specific) roots first so overlapping [parent, child] and
+            # [child, parent] apply identical per-folder settings regardless of root order.
+            walk_roots = sorted(job.roots, key=lambda r: -len(r.parts))
+            for resolved_root in walk_roots:
                 root_str = str(resolved_root)
                 eff_excludes = self._effective_excludes(resolved_root, excludes)
                 if eff_excludes is None:
@@ -2659,8 +3500,11 @@ class MediaIndexer:
                 ):
                     if n % _YIELD_EVERY == 0:
                         await asyncio.sleep(0)
+                    file_path_str = str(file_path)
+                    if file_path_str in seen_pending:
+                        continue
                     if not self._needs_indexing(
-                        str(file_path),
+                        file_path_str,
                         kind,
                         st_size,
                         st_mtime_ns,
@@ -2669,6 +3513,7 @@ class MediaIndexer:
                     ):
                         skipped += 1
                         continue
+                    seen_pending.add(file_path_str)
                     pending.append(
                         (root_str, file_path, rel_path, kind, st_size, st_mtime_ns, eff_deepseek)
                     )
@@ -2677,7 +3522,15 @@ class MediaIndexer:
                 pending.sort(key=lambda item: _KIND_ORDER.get(item[3], 99))
             self._state.total_estimated = skipped + len(pending)
             req.found(
-                ((str(item[1]), item[4], item[3]) for item in pending),
+                (
+                    (
+                        str(item[1]),
+                        item[4],
+                        item[3],
+                        self._effective_deepseek(item[3], item[6]),
+                    )
+                    for item in pending
+                ),
                 now=self.clock(),
             )
             indexed = 0
@@ -2691,12 +3544,20 @@ class MediaIndexer:
             can_parallel_ocr = self.document_options.deepseek_stage is None
             has_image_mv = callable(getattr(self.backend, "encode_images_multi_vector", None))
 
-            def _advance_paths(paths: Sequence[str]) -> None:
+            def _advance_paths(
+                paths: Sequence[str],
+                *,
+                device_used: DeviceUsed | None = None,
+                update_rate: bool = True,
+                skip_rate_sample: bool = False,
+            ) -> None:
                 req.advance_batch(
                     paths,
                     now=self.clock(),
-                    daemon_bps=self._kind_bps,
-                    daemon_fps=self._kind_fps,
+                    device_used=device_used,
+                    on_rate_sample=self._record_rate_sample,
+                    update_rate=update_rate,
+                    skip_rate_sample=skip_rate_sample,
                 )
 
             def _record_read_errors(read_errors: Sequence[_ReadErrorItem]) -> list[str]:
@@ -2930,7 +3791,13 @@ class MediaIndexer:
                                         ready_cond.notify_all()
                                     break
                                 rw = ready_batch.read_window
+                                batch_was_cold = False
+                                gpu_elapsed_s = 0.0
                                 if rw.read_images:
+                                    res_before = self._residency_snapshot(
+                                        device_used, kinds=("image",), with_audio=False
+                                    )
+                                    gpu_t0 = self.clock()
                                     if rw.prepared is not None:
                                         vectors, batch_errors = self.backend.encode_prepared_images(  # type: ignore[attr-defined]
                                             rw.prepared,
@@ -2950,6 +3817,11 @@ class MediaIndexer:
                                         )
                                     else:
                                         image_mvs = [None] * len(rw.read_images)
+                                    gpu_elapsed_s = max(0.0, self.clock() - gpu_t0)
+                                    res_after = self._residency_snapshot(
+                                        device_used, kinds=("image",), with_audio=False
+                                    )
+                                    batch_was_cold = self._did_cold_load(res_before, res_after)
                                 else:
                                     vectors, batch_errors = {}, {}
                                     image_mvs = []
@@ -2968,6 +3840,9 @@ class MediaIndexer:
                                     mv_by_path=mv_by_path,
                                     ocr_futures=ready_batch.ocr_futures,
                                     raw_bytes=ready_batch.raw_bytes,
+                                    device_used=device_used,
+                                    included_cold_load=batch_was_cold,
+                                    gpu_elapsed_s=gpu_elapsed_s,
                                 )
                                 active_batch = None
                                 if device == "auto" and device_used == "cpu":
@@ -3045,11 +3920,17 @@ class MediaIndexer:
                             unconsumed_encoded.append(encoded)
                             break
 
+                        commit_t0 = self.clock()
                         err_paths = _record_read_errors(encoded.read_errors)
                         if err_paths:
                             req.advance_batch(err_paths, update_rate=False)
 
                         batch_paused = False
+                        batch_slices: set[tuple[str, bool]] = {
+                            ("image", self._effective_deepseek("image", item[8]))
+                            for item in encoded.read_images
+                        }
+                        slice_work_dt: dict[tuple[str, bool], float] = {}
                         for (
                             b_root,
                             b_path,
@@ -3088,8 +3969,9 @@ class MediaIndexer:
                                     layout_space_id=layout_id,
                                     error=err_msg,
                                 )
-                                req.advance(b_path, update_rate=False)
+                                req.advance(b_path, update_rate=False, record_pending_rate=False)
                                 continue
+                            img_work_t0 = self.clock()
                             ocr_fut = encoded.ocr_futures.pop(b_path, None)
                             if ocr_fut is not None:
                                 ocr_unit = await _wait_future_shielded(ocr_fut)
@@ -3136,15 +4018,26 @@ class MediaIndexer:
                                 relative_path=b_rel_path,
                                 deepseek_ocr=b_use_deepseek,
                             )
+                            img_slice = ("image", self._effective_deepseek("image", b_use_deepseek))
+                            slice_work_dt[img_slice] = slice_work_dt.get(img_slice, 0.0) + max(
+                                0.0, self.clock() - img_work_t0
+                            )
                             req.advance(b_path, update_rate=False)
                             if wrote:
                                 indexed += 1
                                 self._state.processed_in_run += 1
 
+                        commit_done = self.clock()
+                        commit_elapsed_s = max(0.0, commit_done - commit_t0)
                         req.flush_rate(
-                            now=self.clock(),
-                            daemon_bps=self._kind_bps,
-                            daemon_fps=self._kind_fps,
+                            now=commit_done,
+                            device_used=encoded.device_used,
+                            on_rate_sample=self._record_rate_sample,
+                            skip_rate_sample=encoded.included_cold_load,
+                            min_dt=max(encoded.gpu_elapsed_s, commit_elapsed_s),
+                            fallback_slices=batch_slices,
+                            slice_durations=slice_work_dt if len(batch_slices) > 1 else None,
+                            discarded=bool(encoded.read_errors or encoded.read_images),
                         )
                         _release_budget(encoded.raw_bytes, finish_commit=True)
                         if batch_paused:
@@ -3314,8 +4207,14 @@ class MediaIndexer:
 
                 lease_arrived = False
                 if read_images:
+                    img_device_used: DeviceUsed = "cpu"
+                    img_was_cold = False
                     try:
                         async with self.gpu.inference_slot(effective_req) as device_used:
+                            img_device_used = device_used
+                            img_res_before = self._residency_snapshot(
+                                device_used, kinds=("image",), with_audio=False
+                            )
                             if read_window.prepared is not None:
                                 vectors, batch_errors = await _run_in_thread_shielded(
                                     self.backend.encode_prepared_images,  # type: ignore[attr-defined]
@@ -3338,17 +4237,27 @@ class MediaIndexer:
                                 )
                             else:
                                 image_mvs = [None] * len(read_images)
+                            img_res_after = self._residency_snapshot(
+                                device_used, kinds=("image",), with_audio=False
+                            )
+                            img_was_cold = self._did_cold_load(img_res_before, img_res_after)
                     except ProtocolError as exc:
                         if exc.code != "gpu_yield_blocked":
                             raise
+                        req.note_activity(self.clock())
                         continue
 
                     err_paths = _record_read_errors(read_errors)
                     if err_paths:
-                        _advance_paths(err_paths)
+                        _advance_paths(err_paths, update_rate=False)
                     mv_by_path = {
                         item[1]: mv for item, mv in zip(read_images, image_mvs, strict=True)
                     }
+                    img_slices: set[tuple[str, bool]] = {
+                        ("image", self._effective_deepseek("image", item[8]))
+                        for item in read_images
+                    }
+                    img_slice_work_dt: dict[tuple[str, bool], float] = {}
                     for (
                         b_root,
                         b_path,
@@ -3379,8 +4288,9 @@ class MediaIndexer:
                                 layout_space_id=layout_id,
                                 error=err_msg,
                             )
-                            _advance_paths((b_path,))
+                            req.advance(b_path, update_rate=False, record_pending_rate=False)
                             continue
+                        img_work_t0 = self.clock()
                         img_opts = (
                             replace(self.document_options, deepseek_ocr_enabled=True)
                             if b_use_deepseek and not self.document_options.deepseek_ocr_enabled
@@ -3417,14 +4327,28 @@ class MediaIndexer:
                             relative_path=b_rel_path,
                             deepseek_ocr=b_use_deepseek,
                         )
-                        _advance_paths((b_path,))
+                        img_slice = ("image", self._effective_deepseek("image", b_use_deepseek))
+                        img_slice_work_dt[img_slice] = img_slice_work_dt.get(img_slice, 0.0) + max(
+                            0.0, self.clock() - img_work_t0
+                        )
+                        req.advance(b_path, update_rate=False)
                         if wrote:
                             indexed += 1
                             self._state.processed_in_run += 1
+                    req.flush_rate(
+                        now=self.clock(),
+                        device_used=img_device_used,
+                        on_rate_sample=self._record_rate_sample,
+                        skip_rate_sample=img_was_cold,
+                        fallback_slices=img_slices,
+                        slice_durations=img_slice_work_dt if len(img_slices) > 1 else None,
+                        discarded=bool(read_errors or read_images),
+                    )
                 elif read_errors:
                     err_paths = _record_read_errors(read_errors)
                     if err_paths:
-                        _advance_paths(err_paths)
+                        _advance_paths(err_paths, update_rate=False)
+                        req.note_activity(self.clock())
 
                 if not paused_mid_run and read_others:
                     for (
@@ -3485,12 +4409,14 @@ class MediaIndexer:
                                             error=err_msg,
                                             pipeline_sig=self._pipeline_sig(kind),
                                         )
-                                    _advance_paths((path_str,))
+                                    _advance_paths((path_str,), update_rate=False)
+                                    req.note_activity(self.clock())
                                     continue
                                 if not prepared_video.unchanged_during_decode:
                                     video_prefetch.pop(path_str, None)
                                     # Modified in place while decoding; skip without poisoning DB.
-                                    _advance_paths((path_str,))
+                                    _advance_paths((path_str,), update_rate=False)
+                                    req.note_activity(self.clock())
                                     continue
                                 digest = prepared_video.digest
                                 size = prepared_video.size
@@ -3519,17 +4445,25 @@ class MediaIndexer:
                                             error=err_msg,
                                             pipeline_sig=self._pipeline_sig(kind),
                                         )
-                                    _advance_paths((path_str,))
+                                    _advance_paths((path_str,), update_rate=False)
+                                    req.note_activity(self.clock())
                                     continue
                                 digest = media_snap.sha256
                                 size = media_snap.size
                                 mtime_ns = media_snap.mtime_ns
                                 file_stat_sig = media_snap.commit_stat_sig
 
+                            item_device_used: DeviceUsed = "cpu"
+                            item_was_cold = False
                             try:
                                 async with self.gpu.inference_slot(
                                     effective_req, with_audio=kind in ("audio", "video")
                                 ) as device_used:
+                                    item_device_used = device_used
+                                    item_with_audio = kind in ("audio", "video")
+                                    item_res_before = self._residency_snapshot(
+                                        device_used, kinds=(kind,), with_audio=item_with_audio
+                                    )
                                     build_res = await self._build_non_image_units(
                                         path=file_path,
                                         root_str=root_str,
@@ -3545,6 +4479,12 @@ class MediaIndexer:
                                         ),
                                         prepared_video=prepared_video,
                                     )
+                                    item_res_after = self._residency_snapshot(
+                                        device_used, kinds=(kind,), with_audio=item_with_audio
+                                    )
+                                    item_was_cold = self._did_cold_load(
+                                        item_res_before, item_res_after
+                                    )
                             except Exception as exc:
                                 if (
                                     isinstance(exc, ProtocolError)
@@ -3558,7 +4498,8 @@ class MediaIndexer:
                                 errors[path_str] = err_msg
                                 if kind == "video":
                                     video_prefetch.pop(path_str, None)
-                                _advance_paths((path_str,))
+                                _advance_paths((path_str,), update_rate=False)
+                                req.note_activity(self.clock())
                                 if _is_transient_device_error(exc):
                                     # VRAM is transient, not a property of the file: retry next run.
                                     continue
@@ -3578,7 +4519,8 @@ class MediaIndexer:
 
                             if media_snap is not None and not media_snap.still_unchanged():
                                 # Modified in place during audio decode; skip without poisoning DB.
-                                _advance_paths((path_str,))
+                                _advance_paths((path_str,), update_rate=False)
+                                req.note_activity(self.clock())
                                 continue
 
                             wrote = self._commit_indexed_file(
@@ -3598,7 +4540,15 @@ class MediaIndexer:
                                 decode_fallback=build_res.decode_fallback,
                                 file_stat_sig=file_stat_sig,
                             )
-                            _advance_paths((path_str,))
+                            if build_res.decode_fallback:
+                                _advance_paths((path_str,), update_rate=False)
+                                req.note_activity(self.clock())
+                            else:
+                                _advance_paths(
+                                    (path_str,),
+                                    device_used=item_device_used,
+                                    skip_rate_sample=item_was_cold,
+                                )
                             if wrote:
                                 indexed += 1
                                 self._state.processed_in_run += 1
@@ -3609,6 +4559,7 @@ class MediaIndexer:
                 if paused_mid_run:
                     break
                 if lease_arrived:
+                    req.note_activity(self.clock())
                     continue
 
                 cursor += len(window)
@@ -3645,6 +4596,8 @@ class MediaIndexer:
             if video_prefetch:
                 await _drain_background_futures(list(video_prefetch.values()))
                 video_prefetch.clear()
+            req.finalize_rates(on_rate_sample=self._record_rate_sample)
+            self._persist_dirty_rates(force=True)
             # Its turn ends here unless it waits in the queue, which keeps its place in line.
             if req.state != "paused":
                 self._end(req, error)
@@ -4335,28 +5288,70 @@ class MediaIndexer:
         folders = self.store.list_folders()
         default_layout = self.backend.layout_space_id(self.default_pool)
         failed_paths = self.store.list_file_failures(default_layout)
+        active_auto = (
+            [
+                req
+                for req in self._in_state("waiting", "running")
+                if req.job.device == "auto"
+                and not req.scanning
+                and req.total_files > req.done_files
+            ]
+            if self.gpu.supports_gpu
+            else []
+        )
+        auto_devices: tuple[DeviceUsed, DeviceUsed] | None = None
+        gpu_status: dict[str, Any] | None = None
+        if active_auto:
+            unfinished = {
+                slice_key[0]
+                for req in active_auto
+                for slice_key, ks in req.by_slice.items()
+                if ks.total_files > ks.done_files
+            }
+            gpu_status, auto_devices = await self.gpu.status_and_auto_devices(
+                predict_auto=True,
+                need_embed=bool(unfinished - {"audio", "video"}),
+                need_audio=bool(unfinished & {"audio", "video"}),
+            )
+        indexing_out = {
+            "state": self._indexing_state(),
+            "indexed_files": self.store.count_indexed_files(),
+            "indexed_units": self.store.count_indexed_units(),
+            "counts_by_kind": self.store.counts_by_kind(),
+            "failed_files": len(failed_paths),
+            "failed_paths": failed_paths,
+            "total_estimated": self._state.total_estimated,
+            "roots": [root for root, _ in folders],
+            "runs": [
+                req.as_run(
+                    daemon_bps=ctx[0],
+                    daemon_fps=ctx[1],
+                    expected_device_by_slice=ctx[2],
+                    prior_seconds=ctx[3],
+                    cold_load_seconds=ctx[4],
+                )
+                for req in self._in_state("waiting", "running")
+                for ctx in (self._request_eta_context(req, auto_devices=auto_devices),)
+            ],
+            "queued": [req.roots for req in self._queued],
+            "requests": [
+                req.as_dict(
+                    daemon_bps=ctx[0],
+                    daemon_fps=ctx[1],
+                    expected_device_by_slice=ctx[2],
+                    prior_seconds=ctx[3],
+                    cold_load_seconds=ctx[4],
+                )
+                for req in self._requests.values()
+                for ctx in (self._request_eta_context(req, auto_devices=auto_devices),)
+            ],
+            "instance": self.instance,
+        }
+        if gpu_status is None:
+            gpu_status = await self.gpu.status_dict()
         return {
-            "indexing": {
-                "state": self._indexing_state(),
-                "indexed_files": self.store.count_indexed_files(),
-                "indexed_units": self.store.count_indexed_units(),
-                "counts_by_kind": self.store.counts_by_kind(),
-                "failed_files": len(failed_paths),
-                "failed_paths": failed_paths,
-                "total_estimated": self._state.total_estimated,
-                "roots": [root for root, _ in folders],
-                "runs": [
-                    req.as_run(daemon_bps=self._kind_bps, daemon_fps=self._kind_fps)
-                    for req in self._in_state("waiting", "running")
-                ],
-                "queued": [req.roots for req in self._queued],
-                "requests": [
-                    req.as_dict(daemon_bps=self._kind_bps, daemon_fps=self._kind_fps)
-                    for req in self._requests.values()
-                ],
-                "instance": self.instance,
-            },
-            "gpu": await self.gpu.status_dict(),
+            "indexing": indexing_out,
+            "gpu": gpu_status,
             "backend": {
                 "model_id": self.backend.model_id,
                 "representation": self.backend.representation,

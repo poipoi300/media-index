@@ -361,6 +361,7 @@ class TransformersLayoutBackend:
 
         default_vram = spec.peak_vram_mib if spec is not None else 4096
         configured_vram = default_vram if peak_vram_mib is None else max(0, int(peak_vram_mib))
+        self._configured_peak_vram_mib = configured_vram
         self._peak_vram_mib = configured_vram if self._supports_gpu else 0
 
         self._proc_lock = threading.RLock()
@@ -398,12 +399,21 @@ class TransformersLayoutBackend:
         return self._peak_vram_mib
 
     @property
+    def configured_peak_vram_mib(self) -> int:
+        """Model size estimate in MiB even when running in CPU-only mode."""
+        return self._configured_peak_vram_mib
+
+    @property
     def supports_gpu(self) -> bool:
         return self._supports_gpu
 
     @property
     def gpu_resident(self) -> bool:
         return self._gpu_resident
+
+    @property
+    def cpu_resident(self) -> bool:
+        return self._cpu_model is not None
 
     @property
     def gpu_dtype(self) -> DtypeName:

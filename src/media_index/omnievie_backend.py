@@ -128,6 +128,10 @@ class OmniEVIE4BBackend:
     def gpu_resident(self) -> bool:
         return self._model is not None and self._device_loaded == "gpu"
 
+    @property
+    def cpu_resident(self) -> bool:
+        return self._model is not None and self._device_loaded == "cpu"
+
     def layout_space_id(self, pool: PoolMode = "mean") -> str:
         return make_layout_space_id(
             self._model_id, self.representation, self.preprocess_version, pool

@@ -122,6 +122,10 @@ class ParaSpeechClapCaptioner:
     def gpu_resident(self) -> bool:
         return "gpu" in self._states
 
+    @property
+    def cpu_resident(self) -> bool:
+        return "cpu" in self._states
+
     def unload_gpu(self) -> None:
         with self._locks["gpu"]:
             self._states.pop("gpu", None)
