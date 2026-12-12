@@ -12,7 +12,6 @@ import os
 import re
 import secrets
 import stat
-import tempfile
 import threading
 import time
 from collections import deque
@@ -28,9 +27,11 @@ from PIL import Image
 
 from media_index.audio import (
     AudioPipelineOptions,
+    VideoVisualSegment,
     audio_pipeline_signature,
     extract_audio_units,
-    extract_video_segments,
+    extract_video_media_cpu,
+    process_audio_samples,
 )
 from media_index.backend import (
     EmbeddingBackend,
@@ -72,6 +73,7 @@ from media_index.protocol import (
     V2SearchHit,
 )
 from media_index.store import (
+    IndexedFileWrite,
     MediaIndexStore,
     UnitRecord,
     UnitVectorRow,
@@ -153,15 +155,16 @@ async def _run_in_thread_shielded[T](fn: Callable[..., T], *args: Any, **kwargs:
     return fut.result()
 
 
-#: Max image windows (and raw image bytes) kept in flight between GPU encoding and CPU OCR
-#: commits so slow multi-second OCR stragglers do not stall the GPU while RAM stays bounded.
-_MAX_IN_FLIGHT_OCR_BATCHES = 12
-_MAX_IN_FLIGHT_OCR_BYTES = 256 * 1024 * 1024
+#: Re-hash files up to 16 MiB at commit time; larger files validate via stat signature
+#: ``(dev, ino, size, mtime, ctime)`` so gigabyte videos are not re-read under SQLite lock.
+_REHASH_VALIDATE_MAX_BYTES = 16 * 1024 * 1024
 
 _INDEX_IO_POOL_LOCK = threading.Lock()
 _INDEX_IO_POOL: ThreadPoolExecutor | None = None
 _OCR_POOL_LOCK = threading.Lock()
 _OCR_POOL: ThreadPoolExecutor | None = None
+_VIDEO_CPU_POOL_LOCK = threading.Lock()
+_VIDEO_CPU_POOL: ThreadPoolExecutor | None = None
 
 
 def _get_index_io_pool() -> ThreadPoolExecutor:
@@ -190,6 +193,19 @@ def _get_ocr_pool() -> ThreadPoolExecutor:
                     thread_name_prefix="mi-ocr",
                 )
     return _OCR_POOL
+
+
+def _get_video_cpu_pool() -> ThreadPoolExecutor:
+    """Bounded CPU pool for zero-copy video prefetch (hashing, PyAV decode, AutoProcessor)."""
+    global _VIDEO_CPU_POOL
+    if _VIDEO_CPU_POOL is None:
+        with _VIDEO_CPU_POOL_LOCK:
+            if _VIDEO_CPU_POOL is None:
+                _VIDEO_CPU_POOL = ThreadPoolExecutor(
+                    max_workers=_VIDEO_PREFETCH_AHEAD,
+                    thread_name_prefix="mi-vid-cpu",
+                )
+    return _VIDEO_CPU_POOL
 
 
 async def _wait_future_shielded[T](fut: Future[T]) -> T:
@@ -239,6 +255,20 @@ def _supports_prepared_encode(backend: Any) -> bool:
     return encode_owner is not None and encode_owner is prepare_owner
 
 
+def _supports_prepared_video_encode(backend: Any) -> bool:
+    """Return True when ``backend`` supports decoupled video prepare+forward without drift."""
+    if not bool(getattr(backend, "supports_native_video", False)):
+        return False
+    prep_fn = getattr(backend, "prepare_video_frames", None)
+    enc_fn = getattr(backend, "encode_prepared_video_frames", None)
+    if not callable(prep_fn) or not callable(enc_fn):
+        return False
+    mro = type(backend).__mro__
+    encode_owner = next((cls for cls in mro if "encode_video_frames" in cls.__dict__), None)
+    prepare_owner = next((cls for cls in mro if "prepare_video_frames" in cls.__dict__), None)
+    return encode_owner is not None and encode_owner is prepare_owner
+
+
 type _PendingItem = tuple[str, Path, Path, str, int, int, bool]
 type _ReadImageItem = tuple[str, str, Path, Path, bytes, str, int, int, bool]
 type _ReadOtherItem = tuple[str, str, Path, Path, str, bytes, str, int, int, bool]
@@ -255,18 +285,72 @@ class _ReadWindow:
     prepared: Any = None
 
 
-@dataclass(slots=True)
-class _InFlightImageBatch:
-    """GPU-encoded image window waiting on background CPU OCR before ordered SQLite commit."""
+def _prepared_nbytes(obj: Any) -> int:
+    """Estimate RAM footprint in bytes of prepared tensor/array structures."""
+    if obj is None:
+        return 0
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        return len(obj)
+    if isinstance(obj, np.ndarray):
+        return int(obj.nbytes)
+    # PyTorch tensors expose element_size() * nelement() without importing torch here.
+    elem_size = getattr(obj, "element_size", None)
+    nelement = getattr(obj, "nelement", None)
+    if callable(elem_size) and callable(nelement):
+        try:
+            return int(elem_size()) * int(nelement())
+        except Exception:
+            return 0
+    if isinstance(obj, dict):
+        return sum(_prepared_nbytes(v) for v in obj.values())
+    if isinstance(obj, (tuple, list)):
+        return sum(_prepared_nbytes(v) for v in obj)
+    chunks = getattr(obj, "chunks", None)
+    if chunks is not None:
+        return _prepared_nbytes(chunks)
+    return 0
 
+
+@dataclass(slots=True)
+class _ReadyImageBatch:
+    """Pre-read, pre-prepared image batch queued for the dedicated GPU consumer thread."""
+
+    window_len: int
+    read_window: _ReadWindow
+    ocr_futures: dict[str, Future[ExtractedUnit]]
+    raw_bytes: int
+    prepared_bytes: int
+
+
+@dataclass(slots=True)
+class _EncodedImageBatch:
+    """GPU-encoded image batch queued for the concurrent event-loop batch committer."""
+
+    window_len: int
     read_errors: list[_ReadErrorItem]
     read_images: list[_ReadImageItem]
     vectors: dict[str, np.ndarray]
     batch_errors: dict[str, str]
     mv_by_path: dict[str, MultiVectorRecord | None]
     ocr_futures: dict[str, Future[ExtractedUnit]]
-    raw_bytes_total: int = 0
-    completes_step: bool = True
+    raw_bytes: int
+
+
+@dataclass(slots=True)
+class _PreparedVideoMedia:
+    """CPU-decoded video visual segments, prepared tensors, and 16 kHz mono audio."""
+
+    digest: str
+    size: int
+    mtime_ns: int
+    stat_sig: tuple[int, int, int, int, int] | None
+    unchanged_during_decode: bool
+    segments: list[VideoVisualSegment]
+    prepared_segments: list[dict[str, Any] | None]
+    audio_samples: np.ndarray
+    sample_rate: int
+    nbytes: int = 0
+    error: Exception | None = None
 
 
 def _read_and_prepare_window(
@@ -433,6 +517,40 @@ class _IndexJob:
         )
 
 
+#: Fast-first modality grouping order for multi-file indexing runs.
+_KIND_ORDER: dict[str, int] = {
+    "image": 0,
+    "document": 1,
+    "code": 2,
+    "pdf": 3,
+    "audio": 4,
+    "video": 5,
+}
+#: Bounded RAM DataLoader caps (pre-prepared GPU batches + raw bytes + prepared tensors).
+_MAX_READY_GPU_BATCHES = 16
+_MAX_DATALOADER_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB (raw + prepared tensors)
+#: Number of CPU-fallback batches before ``device="auto"`` re-checks GPU admission.
+_CPU_RETRY_GPU_BATCHES = 2
+#: Number of videos (and max RAM bytes) to CPU-decode ahead of the GPU consumer.
+_VIDEO_PREFETCH_AHEAD = 2
+_MAX_VIDEO_PREFETCH_BYTES = 512 * 1024 * 1024  # 512 MiB
+
+
+@dataclass(slots=True)
+class _KindProgress:
+    """Per-kind progress counters and EWMA throughput observed during a run."""
+
+    total_files: int = 0
+    done_files: int = 0
+    total_bytes: int = 0
+    done_bytes: int = 0
+    window_bytes: int = 0
+    window_files: int = 0
+    window_seconds: float = 0.0
+    bytes_per_sec: float | None = None
+    files_per_sec: float | None = None
+
+
 @dataclass(eq=False, slots=True)
 class _Request:
     """One ``index_folders`` request, from when it comes in until ``status`` forgets it.
@@ -459,8 +577,12 @@ class _Request:
     total_bytes: int = 0
     done_files: int = 0
     done_bytes: int = 0
-    #: Each file still to end, by path, at the size discovery found.
-    left: dict[str, int] = field(default_factory=dict)
+    #: Each file still to end, by path, at ``(size, kind)`` discovery found.
+    left: dict[str, tuple[int, str]] = field(default_factory=dict)
+    by_kind: dict[str, _KindProgress] = field(default_factory=dict)
+    _pending_rate: dict[str, list[int]] = field(default_factory=dict)
+    _last_tick_at: float | None = None
+    _last_kind: str | None = None
 
     @property
     def roots(self) -> list[str]:
@@ -472,41 +594,253 @@ class _Request:
         self.scanning = True
         self.total_files = self.total_bytes = self.done_files = self.done_bytes = 0
         self.left = {}
+        self.by_kind = {}
+        self._pending_rate = {}
+        self._last_tick_at = None
+        self._last_kind = None
 
-    def found(self, files: Iterable[tuple[str, int]]) -> None:
-        """The walk ended with ``files`` to index: ``(path, size)``."""
-        self.left = dict(files)
-        self.total_files = len(self.left)
-        self.total_bytes = sum(self.left.values())
+    def found(self, files: Iterable[tuple[str, int, str]], *, now: float | None = None) -> None:
+        """The walk ended with ``files`` to index: ``(path, size, kind)``."""
+        left: dict[str, tuple[int, str]] = {}
+        by_kind: dict[str, _KindProgress] = {}
+        for path, size, kind in files:
+            left[path] = (size, kind)
+        for size, kind in left.values():
+            ks = by_kind.get(kind)
+            if ks is None:
+                ks = _KindProgress()
+                by_kind[kind] = ks
+            ks.total_files += 1
+            ks.total_bytes += size
+        self.left = left
+        self.by_kind = by_kind
+        self._pending_rate = {}
+        self.total_files = len(left)
+        self.total_bytes = sum(size for size, _ in left.values())
         self.scanning = False
+        self._last_tick_at = now if now is not None else time.monotonic()
+        self._last_kind = None
 
-    def advance(self, path: str) -> None:
-        """``path`` ended, indexed or failed: it counts at its discovered size, once."""
-        size = self.left.pop(path, None)
-        if size is not None:
+    def note_activity(self, now: float | None = None) -> None:
+        """Reset rate-sampling anchor after a pause or GPU yield hold."""
+        self._last_tick_at = now if now is not None else time.monotonic()
+
+    def flush_rate(
+        self,
+        *,
+        now: float | None = None,
+        daemon_bps: dict[str, float] | None = None,
+        daemon_fps: dict[str, float] | None = None,
+    ) -> None:
+        """Apply accumulated file/byte counts since the last rate tick to EWMA speeds."""
+        per_kind = self._pending_rate
+        if not per_kind:
+            return
+        self._pending_rate = {}
+        ts = now if now is not None else time.monotonic()
+        primary_kind = next(iter(per_kind))
+        if self._last_tick_at is None:
+            self._last_tick_at = ts
+            self._last_kind = primary_kind
+            return
+        dt = max(0.0, ts - self._last_tick_at)
+        self._last_tick_at = ts
+        if self._last_kind != primary_kind:
+            self._last_kind = primary_kind
+            dt = min(dt, 10.0)
+        else:
+            dt = min(dt, 60.0)
+        total_batch_files = sum(v[0] for v in per_kind.values())
+        for kind, (n_files, n_bytes) in per_kind.items():
+            ks = self.by_kind[kind]
+            kind_dt = dt * (n_files / total_batch_files) if total_batch_files > 0 else dt
+            ks.window_bytes += n_bytes
+            ks.window_files += n_files
+            ks.window_seconds += kind_dt
+            min_window = 0.05 if kind in ("video", "audio") else 0.4
+            if ks.window_seconds >= min_window:
+                inst_bps = ks.window_bytes / ks.window_seconds
+                inst_fps = ks.window_files / ks.window_seconds
+                alpha = 0.3
+                ks.bytes_per_sec = (
+                    inst_bps
+                    if ks.bytes_per_sec is None
+                    else alpha * inst_bps + (1.0 - alpha) * ks.bytes_per_sec
+                )
+                ks.files_per_sec = (
+                    inst_fps
+                    if ks.files_per_sec is None
+                    else alpha * inst_fps + (1.0 - alpha) * ks.files_per_sec
+                )
+                if daemon_bps is not None and inst_bps > 0.0:
+                    prev_bps = daemon_bps.get(kind)
+                    daemon_bps[kind] = (
+                        inst_bps
+                        if prev_bps is None
+                        else alpha * inst_bps + (1.0 - alpha) * prev_bps
+                    )
+                if daemon_fps is not None and inst_fps > 0.0:
+                    prev_fps = daemon_fps.get(kind)
+                    daemon_fps[kind] = (
+                        inst_fps
+                        if prev_fps is None
+                        else alpha * inst_fps + (1.0 - alpha) * prev_fps
+                    )
+                ks.window_bytes = 0
+                ks.window_files = 0
+                ks.window_seconds = 0.0
+
+    def advance_batch(
+        self,
+        paths: Sequence[str],
+        *,
+        now: float | None = None,
+        daemon_bps: dict[str, float] | None = None,
+        daemon_fps: dict[str, float] | None = None,
+        update_rate: bool = True,
+    ) -> None:
+        """Advance progress for one or more finished files under one shared timing sample."""
+        for path in paths:
+            entry = self.left.pop(path, None)
+            if entry is None:
+                continue
+            size, kind = entry
             self.done_files += 1
             self.done_bytes += size
+            ks = self.by_kind.get(kind)
+            if ks is None:
+                ks = _KindProgress(total_files=1, total_bytes=size)
+                self.by_kind[kind] = ks
+            ks.done_files += 1
+            ks.done_bytes += size
+            acc = self._pending_rate.get(kind)
+            if acc is None:
+                self._pending_rate[kind] = [1, size]
+            else:
+                acc[0] += 1
+                acc[1] += size
+        if update_rate:
+            self.flush_rate(now=now, daemon_bps=daemon_bps, daemon_fps=daemon_fps)
 
-    def progress(self) -> dict[str, Any]:
+    def advance(
+        self,
+        path: str,
+        *,
+        now: float | None = None,
+        daemon_bps: dict[str, float] | None = None,
+        daemon_fps: dict[str, float] | None = None,
+        update_rate: bool = True,
+    ) -> None:
+        """``path`` ended, indexed or failed: it counts at its discovered size, once."""
+        self.advance_batch(
+            (path,),
+            now=now,
+            daemon_bps=daemon_bps,
+            daemon_fps=daemon_fps,
+            update_rate=update_rate,
+        )
+
+    def eta_seconds(
+        self,
+        daemon_bps: dict[str, float] | None = None,
+        daemon_fps: dict[str, float] | None = None,
+    ) -> float | None:
+        """Estimate remaining seconds across every unfinished modality."""
+        if self.scanning:
+            return None
+        total_eta = 0.0
+        for kind, ks in self.by_kind.items():
+            rem_files = max(0, ks.total_files - ks.done_files)
+            if rem_files == 0:
+                continue
+            rem_bytes = max(0, ks.total_bytes - ks.done_bytes)
+            bps = ks.bytes_per_sec or (daemon_bps.get(kind) if daemon_bps else None)
+            fps = ks.files_per_sec or (daemon_fps.get(kind) if daemon_fps else None)
+            if kind in ("video", "audio"):
+                if bps is not None and bps > 0.0 and rem_bytes > 0:
+                    total_eta += rem_bytes / bps
+                elif fps is not None and fps > 0.0:
+                    total_eta += rem_files / fps
+                else:
+                    total_eta += rem_files * ESTIMATED_SECONDS_BY_KIND.get(
+                        kind, ESTIMATED_SECONDS_PER_IMAGE
+                    )
+            else:
+                if fps is not None and fps > 0.0:
+                    total_eta += rem_files / fps
+                elif bps is not None and bps > 0.0 and rem_bytes > 0:
+                    total_eta += rem_bytes / bps
+                else:
+                    total_eta += rem_files * ESTIMATED_SECONDS_BY_KIND.get(
+                        kind, ESTIMATED_SECONDS_PER_IMAGE
+                    )
+        return round(total_eta, 1)
+
+    def _by_kind_summary(
+        self,
+        *,
+        daemon_bps: dict[str, float] | None = None,
+        daemon_fps: dict[str, float] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        by_kind_out: dict[str, dict[str, Any]] = {}
+        for kind in sorted(self.by_kind, key=lambda k: (_KIND_ORDER.get(k, 99), k)):
+            ks = self.by_kind[kind]
+            if ks.total_files <= 0:
+                continue
+            bps = ks.bytes_per_sec or (daemon_bps.get(kind) if daemon_bps else None)
+            fps = ks.files_per_sec or (daemon_fps.get(kind) if daemon_fps else None)
+            by_kind_out[kind] = {
+                "total_files": ks.total_files,
+                "done_files": ks.done_files,
+                "total_bytes": ks.total_bytes,
+                "done_bytes": ks.done_bytes,
+                "bytes_per_sec": round(bps, 1) if bps is not None else None,
+                "files_per_sec": round(fps, 3) if fps is not None else None,
+            }
+        return by_kind_out
+
+    def progress(
+        self,
+        *,
+        daemon_bps: dict[str, float] | None = None,
+        daemon_fps: dict[str, float] | None = None,
+    ) -> dict[str, Any]:
         return {
             "scanning": self.scanning,
             "total_files": self.total_files,
             "total_bytes": self.total_bytes,
             "done_files": self.done_files,
             "done_bytes": self.done_bytes,
+            "eta_seconds": self.eta_seconds(daemon_bps, daemon_fps),
+            "by_kind": self._by_kind_summary(daemon_bps=daemon_bps, daemon_fps=daemon_fps),
         }
 
-    def as_run(self) -> dict[str, Any]:
+    def as_run(
+        self,
+        *,
+        daemon_bps: dict[str, float] | None = None,
+        daemon_fps: dict[str, float] | None = None,
+    ) -> dict[str, Any]:
         """Its ``status`` ``runs`` entry, while it waits or runs."""
-        return {"request": self.id, "roots": self.roots, "state": "running", **self.progress()}
+        return {
+            "request": self.id,
+            "roots": self.roots,
+            "state": "running",
+            **self.progress(daemon_bps=daemon_bps, daemon_fps=daemon_fps),
+        }
 
-    def as_dict(self) -> dict[str, Any]:
+    def as_dict(
+        self,
+        *,
+        daemon_bps: dict[str, float] | None = None,
+        daemon_fps: dict[str, float] | None = None,
+    ) -> dict[str, Any]:
         """Its ``status`` ``requests`` entry."""
         return {
             "request": self.id,
             "roots": self.roots,
             "state": self.state,
-            **self.progress(),
+            **self.progress(daemon_bps=daemon_bps, daemon_fps=daemon_fps),
             "error": self.error,
         }
 
@@ -832,37 +1166,53 @@ class _EncodedPathResult:
 
 @dataclass(slots=True)
 class _FileSnapshot:
-    """Race-free hashed snapshot of a regular file (private 0600 temp file or in-memory bytes)."""
+    """Zero-copy pinned regular-file descriptor (never writes temp copies to disk)."""
 
     decode_path: Path
     raw_bytes: bytes
     sha256: str
     size: int
     mtime_ns: int
-    _tmpdir: tempfile.TemporaryDirectory[str] | None = None
+    _fd: int = -1
+    # (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns, st_nlink)
+    _fstat_sig: tuple[int, int, int, int, int, int] | None = None
+
+    @property
+    def commit_stat_sig(self) -> tuple[int, int, int, int, int] | None:
+        if self._fstat_sig is None:
+            return None
+        dev, ino, size, mtime_ns, ctime_ns, _nlink = self._fstat_sig
+        return (dev, ino, size, mtime_ns, ctime_ns)
+
+    def still_unchanged(self) -> bool:
+        """True if the pinned inode's content has not been mutated in place since hashing.
+
+        Atomic rename/replace unlinks the inode (dropping ``st_nlink`` and bumping
+        ``st_ctime_ns``) without modifying its bytes; in-place writes change ``st_size`` /
+        ``st_mtime_ns``, and write+utime bumps ``st_ctime_ns`` while ``st_nlink`` is unchanged.
+        """
+        if self._fd < 0 or self._fstat_sig is None:
+            return True
+        try:
+            st = os.fstat(self._fd)
+        except OSError:
+            return False
+        dev, ino, size, mtime_ns, ctime_ns, nlink = self._fstat_sig
+        if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != (dev, ino, size, mtime_ns):
+            return False
+        return not (st.st_ctime_ns != ctime_ns and st.st_nlink == nlink)
 
     def close(self) -> None:
-        """Delete any private temporary snapshot directory without masking caller errors."""
-        if self._tmpdir is not None:
-            tmpdir = self._tmpdir
-            self._tmpdir = None
-            _cleanup_snapshot_tmpdir(tmpdir)
-
-
-def _cleanup_snapshot_tmpdir(tmpdir: tempfile.TemporaryDirectory[str]) -> None:
-    """Best-effort tempdir cleanup that logs OS errors instead of masking the primary failure."""
-    try:
-        tmpdir.cleanup()
-    except OSError as cleanup_exc:
-        logger.warning(
-            "Failed to clean up temporary snapshot directory %s: %s",
-            tmpdir.name,
-            cleanup_exc,
-        )
+        """Close any pinned regular-file descriptor without masking caller errors."""
+        if self._fd >= 0:
+            fd = self._fd
+            self._fd = -1
+            with suppress(OSError):
+                os.close(fd)
 
 
 class _SnapshotStorageError(OSError):
-    """Transient temp-directory/snapshot storage error (not a defect of the source file)."""
+    """Transient resource error opening a media snapshot (not a defect of the source file)."""
 
     def __init__(self, exc: OSError) -> None:
         if exc.errno is not None:
@@ -888,108 +1238,58 @@ def _create_stable_media_snapshot(
     root_fd: int | None = None,
     relative_path: Path | None = None,
 ) -> _FileSnapshot:
-    """Stream-copy ``path`` into a private 0600 temp snapshot while hashing every byte.
+    """Pin ``path`` by open regular-file descriptor and hash it in place (zero ``/tmp`` copy).
 
-    Every supported file size is copied and hashed from the exact same regular-file fd so
-    decoders never reopen the live user path. Failures creating, opening, writing, flushing,
-    or closing the private temp snapshot raise :class:`_SnapshotStorageError` so callers
-    never cache transient temp-storage issues (such as ``ENOSPC``) as source-file defects.
+    The pinned descriptor stays open on Linux as ``/proc/self/fd/<fd>`` so decoders read the
+    exact same inode even if the path is renamed or replaced, without copying multi-GB media
+    files into ``/tmp``. In-place mutations are caught via ``still_unchanged()`` (``fstat``
+    dev/ino/size/mtime/ctime) before caching or committing.
     """
     fd = open_regular_file_fd(path, root_fd=root_fd, relative_path=relative_path)
-    tmpdir_obj: tempfile.TemporaryDirectory[str] | None = None
-    snap_path: Path | None = None
-    snap_fd = -1
     try:
-        st = os.fstat(fd)
+        st_before = os.fstat(fd)
         hasher = hashlib.sha256()
         total = 0
-        try:
-            tmpdir_obj = tempfile.TemporaryDirectory(prefix="mi-snap-")
-            snap_path = Path(tmpdir_obj.name) / path.name
-            snap_fd = os.open(
-                str(snap_path),
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
-                0o600,
-            )
-        except OSError as exc:
-            raise _SnapshotStorageError(exc) from exc
-
         with os.fdopen(fd, "rb", closefd=False) as src_fh:
-            try:
-                dst_fh = os.fdopen(snap_fd, "wb", closefd=False)
-            except OSError as exc:
-                raise _SnapshotStorageError(exc) from exc
-            unwinding = False
-            try:
-                while True:
-                    # Keep source reads outside the snapshot-error wrapper so genuine source
-                    # I/O errors propagate as plain OSError.
-                    chunk = src_fh.read(_MEDIA_SNAPSHOT_CHUNK_BYTES)
-                    if not chunk:
-                        break
-                    hasher.update(chunk)
-                    try:
-                        dst_fh.write(chunk)
-                    except OSError as exc:
-                        raise _SnapshotStorageError(exc) from exc
-                    total += len(chunk)
-                try:
-                    dst_fh.flush()
-                except OSError as exc:
-                    raise _SnapshotStorageError(exc) from exc
-            except BaseException:
-                unwinding = True
-                raise
-            finally:
-                try:
-                    dst_fh.close()
-                except OSError as exc:
-                    if not unwinding:
-                        raise _SnapshotStorageError(exc) from exc
-
-        close_snap_fd = snap_fd
-        snap_fd = -1
-        try:
-            os.close(close_snap_fd)
-        except OSError as exc:
-            raise _SnapshotStorageError(exc) from exc
-
-        os.close(fd)
-        fd = -1
-        assert snap_path is not None
+            while True:
+                chunk = src_fh.read(_MEDIA_SNAPSHOT_CHUNK_BYTES)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                total += len(chunk)
+        os.lseek(fd, 0, os.SEEK_SET)
         snap = _FileSnapshot(
-            decode_path=snap_path,
+            decode_path=Path(f"/proc/self/fd/{fd}"),
             raw_bytes=b"",
             sha256=hasher.hexdigest(),
             size=total,
-            mtime_ns=st.st_mtime_ns,
-            _tmpdir=tmpdir_obj,
+            mtime_ns=st_before.st_mtime_ns,
+            _fd=fd,
+            _fstat_sig=(
+                st_before.st_dev,
+                st_before.st_ino,
+                st_before.st_size,
+                st_before.st_mtime_ns,
+                st_before.st_ctime_ns,
+                st_before.st_nlink,
+            ),
         )
-        tmpdir_obj = None
+        fd = -1
         return snap
-    except BaseException:
-        if snap_fd >= 0:
-            with suppress(OSError):
-                os.close(snap_fd)
+    finally:
         if fd >= 0:
             with suppress(OSError):
                 os.close(fd)
-        if snap_path is not None:
-            with suppress(OSError):
-                snap_path.unlink(missing_ok=True)
-        if tmpdir_obj is not None:
-            _cleanup_snapshot_tmpdir(tmpdir_obj)
-        raise
 
 
 def _open_modality_snapshot(
     modality: str, path: Path, *, materialize_path: bool = False
 ) -> _FileSnapshot:
-    """Open and hash ``path`` once for race-free decoding across all file modalities."""
+    """Open and hash ``path`` once without writing temp files to disk."""
     if modality in ("audio", "video"):
         return _create_stable_media_snapshot(path)
-    raw_b, digest, size, mtime_ns = read_regular_file_bytes(path)
     if not materialize_path:
+        raw_b, digest, size, mtime_ns = read_regular_file_bytes(path)
         return _FileSnapshot(
             decode_path=path,
             raw_bytes=raw_b,
@@ -997,64 +1297,123 @@ def _open_modality_snapshot(
             size=size,
             mtime_ns=mtime_ns,
         )
-    tmpdir_obj: tempfile.TemporaryDirectory[str] | None = None
-    snap_path: Path | None = None
-    snap_fd = -1
+    fd = open_regular_file_fd(path)
     try:
-        try:
-            tmpdir_obj = tempfile.TemporaryDirectory(prefix="mi-snap-")
-            snap_path = Path(tmpdir_obj.name) / path.name
-            snap_fd = os.open(
-                str(snap_path),
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0),
-                0o600,
-            )
-            dst_fh = os.fdopen(snap_fd, "wb", closefd=False)
-        except OSError as exc:
-            raise _SnapshotStorageError(exc) from exc
-        unwinding = False
-        try:
-            try:
-                dst_fh.write(raw_b)
-                dst_fh.flush()
-            except OSError as exc:
-                raise _SnapshotStorageError(exc) from exc
-        except BaseException:
-            unwinding = True
-            raise
-        finally:
-            try:
-                dst_fh.close()
-            except OSError as exc:
-                if not unwinding:
-                    raise _SnapshotStorageError(exc) from exc
-        close_snap_fd = snap_fd
-        snap_fd = -1
-        try:
-            os.close(close_snap_fd)
-        except OSError as exc:
-            raise _SnapshotStorageError(exc) from exc
-        assert snap_path is not None
+        st_before = os.fstat(fd)
+        with os.fdopen(fd, "rb", closefd=False) as src_fh:
+            raw_b = src_fh.read()
+        os.lseek(fd, 0, os.SEEK_SET)
+        digest = hashlib.sha256(raw_b).hexdigest()
         snap = _FileSnapshot(
-            decode_path=snap_path,
+            decode_path=Path(f"/proc/self/fd/{fd}"),
             raw_bytes=raw_b,
             sha256=digest,
-            size=size,
-            mtime_ns=mtime_ns,
-            _tmpdir=tmpdir_obj,
+            size=len(raw_b),
+            mtime_ns=st_before.st_mtime_ns,
+            _fd=fd,
+            _fstat_sig=(
+                st_before.st_dev,
+                st_before.st_ino,
+                st_before.st_size,
+                st_before.st_mtime_ns,
+                st_before.st_ctime_ns,
+                st_before.st_nlink,
+            ),
         )
-        tmpdir_obj = None
+        fd = -1
         return snap
-    except BaseException:
-        if snap_fd >= 0:
+    finally:
+        if fd >= 0:
             with suppress(OSError):
-                os.close(snap_fd)
-        if snap_path is not None:
-            with suppress(OSError):
-                snap_path.unlink(missing_ok=True)
-        if tmpdir_obj is not None:
-            _cleanup_snapshot_tmpdir(tmpdir_obj)
-        raise
+                os.close(fd)
+
+
+def _prepare_video_item_cpu(
+    file_path: Path,
+    *,
+    root_fd: int,
+    relative_path: Path,
+    audio_options: AudioPipelineOptions,
+    backend: Any,
+    can_prepare_video: bool,
+    native_video: bool,
+) -> _PreparedVideoMedia:
+    """Pin, hash, and CPU-decode one video (zero ``/tmp`` copy, outside GPU lock)."""
+    snap: _FileSnapshot | None = None
+    try:
+        snap = _create_stable_media_snapshot(
+            file_path,
+            root_fd=root_fd,
+            relative_path=relative_path,
+        )
+        segments, audio_samples, sample_rate = extract_video_media_cpu(
+            snap.decode_path,
+            target_sample_rate=audio_options.sample_rate,
+            include_jpeg=not native_video,
+        )
+        prepared_segments: list[dict[str, Any] | None] = []
+        keep_raw_frames = callable(getattr(backend, "encode_video_multi_vector", None))
+        if can_prepare_video:
+            for seg_i, seg in enumerate(segments):
+                frames = (
+                    list(seg.pil_frames)
+                    if seg.pil_frames
+                    else [img for img in map(_decode_rgb, seg.frame_images) if img is not None]
+                )
+                if frames:
+                    prepared_segments.append(
+                        backend.prepare_video_frames(
+                            frames,
+                            duration_sec=max(seg.end_sec - seg.start_sec, 1e-3),
+                        )
+                    )
+                    if not keep_raw_frames:
+                        # Drop full-resolution RGB PIL buffers once tensors are prepared so
+                        # long 4K videos do not retain gigabytes of uncompressed bitmaps.
+                        segments[seg_i] = VideoVisualSegment(
+                            unit_index=seg.unit_index,
+                            start_sec=seg.start_sec,
+                            end_sec=seg.end_sec,
+                            frame_images=(),
+                            pil_frames=(),
+                        )
+                else:
+                    prepared_segments.append(None)
+        unchanged = snap.still_unchanged()
+        seg_bytes = sum(
+            sum(len(b) for b in seg.frame_images)
+            + sum(img.width * img.height * 3 for img in seg.pil_frames)
+            for seg in segments
+        )
+        total_bytes = seg_bytes + _prepared_nbytes(prepared_segments) + int(audio_samples.nbytes)
+        return _PreparedVideoMedia(
+            digest=snap.sha256,
+            size=snap.size,
+            mtime_ns=snap.mtime_ns,
+            stat_sig=snap.commit_stat_sig,
+            unchanged_during_decode=unchanged,
+            segments=segments,
+            prepared_segments=prepared_segments,
+            audio_samples=audio_samples,
+            sample_rate=sample_rate,
+            nbytes=total_bytes,
+        )
+    except Exception as exc:
+        return _PreparedVideoMedia(
+            digest="",
+            size=0,
+            mtime_ns=0,
+            stat_sig=None,
+            unchanged_during_decode=False,
+            segments=[],
+            prepared_segments=[],
+            audio_samples=np.zeros(0, dtype=np.float32),
+            sample_rate=audio_options.sample_rate,
+            error=exc,
+        )
+    finally:
+        if snap is not None:
+            snap.close()
 
 
 def _rebind_units(
@@ -1353,6 +1712,9 @@ class MediaIndexer:
         #: When requests end, for how long ``status`` keeps them.
         self.clock: Callable[[], float] = time.monotonic
         self._control_barrier: Callable[[], Awaitable[None]] | None = None
+        #: Observed per-kind EWMA throughput across runs on this daemon (bytes/s and files/s).
+        self._kind_bps: dict[str, float] = {}
+        self._kind_fps: dict[str, float] = {}
 
     def add_root(
         self,
@@ -1504,12 +1866,21 @@ class MediaIndexer:
         self._pause_event.clear()
         return {"state": self._indexing_state()}
 
-    async def resume(self) -> dict[str, Any]:
+    async def resume(self, *, wait: bool = True) -> dict[str, Any]:
         """Resume indexing; continues all interrupted jobs from their last committed file."""
         self._admit()
         self._pause_event.set()
         if not self._queued:
             return {"state": self._indexing_state(), "resumed": False}
+
+        if not wait:
+            for req in list(self._queued):
+                self._start_existing_in_background(req)
+            return {
+                "state": self._indexing_state(),
+                "resumed": True,
+                **self._layout_meta(self.default_pool),
+            }
 
         total_indexed = 0
         total_skipped = 0
@@ -1587,11 +1958,13 @@ class MediaIndexer:
             "audio": 0,
             "video": 0,
         }
+        pending_counts: dict[str, int] = {}
+        total_bytes_by_kind: dict[str, int] = {}
+        pending_bytes_by_kind: dict[str, int] = {}
         total = 0
         total_bytes = 0
         pending_files = 0
         pending_bytes = 0
-        est_seconds = 0.0
         known_stamps = self.store.get_known_file_stamps(layout_id)
         for resolved in resolved_roots:
             eff_excludes = self._effective_excludes(resolved, excludes)
@@ -1611,22 +1984,50 @@ class MediaIndexer:
                 if n % _YIELD_EVERY == 0:
                     await asyncio.sleep(0)
                 counts[kind] = counts.get(kind, 0) + 1
+                total_bytes_by_kind[kind] = total_bytes_by_kind.get(kind, 0) + size
                 total += 1
                 total_bytes += size
-                est_seconds += ESTIMATED_SECONDS_BY_KIND.get(kind, ESTIMATED_SECONDS_PER_IMAGE)
                 if self._needs_indexing(
                     str(path), kind, size, mtime_ns, layout_id, known_stamps=known_stamps
                 ):
                     pending_files += 1
                     pending_bytes += size
+                    pending_counts[kind] = pending_counts.get(kind, 0) + 1
+                    pending_bytes_by_kind[kind] = pending_bytes_by_kind.get(kind, 0) + size
+        est_seconds = 0.0
+        for kind, p_count in pending_counts.items():
+            p_bytes = pending_bytes_by_kind.get(kind, 0)
+            bps = self._kind_bps.get(kind)
+            fps = self._kind_fps.get(kind)
+            if kind in ("video", "audio"):
+                if bps is not None and bps > 0.0 and p_bytes > 0:
+                    est_seconds += p_bytes / bps
+                elif fps is not None and fps > 0.0:
+                    est_seconds += p_count / fps
+                else:
+                    est_seconds += p_count * ESTIMATED_SECONDS_BY_KIND.get(
+                        kind, ESTIMATED_SECONDS_PER_IMAGE
+                    )
+            else:
+                if fps is not None and fps > 0.0:
+                    est_seconds += p_count / fps
+                elif bps is not None and bps > 0.0 and p_bytes > 0:
+                    est_seconds += p_bytes / bps
+                else:
+                    est_seconds += p_count * ESTIMATED_SECONDS_BY_KIND.get(
+                        kind, ESTIMATED_SECONDS_PER_IMAGE
+                    )
         self._state.total_estimated = total
         return {
             "roots": [str(root) for root in resolved_roots],
             "counts": counts,
             "total_files": total,
             "total_bytes": total_bytes,
+            "total_bytes_by_kind": total_bytes_by_kind,
             "pending_files": pending_files,
             "pending_bytes": pending_bytes,
+            "pending_counts": pending_counts,
+            "pending_bytes_by_kind": pending_bytes_by_kind,
             "estimated_seconds": round(est_seconds, 2),
         }
 
@@ -1675,6 +2076,7 @@ class MediaIndexer:
         deepseek_ocr: bool,
         decode_path: Path | None = None,
         strict_decode: bool = False,
+        prepared_video: _PreparedVideoMedia | None = None,
     ) -> _NonImageBuildResult:
         """Extract multimodal units and embed them into layout + unit retrieval vectors.
 
@@ -1822,31 +2224,65 @@ class MediaIndexer:
             )
 
         if kind == "video":
-            segments = await _run_in_thread_shielded(extract_video_segments, decode_target)
+            native_video = bool(getattr(self.backend, "supports_native_video", False))
             encode_video_mv_fn = getattr(self.backend, "encode_video_multi_vector", None)
-            audio_units = await _run_in_thread_shielded(
-                extract_audio_units, decode_target, options=self.audio_options, device=device_used
+            if prepared_video is not None:
+                segments = prepared_video.segments
+                prepared_segments = prepared_video.prepared_segments
+                audio_samples = prepared_video.audio_samples
+                sample_rate = prepared_video.sample_rate
+            else:
+                segments, audio_samples, sample_rate = await _run_in_thread_shielded(
+                    extract_video_media_cpu,
+                    decode_target,
+                    target_sample_rate=self.audio_options.sample_rate,
+                    include_jpeg=not native_video,
+                )
+                prepared_segments = []
+            audio_units = (
+                await _run_in_thread_shielded(
+                    process_audio_samples,
+                    audio_samples,
+                    sample_rate=sample_rate,
+                    options=self.audio_options,
+                    device=device_used,
+                )
+                if audio_samples.size > 0
+                else []
             )
             unit_records = []
             pooled_inputs: list[np.ndarray] = []
             next_idx = 0
 
             # 1) Native 60 s visual frame segments.
-            native_video = bool(getattr(self.backend, "supports_native_video", False))
-            for seg in segments:
+            for seg_i, seg in enumerate(segments):
                 if native_video:
                     # One video input per segment (Qwen3-VL), as the #2 bakeoff measured it.
-                    native_frames = [
-                        img for img in map(_decode_rgb, seg.frame_images) if img is not None
-                    ]
-                    if not native_frames:
-                        continue
-                    seg_vec = await _run_in_thread_shielded(
-                        self.backend.encode_video_frames,  # type: ignore[attr-defined]
-                        native_frames,
-                        duration_sec=max(seg.end_sec - seg.start_sec, 1e-3),
-                        device=device_used,
+                    prep_tensors = (
+                        prepared_segments[seg_i] if seg_i < len(prepared_segments) else None
                     )
+                    if prep_tensors is not None:
+                        seg_vec = await _run_in_thread_shielded(
+                            self.backend.encode_prepared_video_frames,  # type: ignore[attr-defined]
+                            prep_tensors,
+                            device=device_used,
+                        )
+                    else:
+                        native_frames = (
+                            list(seg.pil_frames)
+                            if seg.pil_frames
+                            else [
+                                img for img in map(_decode_rgb, seg.frame_images) if img is not None
+                            ]
+                        )
+                        if not native_frames:
+                            continue
+                        seg_vec = await _run_in_thread_shielded(
+                            self.backend.encode_video_frames,  # type: ignore[attr-defined]
+                            native_frames,
+                            duration_sec=max(seg.end_sec - seg.start_sec, 1e-3),
+                            device=device_used,
+                        )
                 else:
                     frame_items = [
                         (f"{path_str}#vseg={seg.unit_index}#f={fi}", img_b)
@@ -1865,7 +2301,11 @@ class MediaIndexer:
                 pooled_inputs.append(seg_vec)
                 seg_mv: MultiVectorRecord | None = None
                 if callable(encode_video_mv_fn):
-                    frames = [img for img in map(_decode_rgb, seg.frame_images) if img is not None]
+                    frames = (
+                        list(seg.pil_frames)
+                        if seg.pil_frames
+                        else [img for img in map(_decode_rgb, seg.frame_images) if img is not None]
+                    )
                     if frames:
                         seg_mv = await _run_in_thread_shielded(
                             encode_video_mv_fn, [frames], device=device_used
@@ -2051,10 +2491,9 @@ class MediaIndexer:
             why.append("size")
         return why
 
-    def _run_in_background(self, job: _IndexJob) -> _Request:
-        """Record a request for ``job`` and run it as a ``wait: true`` one runs, on a task held
-        until it ends. Its outcome, an error too, is in its record."""
-        req = self._new_request(job)
+    def _start_existing_in_background(self, req: _Request) -> _Request:
+        """Schedule an existing request ``req`` onto a tracked background task."""
+        req.start()
         started = False
 
         async def run() -> None:
@@ -2074,6 +2513,11 @@ class MediaIndexer:
         self._background.add(task)
         task.add_done_callback(finished)
         return req
+
+    def _run_in_background(self, job: _IndexJob) -> _Request:
+        """Record a request for ``job`` and run it as a ``wait: true`` one runs, on a task held
+        until it ends. Its outcome, an error too, is in its record."""
+        return self._start_existing_in_background(self._new_request(job))
 
     def _admit(self) -> None:
         """Refuse new indexing once shutdown has begun."""
@@ -2146,10 +2590,7 @@ class MediaIndexer:
         pruned = 0
         root_fds: dict[str, int] = {}
         error: str | None = None
-        in_flight_images: deque[_InFlightImageBatch] = deque()
-        prefetch_fut: Future[_ReadWindow] | None = None
-        prefetch_cursor: int | None = None
-        active_ocr_futures: list[Future[ExtractedUnit]] = []
+        video_prefetch: dict[str, Future[_PreparedVideoMedia]] = {}
         executing = asyncio.current_task()
         if executing is not None:
             self._executing.add(executing)
@@ -2227,19 +2668,34 @@ class MediaIndexer:
                         (root_str, file_path, rel_path, kind, st_size, st_mtime_ns, eff_deepseek)
                     )
 
+            if batch_limit > 1:
+                pending.sort(key=lambda item: _KIND_ORDER.get(item[3], 99))
             self._state.total_estimated = skipped + len(pending)
-            req.found((str(item[1]), item[4]) for item in pending)
+            req.found(
+                ((str(item[1]), item[4], item[3]) for item in pending),
+                now=self.clock(),
+            )
             indexed = 0
             errors: dict[str, str] = {}
             steps_done = 0
-            scheduled_steps = 0
             cursor = 0
             paused_mid_run = False
             can_prepare = _supports_prepared_encode(self.backend)
+            can_prepare_video = _supports_prepared_video_encode(self.backend)
+            native_video = bool(getattr(self.backend, "supports_native_video", False))
             can_parallel_ocr = self.document_options.deepseek_stage is None
             has_image_mv = callable(getattr(self.backend, "encode_images_multi_vector", None))
 
-            def _record_read_errors(read_errors: Sequence[_ReadErrorItem]) -> None:
+            def _advance_paths(paths: Sequence[str]) -> None:
+                req.advance_batch(
+                    paths,
+                    now=self.clock(),
+                    daemon_bps=self._kind_bps,
+                    daemon_fps=self._kind_fps,
+                )
+
+            def _record_read_errors(read_errors: Sequence[_ReadErrorItem]) -> list[str]:
+                err_paths: list[str] = []
                 for (
                     err_root,
                     err_path,
@@ -2260,218 +2716,530 @@ class MediaIndexer:
                             error=err_msg,
                             pipeline_sig=self._pipeline_sig(err_kind),
                         )
-                    req.advance(err_path)
+                    err_paths.append(err_path)
+                return err_paths
 
-            async def _drain_one_image_batch(batch: _InFlightImageBatch) -> bool:
-                """Commit one GPU-encoded image batch in order; return False if paused."""
-                nonlocal indexed, steps_done, paused_mid_run
-                if not self._pause_event.is_set():
-                    paused_mid_run = True
+            async def _run_image_dataloader(
+                windows: Sequence[list[_PendingItem]],
+                effective_req: DeviceRequest,
+            ) -> bool:
+                """Stream pure-image windows through a bounded RAM DataLoader + GPU thread.
+
+                Returns True when interrupted by a GPU yield lease so the caller re-evaluates
+                ``_chunk_device`` and continues from the uncommitted ``cursor``.
+                """
+                nonlocal cursor, indexed, steps_done, paused_mid_run
+                if not windows:
                     return False
-                _record_read_errors(batch.read_errors)
-                for (
-                    b_root,
-                    b_path,
-                    b_img_path,
-                    b_rel_path,
-                    b_raw_bytes,
-                    b_digest,
-                    b_size,
-                    b_mtime_ns,
-                    b_use_deepseek,
-                ) in batch.read_images:
-                    if self._control_barrier is not None:
-                        await self._control_barrier()
-                    else:
-                        await asyncio.sleep(0)
-                    if not self._pause_event.is_set():
-                        paused_mid_run = True
-                        return False
-                    vec = batch.vectors.get(b_path)
-                    if vec is None:
-                        unused_ocr = batch.ocr_futures.pop(b_path, None)
-                        if unused_ocr is not None:
-                            await _drain_background_futures([unused_ocr])
-                        err_msg = batch.batch_errors.get(b_path, "Failed to encode image")
-                        errors[b_path] = err_msg
-                        self.store.record_file_failure(
-                            path=b_path,
-                            root_path=b_root,
-                            size=b_size,
-                            mtime_ns=b_mtime_ns,
-                            layout_space_id=layout_id,
-                            error=err_msg,
+
+                loop = asyncio.get_running_loop()
+                stop_event = threading.Event()
+                ready_cond = threading.Condition()
+                ready_q: deque[_ReadyImageBatch | None] = deque()
+                buffered_batches = 0
+                buffered_bytes = 0
+                commit_q: asyncio.Queue[_EncodedImageBatch | None] = asyncio.Queue()
+                unconsumed_ready: list[_ReadyImageBatch] = []
+                unconsumed_encoded: list[_EncodedImageBatch] = []
+                producer_exc: BaseException | None = None
+                gpu_exc: BaseException | None = None
+                yield_triggered = False
+
+                def _release_budget(byte_delta: int, *, finish_batch: bool = True) -> None:
+                    nonlocal buffered_batches, buffered_bytes
+                    with ready_cond:
+                        if finish_batch:
+                            buffered_batches = max(0, buffered_batches - 1)
+                        buffered_bytes = max(0, buffered_bytes - byte_delta)
+                        ready_cond.notify_all()
+
+                def _producer_main() -> None:
+                    nonlocal buffered_batches, buffered_bytes, producer_exc
+                    io_pool = _get_index_io_pool()
+                    ocr_pool = _get_ocr_pool() if can_parallel_ocr else None
+                    io_futs: deque[tuple[int, Future[_ReadWindow]]] = deque()
+                    io_ahead = 2
+                    win_iter = iter(windows)
+                    exhausted = False
+                    try:
+                        while True:
+                            while not exhausted and len(io_futs) < io_ahead:
+                                with ready_cond:
+                                    while (
+                                        not stop_event.is_set()
+                                        and self._pause_event.is_set()
+                                        and (
+                                            buffered_batches + len(io_futs)
+                                            >= _MAX_READY_GPU_BATCHES
+                                            or (
+                                                buffered_batches > 0
+                                                and buffered_bytes >= _MAX_DATALOADER_BYTES
+                                            )
+                                        )
+                                    ):
+                                        ready_cond.wait(timeout=0.05)
+                                    if stop_event.is_set() or not self._pause_event.is_set():
+                                        exhausted = True
+                                        break
+                                try:
+                                    win = next(win_iter)
+                                except StopIteration:
+                                    exhausted = True
+                                    break
+                                chunk = [item for item in win if str(item[1]) in req.left]
+                                fut = io_pool.submit(
+                                    _read_and_prepare_window,
+                                    chunk,
+                                    root_fds,
+                                    prepare_backend=self.backend if can_prepare else None,
+                                    use_pool=use_pool,
+                                )
+                                io_futs.append((len(win), fut))
+
+                            if not io_futs:
+                                break
+                            if stop_event.is_set() or not self._pause_event.is_set():
+                                break
+
+                            win_len, fut = io_futs.popleft()
+                            read_window = fut.result()
+                            if stop_event.is_set() or not self._pause_event.is_set():
+                                break
+
+                            ocr_futures: dict[str, Future[ExtractedUnit]] = {}
+                            if ocr_pool is not None and read_window.read_images:
+                                prepared_errs = (
+                                    read_window.prepared.errors
+                                    if read_window.prepared is not None
+                                    else {}
+                                )
+                                for item in read_window.read_images:
+                                    p_str = item[1]
+                                    if p_str in prepared_errs:
+                                        continue
+                                    use_ds = (
+                                        item[8] and not self.document_options.deepseek_ocr_enabled
+                                    )
+                                    img_opts = (
+                                        replace(self.document_options, deepseek_ocr_enabled=True)
+                                        if use_ds
+                                        else self.document_options
+                                    )
+                                    ocr_futures[p_str] = ocr_pool.submit(
+                                        extract_image_ocr_unit, item[4], options=img_opts
+                                    )
+
+                            raw_bytes = sum(len(item[4]) for item in read_window.read_images)
+                            prepared_bytes = _prepared_nbytes(read_window.prepared)
+                            batch = _ReadyImageBatch(
+                                window_len=win_len,
+                                read_window=read_window,
+                                ocr_futures=ocr_futures,
+                                raw_bytes=raw_bytes,
+                                prepared_bytes=prepared_bytes,
+                            )
+                            with ready_cond:
+                                if stop_event.is_set() or not self._pause_event.is_set():
+                                    unconsumed_ready.append(batch)
+                                    break
+                                ready_q.append(batch)
+                                buffered_batches += 1
+                                buffered_bytes += raw_bytes + prepared_bytes
+                                ready_cond.notify_all()
+                    except BaseException as exc:
+                        producer_exc = exc
+                        stop_event.set()
+                    finally:
+                        while io_futs:
+                            _, pending_fut = io_futs.popleft()
+                            if not pending_fut.cancel() and not pending_fut.done():
+                                with suppress(BaseException):
+                                    pending_fut.result()
+                        with ready_cond:
+                            ready_q.append(None)
+                            ready_cond.notify_all()
+
+                def _gpu_consumer_main(device_used: DeviceUsed) -> None:
+                    nonlocal gpu_exc, yield_triggered
+                    cpu_fallback_batches = 0
+                    try:
+                        while True:
+                            if stop_event.is_set() or not self._pause_event.is_set():
+                                break
+                            if device_used == "gpu" and self.gpu.should_yield_gpu():
+                                yield_triggered = True
+                                stop_event.set()
+                                with ready_cond:
+                                    ready_cond.notify_all()
+                                break
+                            if (
+                                device == "auto"
+                                and device_used == "cpu"
+                                and (
+                                    cpu_fallback_batches >= _CPU_RETRY_GPU_BATCHES
+                                    or (
+                                        cpu_fallback_batches >= 1
+                                        and not self.gpu.should_yield_gpu()
+                                    )
+                                )
+                            ):
+                                # Periodically exit CPU fallback so ``device="auto"`` re-checks
+                                # GPU admission once a yield lease ends or VRAM clears.
+                                yield_triggered = True
+                                stop_event.set()
+                                with ready_cond:
+                                    ready_cond.notify_all()
+                                break
+                            with ready_cond:
+                                while (
+                                    not ready_q
+                                    and not stop_event.is_set()
+                                    and self._pause_event.is_set()
+                                ):
+                                    ready_cond.wait(timeout=0.05)
+                                if not ready_q:
+                                    break
+                                ready_batch = ready_q.popleft()
+                            if ready_batch is None:
+                                break
+                            active_batch: _ReadyImageBatch | None = ready_batch
+                            try:
+                                if stop_event.is_set() or not self._pause_event.is_set():
+                                    break
+                                if device_used == "gpu" and self.gpu.should_yield_gpu():
+                                    yield_triggered = True
+                                    stop_event.set()
+                                    with ready_cond:
+                                        ready_cond.notify_all()
+                                    break
+                                rw = ready_batch.read_window
+                                if rw.read_images:
+                                    if rw.prepared is not None:
+                                        vectors, batch_errors = self.backend.encode_prepared_images(  # type: ignore[attr-defined]
+                                            rw.prepared,
+                                            device=device_used,
+                                        )
+                                    else:
+                                        vectors, batch_errors = self.backend.encode_image_bytes(
+                                            [(item[1], item[4]) for item in rw.read_images],
+                                            pool=use_pool,
+                                            device=device_used,
+                                        )
+                                    if has_image_mv:
+                                        image_mvs = _image_multi_vectors(
+                                            self.backend,
+                                            [item[4] for item in rw.read_images],
+                                            device_used,
+                                        )
+                                    else:
+                                        image_mvs = [None] * len(rw.read_images)
+                                else:
+                                    vectors, batch_errors = {}, {}
+                                    image_mvs = []
+                                rw.prepared = None
+                                if ready_batch.prepared_bytes > 0:
+                                    _release_budget(ready_batch.prepared_bytes, finish_batch=False)
+                                mv_by_path = {
+                                    item[1]: mv
+                                    for item, mv in zip(rw.read_images, image_mvs, strict=True)
+                                }
+                                encoded = _EncodedImageBatch(
+                                    window_len=ready_batch.window_len,
+                                    read_errors=rw.read_errors,
+                                    read_images=rw.read_images,
+                                    vectors=vectors,
+                                    batch_errors=batch_errors,
+                                    mv_by_path=mv_by_path,
+                                    ocr_futures=ready_batch.ocr_futures,
+                                    raw_bytes=ready_batch.raw_bytes,
+                                )
+                                active_batch = None
+                                if device == "auto" and device_used == "cpu":
+                                    cpu_fallback_batches += 1
+                                loop.call_soon_threadsafe(commit_q.put_nowait, encoded)
+                            finally:
+                                if active_batch is not None:
+                                    unconsumed_ready.append(active_batch)
+                    except ProtocolError as exc:
+                        if exc.code == "gpu_yield_blocked":
+                            yield_triggered = True
+                        else:
+                            gpu_exc = exc
+                        stop_event.set()
+                        with ready_cond:
+                            ready_cond.notify_all()
+                    except BaseException as exc:
+                        gpu_exc = exc
+                        stop_event.set()
+                        with ready_cond:
+                            ready_cond.notify_all()
+                    finally:
+                        loop.call_soon_threadsafe(commit_q.put_nowait, None)
+
+                async def _run_gpu_slot() -> None:
+                    """Hold ``inference_slot`` ONLY while the GPU consumer thread runs,
+                    releasing it immediately on yield without waiting for OCR/SQLite commits."""
+                    nonlocal yield_triggered
+                    try:
+                        async with self.gpu.inference_slot(effective_req) as device_used:
+                            inner = asyncio.ensure_future(
+                                asyncio.to_thread(_gpu_consumer_main, device_used)
+                            )
+                            try:
+                                await asyncio.shield(inner)
+                            finally:
+                                stop_event.set()
+                                with ready_cond:
+                                    ready_cond.notify_all()
+                                while not inner.done():
+                                    with suppress(BaseException):
+                                        await asyncio.shield(inner)
+                    except ProtocolError as exc:
+                        if exc.code == "gpu_yield_blocked":
+                            yield_triggered = True
+                            stop_event.set()
+                            with ready_cond:
+                                ready_cond.notify_all()
+                            loop.call_soon_threadsafe(commit_q.put_nowait, None)
+                        else:
+                            stop_event.set()
+                            with ready_cond:
+                                ready_cond.notify_all()
+                            loop.call_soon_threadsafe(commit_q.put_nowait, None)
+                            raise
+                    except BaseException:
+                        stop_event.set()
+                        with ready_cond:
+                            ready_cond.notify_all()
+                        loop.call_soon_threadsafe(commit_q.put_nowait, None)
+                        raise
+
+                producer_task = asyncio.ensure_future(asyncio.to_thread(_producer_main))
+                gpu_runner_task = asyncio.create_task(_run_gpu_slot())
+                try:
+                    while True:
+                        encoded = await commit_q.get()
+                        if encoded is None:
+                            break
+                        if not self._pause_event.is_set():
+                            paused_mid_run = True
+                            stop_event.set()
+                            with ready_cond:
+                                ready_cond.notify_all()
+                            unconsumed_encoded.append(encoded)
+                            break
+
+                        err_paths = _record_read_errors(encoded.read_errors)
+                        if err_paths:
+                            req.advance_batch(err_paths, update_rate=False)
+
+                        batch_paused = False
+                        for (
+                            b_root,
+                            b_path,
+                            b_img_path,
+                            b_rel_path,
+                            b_raw_bytes,
+                            b_digest,
+                            b_size,
+                            b_mtime_ns,
+                            b_use_deepseek,
+                        ) in encoded.read_images:
+                            if self._control_barrier is not None:
+                                await self._control_barrier()
+                            else:
+                                await asyncio.sleep(0)
+                            if not self._pause_event.is_set():
+                                paused_mid_run = True
+                                batch_paused = True
+                                stop_event.set()
+                                with ready_cond:
+                                    ready_cond.notify_all()
+                                unconsumed_encoded.append(encoded)
+                                break
+                            vec = encoded.vectors.get(b_path)
+                            if vec is None:
+                                unused_ocr = encoded.ocr_futures.pop(b_path, None)
+                                if unused_ocr is not None:
+                                    await _drain_background_futures([unused_ocr])
+                                err_msg = encoded.batch_errors.get(b_path, "Failed to encode image")
+                                errors[b_path] = err_msg
+                                self.store.record_file_failure(
+                                    path=b_path,
+                                    root_path=b_root,
+                                    size=b_size,
+                                    mtime_ns=b_mtime_ns,
+                                    layout_space_id=layout_id,
+                                    error=err_msg,
+                                )
+                                req.advance(b_path, update_rate=False)
+                                continue
+                            ocr_fut = encoded.ocr_futures.pop(b_path, None)
+                            if ocr_fut is not None:
+                                ocr_unit = await _wait_future_shielded(ocr_fut)
+                            else:
+                                use_ds = (
+                                    b_use_deepseek
+                                    and not self.document_options.deepseek_ocr_enabled
+                                )
+                                img_opts = (
+                                    replace(self.document_options, deepseek_ocr_enabled=True)
+                                    if use_ds
+                                    else self.document_options
+                                )
+                                ocr_unit = await _run_in_thread_shielded(
+                                    extract_image_ocr_unit,
+                                    b_raw_bytes,
+                                    options=img_opts,
+                                )
+                            img_units = [
+                                UnitRecord(
+                                    unit_id=f"{b_path}#image=0",
+                                    kind="image",
+                                    unit_index=0,
+                                    box=ocr_unit.box,
+                                    char_start=ocr_unit.char_start,
+                                    char_end=ocr_unit.char_end,
+                                    text=ocr_unit.text,
+                                    vector=vec,
+                                    multi_vector=encoded.mv_by_path.get(b_path),
+                                )
+                            ]
+                            wrote = self._commit_indexed_file(
+                                path=b_img_path,
+                                root_path=b_root,
+                                raw_bytes=b_raw_bytes,
+                                digest=b_digest,
+                                size=b_size,
+                                mtime_ns=b_mtime_ns,
+                                kind="image",
+                                layout_id=layout_id,
+                                vec=vec,
+                                units=img_units,
+                                root_fd=root_fds[b_root],
+                                relative_path=b_rel_path,
+                                deepseek_ocr=b_use_deepseek,
+                            )
+                            req.advance(b_path, update_rate=False)
+                            if wrote:
+                                indexed += 1
+                                self._state.processed_in_run += 1
+
+                        req.flush_rate(
+                            now=self.clock(),
+                            daemon_bps=self._kind_bps,
+                            daemon_fps=self._kind_fps,
                         )
-                        req.advance(b_path)
-                        continue
-                    ocr_fut = batch.ocr_futures.pop(b_path, None)
-                    if ocr_fut is not None:
-                        ocr_unit = await _wait_future_shielded(ocr_fut)
-                    else:
-                        img_opts = (
-                            replace(self.document_options, deepseek_ocr_enabled=True)
-                            if b_use_deepseek and not self.document_options.deepseek_ocr_enabled
-                            else self.document_options
-                        )
-                        ocr_unit = await _run_in_thread_shielded(
-                            extract_image_ocr_unit, b_raw_bytes, options=img_opts
-                        )
-                    img_units = [
-                        UnitRecord(
-                            unit_id=f"{b_path}#image=0",
-                            kind="image",
-                            unit_index=0,
-                            box=ocr_unit.box,
-                            char_start=ocr_unit.char_start,
-                            char_end=ocr_unit.char_end,
-                            text=ocr_unit.text,
-                            vector=vec,
-                            multi_vector=batch.mv_by_path.get(b_path),
-                        )
-                    ]
-                    wrote = self._commit_indexed_file(
-                        path=b_img_path,
-                        root_path=b_root,
-                        raw_bytes=b_raw_bytes,
-                        digest=b_digest,
-                        size=b_size,
-                        mtime_ns=b_mtime_ns,
-                        kind="image",
-                        layout_id=layout_id,
-                        vec=vec,
-                        units=img_units,
-                        root_fd=root_fds[b_root],
-                        relative_path=b_rel_path,
-                        deepseek_ocr=b_use_deepseek,
-                    )
-                    req.advance(b_path)
-                    if wrote:
-                        indexed += 1
-                        self._state.processed_in_run += 1
-                if batch.completes_step:
-                    steps_done += 1
-                return True
+                        _release_budget(encoded.raw_bytes, finish_batch=True)
+                        if batch_paused:
+                            break
+                        cursor += encoded.window_len
+                        steps_done += 1
+                        if not self._pause_event.is_set():
+                            paused_mid_run = True
+                            stop_event.set()
+                            with ready_cond:
+                                ready_cond.notify_all()
+                            break
+                finally:
+                    stop_event.set()
+                    with ready_cond:
+                        ready_cond.notify_all()
+                    while not gpu_runner_task.done():
+                        with suppress(BaseException):
+                            await asyncio.shield(gpu_runner_task)
+                    while not producer_task.done():
+                        with suppress(BaseException):
+                            await asyncio.shield(producer_task)
+                    while True:
+                        try:
+                            leftover_enc = commit_q.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        if leftover_enc is not None:
+                            unconsumed_encoded.append(leftover_enc)
+                    with ready_cond:
+                        while ready_q:
+                            leftover_ready = ready_q.popleft()
+                            if leftover_ready is not None:
+                                unconsumed_ready.append(leftover_ready)
+                    leftover_ocr: list[Future[Any]] = []
+                    for batch_r in unconsumed_ready:
+                        leftover_ocr.extend(batch_r.ocr_futures.values())
+                    for batch_e in unconsumed_encoded:
+                        leftover_ocr.extend(batch_e.ocr_futures.values())
+                    if leftover_ocr:
+                        await _drain_background_futures(leftover_ocr)
 
-            async def _drain_ready_images(*, max_batches: int | None = None) -> bool:
-                """Drain head batches whose background OCR is already finished."""
-                drained = 0
-                while (
-                    in_flight_images
-                    and (max_batches is None or drained < max_batches)
-                    and all(fut.done() for fut in in_flight_images[0].ocr_futures.values())
-                ):
-                    if not await _drain_one_image_batch(in_flight_images[0]):
-                        return False
-                    in_flight_images.popleft()
-                    drained += 1
-                return True
+                # Propagate any slot/backend error raised by the GPU runner or producer.
+                if not gpu_runner_task.cancelled():
+                    runner_exc = gpu_runner_task.exception()
+                    if runner_exc is not None:
+                        raise runner_exc
+                if gpu_exc is not None:
+                    raise gpu_exc
+                if producer_exc is not None:
+                    raise producer_exc
+                return yield_triggered
 
-            def _in_flight_over_limit() -> bool:
-                if len(in_flight_images) >= _MAX_IN_FLIGHT_OCR_BATCHES:
-                    return True
-                return (
-                    len(in_flight_images) > 1
-                    and sum(batch.raw_bytes_total for batch in in_flight_images)
-                    >= _MAX_IN_FLIGHT_OCR_BYTES
-                )
-
-            async def _drain_all_images() -> bool:
-                """Await and commit every in-flight image batch in strict order."""
-                while in_flight_images:
-                    if not await _drain_one_image_batch(in_flight_images[0]):
-                        return False
-                    in_flight_images.popleft()
-                return True
-
-            def _can_prefetch_next(next_pos: int) -> bool:
-                if batch_limit <= 1 or next_pos >= len(pending):
-                    return False
-                if max_steps is not None and scheduled_steps + 1 >= max_steps:
-                    return False
-                if not self._pause_event.is_set():
-                    return False
-                next_win = pending[next_pos : next_pos + batch_limit]
-                return bool(next_win) and all(item[3] == "image" for item in next_win)
-
-            while cursor < len(pending) and (max_steps is None or scheduled_steps < max_steps):
+            while cursor < len(pending) and (max_steps is None or steps_done < max_steps):
                 if not self._pause_event.is_set():
                     paused_mid_run = True
                     break
                 if device != "cpu" and await self.gpu.has_active_yield_block():
-                    if not await _drain_all_images():
-                        break
                     effective_req = await self._chunk_device(device)
                     if effective_req is None:
                         paused_mid_run = True
                         break
+                    req.note_activity(self.clock())
                 else:
                     effective_req = device
 
+                # Fast path: contiguous pure-image runs with batch_size > 1 stream through
+                # the bounded RAM DataLoader + dedicated GPU consumer + concurrent committer.
+                if batch_limit > 1 and pending[cursor][3] == "image":
+                    img_end = cursor
+                    while img_end < len(pending) and pending[img_end][3] == "image":
+                        img_end += 1
+                    img_count = img_end - cursor
+                    # If non-image items follow, only stream full batch_limit windows so a
+                    # short trailing image slice still shares its step window with non-images.
+                    if img_end < len(pending):
+                        img_end = cursor + (img_count // batch_limit) * batch_limit
+                    if max_steps is not None:
+                        rem_steps = max(0, max_steps - steps_done)
+                        img_end = min(img_end, cursor + rem_steps * batch_limit)
+                    if img_end > cursor:
+                        windows = [
+                            pending[pos : min(pos + batch_limit, img_end)]
+                            for pos in range(cursor, img_end, batch_limit)
+                        ]
+                        yielded = await _run_image_dataloader(windows, effective_req)
+                        if paused_mid_run:
+                            break
+                        if yielded:
+                            continue
+                        continue
+
                 window = pending[cursor : cursor + batch_limit]
-                if prefetch_fut is not None and prefetch_cursor == cursor:
-                    read_window = await _wait_future_shielded(prefetch_fut)
-                    prefetch_fut = None
-                    prefetch_cursor = None
-                else:
-                    if prefetch_fut is not None:
-                        await _drain_background_futures([prefetch_fut])
-                        prefetch_fut = None
-                        prefetch_cursor = None
-                    # Files that ended already, before a lease held the chunk up, are not redone.
-                    chunk = [item for item in window if str(item[1]) in req.left]
-                    read_window = await _wait_future_shielded(
-                        _get_index_io_pool().submit(
-                            _read_and_prepare_window,
-                            chunk,
-                            root_fds,
-                            prepare_backend=self.backend if can_prepare else None,
-                            use_pool=use_pool,
-                        )
+                # Files that ended already, before a lease held the chunk up, are not redone.
+                chunk = [item for item in window if str(item[1]) in req.left]
+                read_window = await _wait_future_shielded(
+                    _get_index_io_pool().submit(
+                        _read_and_prepare_window,
+                        chunk,
+                        root_fds,
+                        prepare_backend=self.backend if can_prepare else None,
+                        use_pool=use_pool,
                     )
+                )
 
                 read_images = read_window.read_images
                 read_others = read_window.read_others
                 read_errors = read_window.read_errors
 
-                if read_others and in_flight_images and not await _drain_all_images():
-                    break
-
                 lease_arrived = False
                 if read_images:
-                    pure_image_window = not read_others
-                    if pure_image_window and prefetch_fut is None:
-                        next_pos = cursor + len(window)
-                        if _can_prefetch_next(next_pos):
-                            next_win = pending[next_pos : next_pos + batch_limit]
-                            prefetch_fut = _get_index_io_pool().submit(
-                                _read_and_prepare_window,
-                                next_win,
-                                root_fds,
-                                prepare_backend=self.backend if can_prepare else None,
-                                use_pool=use_pool,
-                            )
-                            prefetch_cursor = next_pos
-
-                    ocr_futures: dict[str, Future[ExtractedUnit]] = {}
-                    if can_parallel_ocr:
-                        ocr_pool = _get_ocr_pool()
-                        prepared_errs = (
-                            read_window.prepared.errors if read_window.prepared is not None else {}
-                        )
-                        for item in read_images:
-                            p_str = item[1]
-                            if p_str in prepared_errs:
-                                continue
-                            img_opts = (
-                                replace(self.document_options, deepseek_ocr_enabled=True)
-                                if item[8] and not self.document_options.deepseek_ocr_enabled
-                                else self.document_options
-                            )
-                            ocr_futures[p_str] = ocr_pool.submit(
-                                extract_image_ocr_unit, item[4], options=img_opts
-                            )
-                        active_ocr_futures = list(ocr_futures.values())
-
                     try:
                         async with self.gpu.inference_slot(effective_req) as device_used:
                             if read_window.prepared is not None:
@@ -2499,79 +3267,94 @@ class MediaIndexer:
                     except ProtocolError as exc:
                         if exc.code != "gpu_yield_blocked":
                             raise
-                        if active_ocr_futures:
-                            await _drain_background_futures(active_ocr_futures)
-                            active_ocr_futures = []
-                        if prefetch_fut is not None:
-                            await _drain_background_futures([prefetch_fut])
-                            prefetch_fut = None
-                            prefetch_cursor = None
-                        if not await _drain_all_images():
-                            break
                         continue
 
+                    err_paths = _record_read_errors(read_errors)
+                    if err_paths:
+                        _advance_paths(err_paths)
                     mv_by_path = {
                         item[1]: mv for item, mv in zip(read_images, image_mvs, strict=True)
                     }
-                    in_flight_images.append(
-                        _InFlightImageBatch(
-                            read_errors=read_errors,
-                            read_images=read_images,
-                            vectors=vectors,
-                            batch_errors=batch_errors,
-                            mv_by_path=mv_by_path,
-                            ocr_futures=ocr_futures,
-                            raw_bytes_total=sum(len(item[4]) for item in read_images),
-                            completes_step=pure_image_window,
-                        )
-                    )
-                    active_ocr_futures = []
-
-                    if pure_image_window:
-                        cursor += len(window)
-                        scheduled_steps += 1
+                    for (
+                        b_root,
+                        b_path,
+                        b_img_path,
+                        b_rel_path,
+                        b_raw_bytes,
+                        b_digest,
+                        b_size,
+                        b_mtime_ns,
+                        b_use_deepseek,
+                    ) in read_images:
+                        if self._control_barrier is not None:
+                            await self._control_barrier()
+                        else:
+                            await asyncio.sleep(0)
                         if not self._pause_event.is_set():
                             paused_mid_run = True
                             break
-                        if not await _drain_ready_images(max_batches=1):
-                            break
-                        if not can_parallel_ocr or batch_limit <= 1:
-                            if not await _drain_all_images():
-                                break
-                        else:
-                            while _in_flight_over_limit():
-                                if not await _drain_one_image_batch(in_flight_images[0]):
-                                    break
-                                in_flight_images.popleft()
-                            if paused_mid_run:
-                                break
-                        continue
-
-                    # Mixed window: commit image portion before non-image items.
-                    if not await _drain_all_images():
-                        break
-                elif read_errors:
-                    if in_flight_images and not read_others:
-                        in_flight_images.append(
-                            _InFlightImageBatch(
-                                read_errors=read_errors,
-                                read_images=[],
-                                vectors={},
-                                batch_errors={},
-                                mv_by_path={},
-                                ocr_futures={},
-                                completes_step=True,
+                        vec = vectors.get(b_path)
+                        if vec is None:
+                            err_msg = batch_errors.get(b_path, "Failed to encode image")
+                            errors[b_path] = err_msg
+                            self.store.record_file_failure(
+                                path=b_path,
+                                root_path=b_root,
+                                size=b_size,
+                                mtime_ns=b_mtime_ns,
+                                layout_space_id=layout_id,
+                                error=err_msg,
                             )
+                            _advance_paths((b_path,))
+                            continue
+                        img_opts = (
+                            replace(self.document_options, deepseek_ocr_enabled=True)
+                            if b_use_deepseek and not self.document_options.deepseek_ocr_enabled
+                            else self.document_options
                         )
-                        cursor += len(window)
-                        scheduled_steps += 1
-                        if not await _drain_ready_images():
-                            break
-                        continue
-                    _record_read_errors(read_errors)
+                        ocr_unit = await _run_in_thread_shielded(
+                            extract_image_ocr_unit, b_raw_bytes, options=img_opts
+                        )
+                        img_units = [
+                            UnitRecord(
+                                unit_id=f"{b_path}#image=0",
+                                kind="image",
+                                unit_index=0,
+                                box=ocr_unit.box,
+                                char_start=ocr_unit.char_start,
+                                char_end=ocr_unit.char_end,
+                                text=ocr_unit.text,
+                                vector=vec,
+                                multi_vector=mv_by_path.get(b_path),
+                            )
+                        ]
+                        wrote = self._commit_indexed_file(
+                            path=b_img_path,
+                            root_path=b_root,
+                            raw_bytes=b_raw_bytes,
+                            digest=b_digest,
+                            size=b_size,
+                            mtime_ns=b_mtime_ns,
+                            kind="image",
+                            layout_id=layout_id,
+                            vec=vec,
+                            units=img_units,
+                            root_fd=root_fds[b_root],
+                            relative_path=b_rel_path,
+                            deepseek_ocr=b_use_deepseek,
+                        )
+                        _advance_paths((b_path,))
+                        if wrote:
+                            indexed += 1
+                            self._state.processed_in_run += 1
+                elif read_errors:
+                    err_paths = _record_read_errors(read_errors)
+                    if err_paths:
+                        _advance_paths(err_paths)
 
                 if not paused_mid_run and read_others:
-                    for (
+                    video_pool = _get_video_cpu_pool()
+                    for idx_other, (
                         root_str,
                         path_str,
                         file_path,
@@ -2582,7 +3365,7 @@ class MediaIndexer:
                         size,
                         mtime_ns,
                         use_deepseek,
-                    ) in read_others:
+                    ) in enumerate(read_others):
                         if self._control_barrier is not None:
                             await self._control_barrier()
                         else:
@@ -2590,9 +3373,81 @@ class MediaIndexer:
                         if not self._pause_event.is_set():
                             paused_mid_run = True
                             break
+
+                        # Keep up to _VIDEO_PREFETCH_AHEAD upcoming videos CPU-decoding outside
+                        # gpu.inference_slot while respecting _MAX_VIDEO_PREFETCH_BYTES.
+                        if kind == "video":
+                            prefetched_bytes = sum(
+                                fut.result().nbytes
+                                for fut in video_prefetch.values()
+                                if fut.done() and not fut.cancelled() and fut.exception() is None
+                            )
+                            max_lookahead = _VIDEO_PREFETCH_AHEAD if batch_limit > 1 else 1
+                            submitted_ahead = 0
+                            for ahead_item in read_others[idx_other:]:
+                                if ahead_item[4] != "video":
+                                    continue
+                                ahead_path = ahead_item[1]
+                                if ahead_path not in video_prefetch:
+                                    if (
+                                        submitted_ahead > 0
+                                        and prefetched_bytes >= _MAX_VIDEO_PREFETCH_BYTES
+                                    ):
+                                        break
+                                    video_prefetch[ahead_path] = video_pool.submit(
+                                        _prepare_video_item_cpu,
+                                        ahead_item[2],
+                                        root_fd=root_fds[ahead_item[0]],
+                                        relative_path=ahead_item[3],
+                                        audio_options=self.audio_options,
+                                        backend=self.backend,
+                                        can_prepare_video=can_prepare_video,
+                                        native_video=native_video,
+                                    )
+                                submitted_ahead += 1
+                                if submitted_ahead >= max_lookahead:
+                                    break
+
                         media_snap: _FileSnapshot | None = None
+                        prepared_video: _PreparedVideoMedia | None = None
+                        file_stat_sig: tuple[int, int, int, int, int] | None = None
                         try:
-                            if kind in ("audio", "video"):
+                            if kind == "video":
+                                vid_fut = video_prefetch[path_str]
+                                prepared_video = await _wait_future_shielded(vid_fut)
+                                if prepared_video.error is not None:
+                                    video_prefetch.pop(path_str, None)
+                                    vid_exc = prepared_video.error
+                                    err_msg = str(vid_exc)
+                                    errors[path_str] = err_msg
+                                    transient_os = isinstance(vid_exc, OSError) and (
+                                        isinstance(
+                                            vid_exc, (FileNotFoundError, _SnapshotStorageError)
+                                        )
+                                        or vid_exc.errno in (errno.EMFILE, errno.ENFILE)
+                                    )
+                                    if not transient_os and not _is_transient_device_error(vid_exc):
+                                        self.store.record_file_failure(
+                                            path=path_str,
+                                            root_path=root_str,
+                                            size=size,
+                                            mtime_ns=mtime_ns,
+                                            layout_space_id=layout_id,
+                                            error=err_msg,
+                                            pipeline_sig=self._pipeline_sig(kind),
+                                        )
+                                    _advance_paths((path_str,))
+                                    continue
+                                if not prepared_video.unchanged_during_decode:
+                                    video_prefetch.pop(path_str, None)
+                                    # Modified in place while decoding; skip without poisoning DB.
+                                    _advance_paths((path_str,))
+                                    continue
+                                digest = prepared_video.digest
+                                size = prepared_video.size
+                                mtime_ns = prepared_video.mtime_ns
+                                file_stat_sig = prepared_video.stat_sig
+                            elif kind == "audio":
                                 try:
                                     media_snap = await _run_in_thread_shielded(
                                         _create_stable_media_snapshot,
@@ -2615,11 +3470,13 @@ class MediaIndexer:
                                             error=err_msg,
                                             pipeline_sig=self._pipeline_sig(kind),
                                         )
-                                    req.advance(path_str)
+                                    _advance_paths((path_str,))
                                     continue
                                 digest = media_snap.sha256
                                 size = media_snap.size
                                 mtime_ns = media_snap.mtime_ns
+                                file_stat_sig = media_snap.commit_stat_sig
+
                             try:
                                 async with self.gpu.inference_slot(
                                     effective_req, with_audio=kind in ("audio", "video")
@@ -2637,6 +3494,7 @@ class MediaIndexer:
                                             if media_snap is not None
                                             else None
                                         ),
+                                        prepared_video=prepared_video,
                                     )
                             except Exception as exc:
                                 if (
@@ -2649,7 +3507,9 @@ class MediaIndexer:
                                     break
                                 err_msg = str(exc)
                                 errors[path_str] = err_msg
-                                req.advance(path_str)
+                                if kind == "video":
+                                    video_prefetch.pop(path_str, None)
+                                _advance_paths((path_str,))
                                 if _is_transient_device_error(exc):
                                     # VRAM is transient, not a property of the file: retry next run.
                                     continue
@@ -2662,6 +3522,14 @@ class MediaIndexer:
                                     error=err_msg,
                                     pipeline_sig=self._pipeline_sig(kind),
                                 )
+                                continue
+
+                            if kind == "video":
+                                video_prefetch.pop(path_str, None)
+
+                            if media_snap is not None and not media_snap.still_unchanged():
+                                # Modified in place during audio decode; skip without poisoning DB.
+                                _advance_paths((path_str,))
                                 continue
 
                             wrote = self._commit_indexed_file(
@@ -2679,8 +3547,9 @@ class MediaIndexer:
                                 relative_path=rel_path,
                                 deepseek_ocr=use_deepseek,
                                 decode_fallback=build_res.decode_fallback,
+                                file_stat_sig=file_stat_sig,
                             )
-                            req.advance(path_str)
+                            _advance_paths((path_str,))
                             if wrote:
                                 indexed += 1
                                 self._state.processed_in_run += 1
@@ -2695,10 +3564,6 @@ class MediaIndexer:
 
                 cursor += len(window)
                 steps_done += 1
-                scheduled_steps += 1
-
-            if not paused_mid_run:
-                await _drain_all_images()
 
             # A chunk a lease held up may have ended some of its files already.
             remaining = len(req.left)
@@ -2728,14 +3593,9 @@ class MediaIndexer:
             error = str(exc) or type(exc).__name__
             raise
         finally:
-            cleanup_futures: list[Future[Any]] = []
-            if prefetch_fut is not None:
-                cleanup_futures.append(prefetch_fut)
-            cleanup_futures.extend(active_ocr_futures)
-            for batch in in_flight_images:
-                cleanup_futures.extend(batch.ocr_futures.values())
-            if cleanup_futures:
-                await _drain_background_futures(cleanup_futures)
+            if video_prefetch:
+                await _drain_background_futures(list(video_prefetch.values()))
+                video_prefetch.clear()
             # Its turn ends here unless it waits in the queue, which keeps its place in line.
             if req.state != "paused":
                 self._end(req, error)
@@ -2820,7 +3680,7 @@ class MediaIndexer:
             return audio_pipeline_signature(self.audio_options)
         return ""
 
-    def _commit_indexed_file(
+    def _build_indexed_file_write(
         self,
         *,
         path: Path,
@@ -2838,13 +3698,9 @@ class MediaIndexer:
         extraction_key: str | None = None,
         deepseek_ocr: bool = False,
         decode_fallback: bool = False,
-    ) -> bool:
-        """Revalidate live root ownership and file snapshot inside SQLite's write lock.
-
-        Shared by ``index_folders`` and ``embed_images(persist=True)`` so an older encode
-        cannot overwrite metadata or evict a newer layout vector, even across multiple
-        database connections or when a replacement preserves size and mtime.
-        """
+        file_stat_sig: tuple[int, int, int, int, int] | None = None,
+    ) -> IndexedFileWrite:
+        """Build an :class:`IndexedFileWrite` with commit-time snapshot validation."""
         width: int | None = None
         height: int | None = None
         if kind == "image":
@@ -2867,6 +3723,28 @@ class MediaIndexer:
                     os.close(live_root_fd)
                 if (live_st.st_dev, live_st.st_ino) != (anchored_st.st_dev, anchored_st.st_ino):
                     return False
+                if file_stat_sig is not None and size > _REHASH_VALIDATE_MAX_BYTES:
+                    try:
+                        live_fd = open_regular_file_fd(
+                            path,
+                            root_fd=root_fd,
+                            relative_path=relative_path,
+                        )
+                    except OSError:
+                        return False
+                    try:
+                        cur_st = os.fstat(live_fd)
+                    except OSError:
+                        return False
+                    finally:
+                        os.close(live_fd)
+                    return (
+                        cur_st.st_dev,
+                        cur_st.st_ino,
+                        cur_st.st_size,
+                        cur_st.st_mtime_ns,
+                        cur_st.st_ctime_ns,
+                    ) == file_stat_sig
                 try:
                     cur_digest, cur_size, cur_mtime_ns = hash_regular_file_sha256(
                         path,
@@ -2881,6 +3759,23 @@ class MediaIndexer:
                 except OSError:
                     return False
                 try:
+                    if file_stat_sig is not None and size > _REHASH_VALIDATE_MAX_BYTES:
+                        live_fd = open_regular_file_fd(
+                            path,
+                            root_fd=parent_fd,
+                            relative_path=Path(path.name),
+                        )
+                        try:
+                            cur_st = os.fstat(live_fd)
+                        finally:
+                            os.close(live_fd)
+                        return (
+                            cur_st.st_dev,
+                            cur_st.st_ino,
+                            cur_st.st_size,
+                            cur_st.st_mtime_ns,
+                            cur_st.st_ctime_ns,
+                        ) == file_stat_sig
                     cur_digest, cur_size, cur_mtime_ns = hash_regular_file_sha256(
                         path,
                         root_fd=parent_fd,
@@ -2897,7 +3792,7 @@ class MediaIndexer:
             if extraction_key is not None
             else self._extraction_key(kind, path, file_size=size, deepseek_ocr=deepseek_ocr)
         )
-        return self.store.upsert_indexed_file(
+        return IndexedFileWrite(
             path=str(path),
             root_path=root_path,
             size=size,
@@ -2915,6 +3810,70 @@ class MediaIndexer:
             pipeline_sig=self._pipeline_sig(kind),
             extraction_key=eff_ext_key,
             decode_fallback=decode_fallback,
+        )
+
+    def _commit_indexed_file(
+        self,
+        *,
+        path: Path,
+        root_path: str,
+        raw_bytes: bytes,
+        digest: str,
+        size: int,
+        mtime_ns: int,
+        layout_id: str,
+        vec: np.ndarray,
+        kind: str = "image",
+        units: Sequence[UnitRecord] = (),
+        root_fd: int | None = None,
+        relative_path: Path | None = None,
+        extraction_key: str | None = None,
+        deepseek_ocr: bool = False,
+        decode_fallback: bool = False,
+        file_stat_sig: tuple[int, int, int, int, int] | None = None,
+    ) -> bool:
+        """Revalidate live root ownership and file snapshot inside SQLite's write lock.
+
+        Shared by ``index_folders`` and ``embed_images(persist=True)`` so an older encode
+        cannot overwrite metadata or evict a newer layout vector, even across multiple
+        database connections or when a replacement preserves size and mtime.
+        """
+        write = self._build_indexed_file_write(
+            path=path,
+            root_path=root_path,
+            raw_bytes=raw_bytes,
+            digest=digest,
+            size=size,
+            mtime_ns=mtime_ns,
+            layout_id=layout_id,
+            vec=vec,
+            kind=kind,
+            units=units,
+            root_fd=root_fd,
+            relative_path=relative_path,
+            extraction_key=extraction_key,
+            deepseek_ocr=deepseek_ocr,
+            decode_fallback=decode_fallback,
+            file_stat_sig=file_stat_sig,
+        )
+        return self.store.upsert_indexed_file(
+            path=write.path,
+            root_path=write.root_path,
+            size=write.size,
+            mtime_ns=write.mtime_ns,
+            digest=write.digest,
+            kind=write.kind,
+            width=write.width,
+            height=write.height,
+            layout_space_id=write.layout_space_id,
+            vector=write.vector,
+            units=write.units,
+            model_id=write.model_id,
+            representation=write.representation,
+            validate_before_write=write.validate_before_write,
+            pipeline_sig=write.pipeline_sig,
+            extraction_key=write.extraction_key,
+            decode_fallback=write.decode_fallback,
         )
 
     def _persist_one_file(
@@ -3035,13 +3994,19 @@ class MediaIndexer:
         *,
         roots: Sequence[str] | None = None,
         pool: PoolMode | None = None,
+        since: float | None = None,
     ) -> dict[str, Any]:
-        """Return permanently indexed layout vectors for ``roots``."""
+        """Return permanently indexed layout vectors for ``roots`` (optionally incremental)."""
         use_pool = pool or self.default_pool
         layout_id = self.backend.layout_space_id(use_pool)
-        rows = self.store.load_vectors(layout_space_id=layout_id, roots=roots)
+        rows = self.store.load_vectors(
+            layout_space_id=layout_id, roots=roots, since_updated_at=since
+        )
+        cursor = max((row.updated_at for row in rows), default=since or 0.0)
         return {
             **self._layout_meta(use_pool),
+            "cursor": cursor,
+            "generation": self.store.vector_generation(),
             "vectors": {row.path: row.vector.astype(float).tolist() for row in rows},
         }
 
@@ -3329,9 +4294,15 @@ class MediaIndexer:
                 "failed_paths": failed_paths,
                 "total_estimated": self._state.total_estimated,
                 "roots": [root for root, _ in folders],
-                "runs": [req.as_run() for req in self._in_state("waiting", "running")],
+                "runs": [
+                    req.as_run(daemon_bps=self._kind_bps, daemon_fps=self._kind_fps)
+                    for req in self._in_state("waiting", "running")
+                ],
                 "queued": [req.roots for req in self._queued],
-                "requests": [req.as_dict() for req in self._requests.values()],
+                "requests": [
+                    req.as_dict(daemon_bps=self._kind_bps, daemon_fps=self._kind_fps)
+                    for req in self._requests.values()
+                ],
                 "instance": self.instance,
             },
             "gpu": await self.gpu.status_dict(),
@@ -3412,11 +4383,15 @@ class MediaIndexer:
         *,
         roots: Sequence[str] | None = None,
         pool: PoolMode | None = None,
+        since: float | None = None,
     ) -> BinaryResponse:
         """Return permanently indexed layout vectors as v2 binary float32 streams."""
         use_pool = pool or self.default_pool
         layout_id = self.backend.layout_space_id(use_pool)
-        rows = self.store.load_vectors(layout_space_id=layout_id, roots=roots)
+        rows = self.store.load_vectors(
+            layout_space_id=layout_id, roots=roots, since_updated_at=since
+        )
+        cursor = max((row.updated_at for row in rows), default=since or 0.0)
         builder = BinaryStreamBuilder()
         items: list[dict[str, Any]] = []
         for row in rows:
@@ -3436,6 +4411,8 @@ class MediaIndexer:
         return BinaryResponse(
             payload={
                 **self._layout_meta(use_pool),
+                "cursor": cursor,
+                "generation": self.store.vector_generation(),
                 "items": items,
                 "binary_streams": descriptors,
                 "total_binary_bytes": total_bytes,
@@ -3843,6 +4820,10 @@ class MediaIndexer:
             encoder_tag: str = "default",
         ) -> None:
             assert rep.resolved is not None
+            if not snap.still_unchanged():
+                for i, c in group:
+                    retry_checks.append((i, c))
+                return
             vec_f32 = np.asarray(vec, dtype=np.float32)
             if vec_f32.ndim != 1 or int(vec_f32.shape[0]) != spec.dimension:
                 await _fail_encoded_group(

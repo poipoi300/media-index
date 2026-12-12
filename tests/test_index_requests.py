@@ -173,6 +173,17 @@ async def test_a_background_request_replies_at_once_and_runs_to_done(
             "total_bytes": size,
             "done_files": 2,
             "done_bytes": size,
+            "eta_seconds": 0.0,
+            "by_kind": {
+                "document": {
+                    "total_files": 2,
+                    "done_files": 2,
+                    "total_bytes": size,
+                    "done_bytes": size,
+                    "bytes_per_sec": done["by_kind"]["document"]["bytes_per_sec"],
+                    "files_per_sec": done["by_kind"]["document"]["files_per_sec"],
+                }
+            },
             "error": None,
         }
         indexing = await _consistent(indexer)

@@ -156,6 +156,30 @@ class VectorRow:
     kind: str
     layout_space_id: str
     vector: np.ndarray
+    updated_at: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class IndexedFileWrite:
+    """One validated file+vector+units write bundled into a batched SQLite transaction."""
+
+    path: str
+    root_path: str
+    size: int
+    mtime_ns: int
+    digest: str
+    kind: str
+    width: int | None
+    height: int | None
+    layout_space_id: str
+    vector: np.ndarray
+    units: Sequence[UnitRecord] = ()
+    model_id: str = ""
+    representation: str = "single_vector"
+    validate_before_write: Callable[[], bool] | None = None
+    pipeline_sig: str = ""
+    extraction_key: str = ""
+    decode_fallback: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,7 +266,37 @@ class MediaIndexStore:
         self._enable_wal_with_retry()
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
+        self._last_write_ts = 0.0
         self._init_schema()
+        row = self._conn.execute("SELECT MAX(updated_at) AS max_ts FROM file_vectors").fetchone()
+        if row is not None and row["max_ts"] is not None:
+            self._last_write_ts = float(row["max_ts"])
+
+    def _monotonic_write_time(self) -> float:
+        """Strictly increasing timestamp across restarts, clock steps, and writers."""
+        now = time.time()
+        row = self._conn.execute("SELECT MAX(updated_at) AS max_ts FROM file_vectors").fetchone()
+        db_max = float(row["max_ts"]) if row is not None and row["max_ts"] is not None else 0.0
+        floor = max(self._last_write_ts, db_max)
+        if now <= floor:
+            now = floor + 1e-6
+        self._last_write_ts = now
+        return now
+
+    def vector_generation(self) -> int:
+        """Monotonic counter bumped whenever indexed files are pruned or removed."""
+        row = self._conn.execute(
+            "SELECT value FROM store_meta WHERE key = 'vector_generation'"
+        ).fetchone()
+        return int(row["value"]) if row is not None else 0
+
+    def _bump_vector_generation_in_tx(self) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO store_meta(key, value) VALUES ('vector_generation', '1')
+            ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)
+            """
+        )
 
     def _enable_wal_with_retry(self, timeout_s: float = 10.0) -> None:
         """Enable WAL journal mode, retrying transient lock errors during concurrent startup."""
@@ -274,7 +328,7 @@ class MediaIndexStore:
         try:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                yield time.time()
+                yield self._monotonic_write_time()
                 self._conn.execute("COMMIT")
             except BaseException:
                 self._conn.execute("ROLLBACK")
@@ -454,6 +508,14 @@ class MediaIndexStore:
                 )
                 self._conn.execute(
                     """
+                    CREATE TABLE IF NOT EXISTS store_meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
                     CREATE VIRTUAL TABLE IF NOT EXISTS fts_units USING fts5(
                         unit_id UNINDEXED,
                         path UNINDEXED,
@@ -478,6 +540,13 @@ class MediaIndexStore:
                 self._conn.execute("CREATE INDEX IF NOT EXISTS idx_files_stem_cf ON files(stem_cf)")
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_vectors_space ON file_vectors(layout_space_id)"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_vectors_space_updated "
+                    "ON file_vectors(layout_space_id, updated_at)"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_vectors_updated ON file_vectors(updated_at)"
                 )
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_failures_root ON file_failures(root_path)"
@@ -666,6 +735,8 @@ class MediaIndexStore:
             self._conn.execute("DELETE FROM file_failures WHERE root_path = ?", (norm,))
             cur = self._conn.execute("DELETE FROM folders WHERE root_path = ?", (norm,))
             removed_folders = int(cur.rowcount)
+            if paths:
+                self._bump_vector_generation_in_tx()
         return {"removed_folders": removed_folders, "removed_files": len(paths)}
 
     def list_folders(self) -> list[tuple[str, list[str]]]:
@@ -862,6 +933,284 @@ class MediaIndexStore:
             return str(existing["root_path"])
         return str(resolved.parent)
 
+    def _write_indexed_file_in_tx(self, rec: IndexedFileWrite) -> bool:
+        """Validate and upsert one indexed file inside an already-active write transaction."""
+        now = self._monotonic_write_time()
+        if rec.validate_before_write is not None and not rec.validate_before_write():
+            return False
+        vec_f32 = np.asarray(rec.vector, dtype=np.float32)
+        blob = vec_f32.tobytes()
+        p = Path(rec.path)
+        filename_cf = p.name.casefold()
+        stem_cf = p.stem.casefold()
+        prev = self._conn.execute(
+            "SELECT size, mtime_ns, file_sha256 FROM files WHERE path = ?",
+            (rec.path,),
+        ).fetchone()
+        file_changed = prev is not None and (
+            int(prev["size"]) != rec.size
+            or int(prev["mtime_ns"]) != rec.mtime_ns
+            or str(prev["file_sha256"]) != rec.digest
+        )
+        if file_changed:
+            self._conn.execute(
+                "DELETE FROM file_vectors WHERE path = ? AND layout_space_id != ?",
+                (rec.path, rec.layout_space_id),
+            )
+            self._conn.execute("DELETE FROM units WHERE path = ?", (rec.path,))
+
+        self._conn.execute(
+            """
+            INSERT INTO files (
+                path, root_path, filename_cf, stem_cf, size, mtime_ns,
+                file_sha256, kind, width, height, indexed_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET
+                root_path = excluded.root_path,
+                filename_cf = excluded.filename_cf,
+                stem_cf = excluded.stem_cf,
+                size = excluded.size,
+                mtime_ns = excluded.mtime_ns,
+                file_sha256 = excluded.file_sha256,
+                kind = excluded.kind,
+                width = excluded.width,
+                height = excluded.height,
+                indexed_at = excluded.indexed_at
+            """,
+            (
+                rec.path,
+                rec.root_path,
+                filename_cf,
+                stem_cf,
+                rec.size,
+                rec.mtime_ns,
+                rec.digest,
+                rec.kind,
+                rec.width,
+                rec.height,
+                now,
+            ),
+        )
+        self._conn.execute(
+            """
+            INSERT INTO file_vectors (
+                path, layout_space_id, source_size, source_mtime_ns,
+                source_sha256, dim, vector_blob, updated_at, pipeline_sig,
+                extraction_key, decode_fallback
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(path, layout_space_id) DO UPDATE SET
+                source_size = excluded.source_size,
+                source_mtime_ns = excluded.source_mtime_ns,
+                source_sha256 = excluded.source_sha256,
+                dim = excluded.dim,
+                vector_blob = excluded.vector_blob,
+                updated_at = excluded.updated_at,
+                pipeline_sig = excluded.pipeline_sig,
+                extraction_key = excluded.extraction_key,
+                decode_fallback = excluded.decode_fallback
+            """,
+            (
+                rec.path,
+                rec.layout_space_id,
+                rec.size,
+                rec.mtime_ns,
+                rec.digest,
+                int(vec_f32.shape[0]),
+                blob,
+                now,
+                rec.pipeline_sig,
+                rec.extraction_key,
+                int(rec.decode_fallback),
+            ),
+        )
+        if rec.pipeline_sig:
+            # Units and FTS rows are shared by path across layouts, so another
+            # layout's vectors for an older audio pipeline no longer match them. Drop
+            # them: that layout re-indexes the file and serves nothing stale meanwhile.
+            stale = [
+                str(row["layout_space_id"])
+                for row in self._conn.execute(
+                    """
+                    SELECT layout_space_id FROM file_vectors
+                    WHERE path = ? AND layout_space_id != ? AND pipeline_sig != ?
+                    """,
+                    (rec.path, rec.layout_space_id, rec.pipeline_sig),
+                ).fetchall()
+            ]
+            for other in stale:
+                self._conn.execute(
+                    "DELETE FROM unit_vectors WHERE path = ? AND layout_space_id = ?",
+                    (rec.path, other),
+                )
+                self._conn.execute(
+                    "DELETE FROM file_vectors WHERE path = ? AND layout_space_id = ?",
+                    (rec.path, other),
+                )
+        self._conn.execute("DELETE FROM fts_files WHERE path = ?", (rec.path,))
+        self._conn.execute(
+            "INSERT INTO fts_files (path, filename, stem) VALUES (?, ?, ?)",
+            (rec.path, p.name, p.stem),
+        )
+        if rec.units:
+            self._conn.execute("DELETE FROM fts_units WHERE path = ?", (rec.path,))
+            self._conn.execute(
+                "DELETE FROM unit_vectors WHERE path = ? AND layout_space_id = ?",
+                (rec.path, rec.layout_space_id),
+            )
+            new_unit_ids = {u.unit_id for u in rec.units}
+            existing_unit_rows = self._conn.execute(
+                "SELECT unit_id FROM units WHERE path = ?", (rec.path,)
+            ).fetchall()
+            for row in existing_unit_rows:
+                old_uid = str(row["unit_id"])
+                if old_uid not in new_unit_ids:
+                    self._conn.execute("DELETE FROM units WHERE unit_id = ?", (old_uid,))
+
+            for unit in rec.units:
+                box_json = json.dumps(list(unit.box)) if unit.box is not None else None
+                self._conn.execute(
+                    """
+                    INSERT INTO units (
+                        unit_id, path, root_path, kind, unit_index,
+                        page, box_json, start_sec, end_sec, char_start, char_end,
+                        text, transcript, features_json, caption,
+                        source_size, source_mtime_ns, source_sha256, extraction_key,
+                        updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(unit_id) DO UPDATE SET
+                        root_path = excluded.root_path,
+                        kind = excluded.kind,
+                        unit_index = excluded.unit_index,
+                        page = excluded.page,
+                        box_json = excluded.box_json,
+                        start_sec = excluded.start_sec,
+                        end_sec = excluded.end_sec,
+                        char_start = excluded.char_start,
+                        char_end = excluded.char_end,
+                        text = excluded.text,
+                        transcript = excluded.transcript,
+                        features_json = excluded.features_json,
+                        caption = excluded.caption,
+                        source_size = excluded.source_size,
+                        source_mtime_ns = excluded.source_mtime_ns,
+                        source_sha256 = excluded.source_sha256,
+                        extraction_key = excluded.extraction_key,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        unit.unit_id,
+                        rec.path,
+                        rec.root_path,
+                        unit.kind,
+                        unit.unit_index,
+                        unit.page,
+                        box_json,
+                        unit.start_sec,
+                        unit.end_sec,
+                        unit.char_start,
+                        unit.char_end,
+                        unit.text,
+                        unit.transcript,
+                        unit.features_json,
+                        unit.caption,
+                        rec.size,
+                        rec.mtime_ns,
+                        rec.digest,
+                        rec.extraction_key,
+                        now,
+                    ),
+                )
+                u_vec_blob: bytes | None = None
+                u_mv_blob: bytes | None = None
+                u_dim = int(vec_f32.shape[0])
+                u_repr = rec.representation
+                if unit.multi_vector is not None:
+                    u_mv_blob = unit.multi_vector.to_bytes()
+                    u_dim = unit.multi_vector.dim
+                    u_repr = "multi_vector_int8"
+                if unit.vector is not None:
+                    u_f32 = np.asarray(unit.vector, dtype=np.float32)
+                    u_vec_blob = u_f32.tobytes()
+                    if u_mv_blob is None:
+                        u_dim = int(u_f32.shape[0])
+                elif u_mv_blob is None:
+                    u_vec_blob = blob
+
+                self._conn.execute(
+                    """
+                    INSERT INTO unit_vectors (
+                        unit_id, path, layout_space_id, model_id, representation,
+                        dim, vector_blob, multi_vector_blob, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(unit_id, layout_space_id) DO UPDATE SET
+                        model_id = excluded.model_id,
+                        representation = excluded.representation,
+                        dim = excluded.dim,
+                        vector_blob = excluded.vector_blob,
+                        multi_vector_blob = excluded.multi_vector_blob,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        unit.unit_id,
+                        rec.path,
+                        rec.layout_space_id,
+                        rec.model_id,
+                        u_repr,
+                        u_dim,
+                        u_vec_blob,
+                        u_mv_blob,
+                        now,
+                    ),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO fts_units (
+                        unit_id, path, filename, text, transcript, caption
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        unit.unit_id,
+                        rec.path,
+                        p.name,
+                        unit.text,
+                        unit.transcript,
+                        unit.caption,
+                    ),
+                )
+        self._conn.execute(
+            "DELETE FROM file_failures WHERE path = ? AND layout_space_id = ?",
+            (rec.path, rec.layout_space_id),
+        )
+        return True
+
+    def upsert_indexed_files_batch(self, records: Sequence[IndexedFileWrite]) -> list[bool]:
+        """Validate and persist a batch of indexed files inside one SQLite write transaction."""
+        if not records:
+            return []
+        prev_isolation = self._conn.isolation_level
+        self._conn.isolation_level = None
+        results: list[bool] = []
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                for rec in records:
+                    results.append(self._write_indexed_file_in_tx(rec))
+                if any(results):
+                    self._conn.execute("COMMIT")
+                else:
+                    self._conn.execute("ROLLBACK")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+        finally:
+            self._conn.isolation_level = prev_isolation
+        return results
+
     def upsert_indexed_file(
         self,
         *,
@@ -890,271 +1239,29 @@ class MediaIndexStore:
         snapshot check with a newer replacement write. Its rows are stamped once it holds the
         lock (see :meth:`write_cutoff`).
         """
-        vec_f32 = np.asarray(vector, dtype=np.float32)
-        blob = vec_f32.tobytes()
-        p = Path(path)
-        filename_cf = p.name.casefold()
-        stem_cf = p.stem.casefold()
-        prev_isolation = self._conn.isolation_level
-        self._conn.isolation_level = None
-        try:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                now = time.time()
-                if validate_before_write is not None and not validate_before_write():
-                    self._conn.execute("ROLLBACK")
-                    return False
-                prev = self._conn.execute(
-                    "SELECT size, mtime_ns, file_sha256 FROM files WHERE path = ?",
-                    (path,),
-                ).fetchone()
-                file_changed = prev is not None and (
-                    int(prev["size"]) != size
-                    or int(prev["mtime_ns"]) != mtime_ns
-                    or str(prev["file_sha256"]) != digest
+        return self.upsert_indexed_files_batch(
+            [
+                IndexedFileWrite(
+                    path=path,
+                    root_path=root_path,
+                    size=size,
+                    mtime_ns=mtime_ns,
+                    digest=digest,
+                    kind=kind,
+                    width=width,
+                    height=height,
+                    layout_space_id=layout_space_id,
+                    vector=vector,
+                    units=units,
+                    model_id=model_id,
+                    representation=representation,
+                    validate_before_write=validate_before_write,
+                    pipeline_sig=pipeline_sig,
+                    extraction_key=extraction_key,
+                    decode_fallback=decode_fallback,
                 )
-                if file_changed:
-                    self._conn.execute(
-                        "DELETE FROM file_vectors WHERE path = ? AND layout_space_id != ?",
-                        (path, layout_space_id),
-                    )
-                    self._conn.execute("DELETE FROM units WHERE path = ?", (path,))
-
-                self._conn.execute(
-                    """
-                    INSERT INTO files (
-                        path, root_path, filename_cf, stem_cf, size, mtime_ns,
-                        file_sha256, kind, width, height, indexed_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(path) DO UPDATE SET
-                        root_path = excluded.root_path,
-                        filename_cf = excluded.filename_cf,
-                        stem_cf = excluded.stem_cf,
-                        size = excluded.size,
-                        mtime_ns = excluded.mtime_ns,
-                        file_sha256 = excluded.file_sha256,
-                        kind = excluded.kind,
-                        width = excluded.width,
-                        height = excluded.height,
-                        indexed_at = excluded.indexed_at
-                    """,
-                    (
-                        path,
-                        root_path,
-                        filename_cf,
-                        stem_cf,
-                        size,
-                        mtime_ns,
-                        digest,
-                        kind,
-                        width,
-                        height,
-                        now,
-                    ),
-                )
-                self._conn.execute(
-                    """
-                    INSERT INTO file_vectors (
-                        path, layout_space_id, source_size, source_mtime_ns,
-                        source_sha256, dim, vector_blob, updated_at, pipeline_sig,
-                        extraction_key, decode_fallback
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(path, layout_space_id) DO UPDATE SET
-                        source_size = excluded.source_size,
-                        source_mtime_ns = excluded.source_mtime_ns,
-                        source_sha256 = excluded.source_sha256,
-                        dim = excluded.dim,
-                        vector_blob = excluded.vector_blob,
-                        updated_at = excluded.updated_at,
-                        pipeline_sig = excluded.pipeline_sig,
-                        extraction_key = excluded.extraction_key,
-                        decode_fallback = excluded.decode_fallback
-                    """,
-                    (
-                        path,
-                        layout_space_id,
-                        size,
-                        mtime_ns,
-                        digest,
-                        int(vec_f32.shape[0]),
-                        blob,
-                        now,
-                        pipeline_sig,
-                        extraction_key,
-                        int(decode_fallback),
-                    ),
-                )
-                if pipeline_sig:
-                    # Units and FTS rows are shared by path across layouts, so another
-                    # layout's vectors for an older audio pipeline no longer match them. Drop
-                    # them: that layout re-indexes the file and serves nothing stale meanwhile.
-                    stale = [
-                        str(row["layout_space_id"])
-                        for row in self._conn.execute(
-                            """
-                            SELECT layout_space_id FROM file_vectors
-                            WHERE path = ? AND layout_space_id != ? AND pipeline_sig != ?
-                            """,
-                            (path, layout_space_id, pipeline_sig),
-                        ).fetchall()
-                    ]
-                    for other in stale:
-                        self._conn.execute(
-                            "DELETE FROM unit_vectors WHERE path = ? AND layout_space_id = ?",
-                            (path, other),
-                        )
-                        self._conn.execute(
-                            "DELETE FROM file_vectors WHERE path = ? AND layout_space_id = ?",
-                            (path, other),
-                        )
-                self._conn.execute("DELETE FROM fts_files WHERE path = ?", (path,))
-                self._conn.execute(
-                    "INSERT INTO fts_files (path, filename, stem) VALUES (?, ?, ?)",
-                    (path, p.name, p.stem),
-                )
-                if units:
-                    self._conn.execute("DELETE FROM fts_units WHERE path = ?", (path,))
-                    self._conn.execute(
-                        "DELETE FROM unit_vectors WHERE path = ? AND layout_space_id = ?",
-                        (path, layout_space_id),
-                    )
-                    # Replace units for this file when unit_ids differ from previous write.
-                    new_unit_ids = {u.unit_id for u in units}
-                    existing_unit_rows = self._conn.execute(
-                        "SELECT unit_id FROM units WHERE path = ?", (path,)
-                    ).fetchall()
-                    for row in existing_unit_rows:
-                        old_uid = str(row["unit_id"])
-                        if old_uid not in new_unit_ids:
-                            self._conn.execute("DELETE FROM units WHERE unit_id = ?", (old_uid,))
-
-                    for unit in units:
-                        box_json = json.dumps(list(unit.box)) if unit.box is not None else None
-                        self._conn.execute(
-                            """
-                            INSERT INTO units (
-                                unit_id, path, root_path, kind, unit_index,
-                                page, box_json, start_sec, end_sec, char_start, char_end,
-                                text, transcript, features_json, caption,
-                                source_size, source_mtime_ns, source_sha256, extraction_key,
-                                updated_at
-                            )
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(unit_id) DO UPDATE SET
-                                root_path = excluded.root_path,
-                                kind = excluded.kind,
-                                unit_index = excluded.unit_index,
-                                page = excluded.page,
-                                box_json = excluded.box_json,
-                                start_sec = excluded.start_sec,
-                                end_sec = excluded.end_sec,
-                                char_start = excluded.char_start,
-                                char_end = excluded.char_end,
-                                text = excluded.text,
-                                transcript = excluded.transcript,
-                                features_json = excluded.features_json,
-                                caption = excluded.caption,
-                                source_size = excluded.source_size,
-                                source_mtime_ns = excluded.source_mtime_ns,
-                                source_sha256 = excluded.source_sha256,
-                                extraction_key = excluded.extraction_key,
-                                updated_at = excluded.updated_at
-                            """,
-                            (
-                                unit.unit_id,
-                                path,
-                                root_path,
-                                unit.kind,
-                                unit.unit_index,
-                                unit.page,
-                                box_json,
-                                unit.start_sec,
-                                unit.end_sec,
-                                unit.char_start,
-                                unit.char_end,
-                                unit.text,
-                                unit.transcript,
-                                unit.features_json,
-                                unit.caption,
-                                size,
-                                mtime_ns,
-                                digest,
-                                extraction_key,
-                                now,
-                            ),
-                        )
-                        u_vec_blob: bytes | None = None
-                        u_mv_blob: bytes | None = None
-                        u_dim = int(vec_f32.shape[0])
-                        u_repr = representation
-                        if unit.multi_vector is not None:
-                            u_mv_blob = unit.multi_vector.to_bytes()
-                            u_dim = unit.multi_vector.dim
-                            u_repr = "multi_vector_int8"
-                        if unit.vector is not None:
-                            u_f32 = np.asarray(unit.vector, dtype=np.float32)
-                            u_vec_blob = u_f32.tobytes()
-                            if u_mv_blob is None:
-                                u_dim = int(u_f32.shape[0])
-                        elif u_mv_blob is None:
-                            u_vec_blob = blob
-
-                        self._conn.execute(
-                            """
-                            INSERT INTO unit_vectors (
-                                unit_id, path, layout_space_id, model_id, representation,
-                                dim, vector_blob, multi_vector_blob, updated_at
-                            )
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(unit_id, layout_space_id) DO UPDATE SET
-                                model_id = excluded.model_id,
-                                representation = excluded.representation,
-                                dim = excluded.dim,
-                                vector_blob = excluded.vector_blob,
-                                multi_vector_blob = excluded.multi_vector_blob,
-                                updated_at = excluded.updated_at
-                            """,
-                            (
-                                unit.unit_id,
-                                path,
-                                layout_space_id,
-                                model_id,
-                                u_repr,
-                                u_dim,
-                                u_vec_blob,
-                                u_mv_blob,
-                                now,
-                            ),
-                        )
-                        self._conn.execute(
-                            """
-                            INSERT INTO fts_units (
-                                unit_id, path, filename, text, transcript, caption
-                            )
-                            VALUES (?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                unit.unit_id,
-                                path,
-                                p.name,
-                                unit.text,
-                                unit.transcript,
-                                unit.caption,
-                            ),
-                        )
-                self._conn.execute(
-                    "DELETE FROM file_failures WHERE path = ? AND layout_space_id = ?",
-                    (path, layout_space_id),
-                )
-                self._conn.execute("COMMIT")
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-        finally:
-            self._conn.isolation_level = prev_isolation
-        return True
+            ]
+        )[0]
 
     def write_cutoff(self) -> float:
         """``time.time()`` read while holding SQLite's write lock, which is let go at once.
@@ -1199,6 +1306,8 @@ class MediaIndexStore:
                     self._conn.execute("DELETE FROM fts_units WHERE path = ?", (path,))
                     self._conn.execute("DELETE FROM fts_files WHERE path = ?", (path,))
                 pruned += cur.rowcount
+            if pruned > 0 and table == "files":
+                self._bump_vector_generation_in_tx()
         return pruned
 
     def count_indexed_files(self) -> int:
@@ -1224,8 +1333,9 @@ class MediaIndexStore:
         layout_space_id: str,
         roots: Sequence[str] | None = None,
         kinds: Sequence[str] | None = None,
+        since_updated_at: float | None = None,
     ) -> list[VectorRow]:
-        """Load indexed layout vectors filtered by optional roots and kinds."""
+        """Load indexed layout vectors filtered by optional roots, kinds, and update cursor."""
         clauses = ["v.layout_space_id = ?"]
         params: list[object] = [layout_space_id]
         if roots:
@@ -1236,9 +1346,13 @@ class MediaIndexStore:
             placeholders = ",".join("?" for _ in kinds)
             clauses.append(f"f.kind IN ({placeholders})")
             params.extend(kinds)
+        if since_updated_at is not None:
+            clauses.append("v.updated_at > ?")
+            params.append(float(since_updated_at))
 
         sql = f"""
-            SELECT f.path, f.root_path, f.kind, v.layout_space_id, v.dim, v.vector_blob
+            SELECT f.path, f.root_path, f.kind, v.layout_space_id, v.dim, v.vector_blob,
+                v.updated_at
             FROM files f
             JOIN file_vectors v ON v.path = f.path
             WHERE {" AND ".join(clauses)}
@@ -1255,6 +1369,7 @@ class MediaIndexStore:
                     kind=str(row["kind"]),
                     layout_space_id=str(row["layout_space_id"]),
                     vector=vec,
+                    updated_at=float(row["updated_at"]),
                 )
             )
         return out

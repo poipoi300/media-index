@@ -337,6 +337,15 @@ class GpuResourceManager:
             self._prune_expired(self._clock())
             return bool(self._leases) or self._eviction_waiters > 0
 
+    def should_yield_gpu(self) -> bool:
+        """Fast non-blocking check for GPU worker loops to yield their slot between batches."""
+        if self._eviction_waiters > 0:
+            return True
+        if not self._leases:
+            return False
+        now = self._clock()
+        return any(lease.expires_at > now for lease in tuple(self._leases.values()))
+
     async def status_dict(self) -> dict[str, Any]:
         """Return GPU and lease telemetry for the ``status`` command."""
         async with self._lock:

@@ -1198,3 +1198,595 @@ async def test_pipelined_image_indexing_overlaps_ocr_honors_steps_and_pause(
         assert str(corrupt.resolve()) not in indexed_stamps
     finally:
         store.close()
+
+
+async def test_zero_tmp_usage_incremental_vectors_cursor_and_by_kind_eta(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Indexing PDF/audio/video creates 0 /tmp files; vectors(since=) and by_kind/ETA work."""
+    snap_tmp = tmp_path / "empty_tmp"
+    snap_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(snap_tmp))
+
+    root = tmp_path / "media"
+    root.mkdir()
+    img1 = root / "a_img1.png"
+    img2 = root / "a_img2.png"
+    _write_png(img1, (200, 40, 40), size=(32, 32))
+    _write_png(img2, (40, 200, 40), size=(32, 32))
+    doc = root / "notes.md"
+    doc.write_text("# Architecture\n\nZero-copy pinned FDs.", encoding="utf-8")
+
+    # Minimal valid PDF via Pillow so pdftotext/pdfinfo/pdftoppm stdin paths are exercised.
+    pdf = root / "scan.pdf"
+    Image.new("RGB", (120, 80), color=(240, 240, 240)).save(pdf, format="PDF")
+
+    # Real WAV audio file.
+    wav = root / "tone.wav"
+    import wave as _wave
+
+    with _wave.open(str(wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        t = np.arange(3200, dtype=np.float32) / 16000.0
+        pcm = (np.sin(2.0 * np.pi * 440.0 * t) * 16000.0).astype("<i2")
+        wf.writeframes(pcm.tobytes())
+
+    # Real MP4 video via ffmpeg (only if available).
+    mp4 = root / "clip.mp4"
+    has_video = False
+    import shutil
+    import subprocess
+
+    if shutil.which("ffmpeg"):
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=96x64:d=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:v",
+                "mpeg4",
+                "-c:a",
+                "aac",
+                "-shortest",
+                str(mp4),
+            ],
+            capture_output=True,
+            check=False,
+            timeout=20.0,
+        )
+        has_video = proc.returncode == 0
+
+    store = MediaIndexStore(tmp_path / "index.db")
+    backend = StubImageBackend(dim=16, simulate_gpu=False)
+    gpu = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: False,
+        supports_gpu=False,
+    )
+    fake_now = [100.0]
+    from media_index.audio import AudioPipelineOptions
+
+    class _NoopAsr:
+        def transcribe(self, samples: np.ndarray, sample_rate: int, *, device: DeviceUsed = "cpu"):
+            from media_index.audio import AsrResult
+
+            return AsrResult(text="", words=(), language="en")
+
+    class _NoopCaptioner:
+        def caption(
+            self,
+            samples: np.ndarray,
+            sample_rate: int,
+            features: object = None,
+            *,
+            device: DeviceUsed = "cpu",
+        ) -> str:
+            _ = (samples, sample_rate, features, device)
+            return ""
+
+    indexer = MediaIndexer(
+        store=store,
+        backend=backend,
+        gpu=gpu,
+        audio_options=AudioPipelineOptions(asr=_NoopAsr(), captioner=_NoopCaptioner()),
+    )
+    indexer.clock = lambda: fake_now[0]
+    try:
+        # 1) estimate() reports per-kind byte totals.
+        est = await indexer.estimate([str(root)])
+        assert est["pending_counts"]["image"] == 2
+        assert est["pending_counts"]["document"] == 1
+        assert est["pending_counts"]["pdf"] == 1
+        assert est["pending_counts"]["audio"] == 1
+        assert est["pending_bytes_by_kind"]["image"] == img1.stat().st_size + img2.stat().st_size
+        if has_video:
+            assert est["pending_counts"]["video"] == 1
+
+        # 2) Observe by_kind and eta_seconds while indexing runs.
+        observed_runs: list[dict[str, object]] = []
+
+        async def _observe() -> None:
+            fake_now[0] += 0.5
+            runs = (await indexer.status())["indexing"]["runs"]
+            if runs:
+                observed_runs.append(runs[0])
+
+        indexer.set_control_barrier(_observe)
+        res = await indexer.index_folders([str(root)], batch_size=2)
+        expected_total = 6 if has_video else 5
+        assert res["indexed"] == expected_total
+        assert res["failed"] == 0
+        # Zero files written into tempfile.tempdir across image/doc/pdf/audio/video!
+        assert list(snap_tmp.iterdir()) == []
+        assert observed_runs
+        assert any("by_kind" in r and "image" in r["by_kind"] for r in observed_runs)  # type: ignore[operator]
+        assert any(r.get("eta_seconds") is not None for r in observed_runs)
+
+        # 3) Incremental vectors(since=cursor) works for both JSON and binary payloads.
+        v_all = indexer.vectors(roots=[str(root)])
+        assert len(v_all["vectors"]) == expected_total
+        cursor1 = float(v_all["cursor"])
+        assert cursor1 > 0.0
+
+        v_empty = indexer.vectors(roots=[str(root)], since=cursor1)
+        assert v_empty["vectors"] == {}
+        assert float(v_empty["cursor"]) == cursor1
+
+        vb_empty = indexer.vectors_binary(roots=[str(root)], since=cursor1)
+        assert vb_empty.payload["items"] == []
+        assert float(vb_empty.payload["cursor"]) == cursor1
+
+        # Add one new image and verify only the delta returns with since=cursor1.
+        img3 = root / "z_new.png"
+        _write_png(img3, (40, 40, 220), size=(32, 32))
+        indexer.set_control_barrier(None)
+        res2 = await indexer.index_folders([str(root)], batch_size=2)
+        assert res2["indexed"] == 1
+
+        v_delta = indexer.vectors(roots=[str(root)], since=cursor1)
+        assert list(v_delta["vectors"].keys()) == [str(img3.resolve())]
+        assert float(v_delta["cursor"]) > cursor1
+
+        vb_delta = indexer.vectors_binary(roots=[str(root)], since=cursor1)
+        assert [it["path"] for it in vb_delta.payload["items"]] == [str(img3.resolve())]
+        assert float(vb_delta.payload["cursor"]) > cursor1
+    finally:
+        store.close()
+
+
+async def test_image_dataloader_yields_on_gpu_lease_and_finishes_all_batches(
+    tmp_path: Path,
+) -> None:
+    """DataLoader checks gpu.should_yield_gpu() between batches and finishes every image."""
+    root = tmp_path / "imgs"
+    root.mkdir()
+    for i in range(6):
+        _write_png(root / f"img_{i:02d}.png", (30 * i, 120, 200 - 20 * i), size=(24, 24))
+
+    class _FakeProbe:
+        def driver_vram_free_bytes(self) -> int:
+            return 16 * 1024 * 1024 * 1024
+
+    store = MediaIndexStore(tmp_path / "index.db")
+    backend = StubImageBackend(dim=16, simulate_gpu=True)
+    gpu = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: backend.gpu_resident,
+        supports_gpu=True,
+        vram_probe=_FakeProbe(),
+    )
+    indexer = MediaIndexer(store=store, backend=backend, gpu=gpu)
+
+    devices_seen: list[str] = []
+    lease_holder: list[str] = []
+    batch1_started = threading.Event()
+    evict_waiting = threading.Event()
+    orig_encode = backend.encode_image_bytes
+
+    def _encode_with_yield(
+        items: Sequence[tuple[str, bytes]],
+        *,
+        pool: PoolMode = "mean",
+        device: DeviceUsed = "cpu",
+    ) -> tuple[dict[str, np.ndarray], dict[str, str]]:
+        devices_seen.append(device)
+        if len(devices_seen) == 1:
+            batch1_started.set()
+            # Hold batch 1 briefly until evict_if_idle registers as a waiter.
+            assert evict_waiting.wait(timeout=5.0)
+        return orig_encode(items, pool=pool, device=device)
+
+    backend.encode_image_bytes = _encode_with_yield  # type: ignore[method-assign]
+
+    async def _request_evict() -> None:
+        while not batch1_started.is_set():
+            await asyncio.sleep(0.005)
+        evict_task = asyncio.create_task(gpu.evict_if_idle(client="comfyui", wait_s=5.0))
+        while not gpu.should_yield_gpu():
+            await asyncio.sleep(0.005)
+        evict_waiting.set()
+        evict_res = await evict_task
+        assert evict_res.get("lease_id"), evict_res
+        lease_holder.append(str(evict_res["lease_id"]))
+
+    try:
+        evictor = asyncio.create_task(_request_evict())
+        res = await indexer.index_folders([str(root)], batch_size=2, device="auto")
+        await evictor
+        assert res["state"] == "idle"
+        assert res["indexed"] == 6
+        assert res["failed"] == 0
+        assert res["remaining"] == 0
+        assert lease_holder, "yield lease should have been acquired mid-run"
+        assert devices_seen[0] == "gpu"
+        assert "cpu" in devices_seen[1:]
+    finally:
+        for lid in lease_holder:
+            await gpu.release_lease(lid)
+        store.close()
+
+
+def test_pyav_video_extract_single_keyframe_distinct_frames_and_rotation(tmp_path: Path) -> None:
+    """Blocker 1: PyAV decodes forward past keyframe to target ts and applies display_matrix."""
+    import hashlib
+    import shutil
+    import subprocess
+
+    from media_index.audio import extract_video_segments
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg required to synthesize test clips")
+
+    # 1) Moving 4 s clip forced to a single keyframe at t=0 (-g 250).
+    moving = tmp_path / "single_kf.mp4"
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=160x120:d=4:r=10",
+            "-c:v",
+            "libx264",
+            "-g",
+            "250",
+            "-keyint_min",
+            "250",
+            "-sc_threshold",
+            "0",
+            str(moving),
+        ],
+        capture_output=True,
+        check=False,
+        timeout=30.0,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    segs = extract_video_segments(moving, segment_sec=60.0, frames_per_segment=4, include_jpeg=True)
+    assert len(segs) == 1
+    assert len(segs[0].pil_frames) == 4
+    hashes = {hashlib.sha256(img.tobytes()).hexdigest() for img in segs[0].pil_frames}
+    assert len(hashes) == 4, "single-keyframe moving clip must yield 4 distinct frames"
+
+    # 2) Container-rotated 90° clip (320x240 raw -> 240x320 display).
+    base = tmp_path / "base320x240.mp4"
+    rot90 = tmp_path / "rot90.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x240:d=1:r=10",
+            "-c:v",
+            "libx264",
+            str(base),
+        ],
+        check=True,
+        timeout=30.0,
+    )
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-display_rotation",
+            "90",
+            "-i",
+            str(base),
+            "-c",
+            "copy",
+            str(rot90),
+        ],
+        check=True,
+        timeout=30.0,
+    )
+    rot_segs = extract_video_segments(rot90, segment_sec=60.0, frames_per_segment=2)
+    assert len(rot_segs) == 1
+    assert rot_segs[0].pil_frames[0].size == (240, 320)
+
+
+async def test_bad_video_value_error_records_failure_without_aborting_run(tmp_path: Path) -> None:
+    """Blocker 2: non-OSError during video CPU preparation is isolated per file."""
+    import shutil
+    import subprocess
+
+    from media_index.audio import AsrResult, AudioPipelineOptions
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg required")
+
+    root = tmp_path / "vids"
+    root.mkdir()
+    for name in ("bad_vid.mp4", "good_vid.mp4"):
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:s=96x64:d=1",
+                "-c:v",
+                "mpeg4",
+                str(root / name),
+            ],
+            check=True,
+            timeout=20.0,
+        )
+
+    class _VideoPrepFailBackend(StubImageBackend):
+        supports_native_video = True
+
+        def __init__(self) -> None:
+            super().__init__(dim=16, simulate_gpu=False)
+            self._calls = 0
+
+        def prepare_video_frames(
+            self, frames: Sequence[Image.Image], *, duration_sec: float
+        ) -> dict[str, object]:
+            _ = (frames, duration_sec)
+            self._calls += 1
+            if self._calls == 1:
+                raise ValueError("aspect ratio exceeds limit")
+            return {"ok": True}
+
+        def encode_prepared_video_frames(
+            self, prepared: dict[str, object], *, device: DeviceUsed = "cpu"
+        ) -> np.ndarray:
+            _ = (prepared, device)
+            vec = np.ones(16, dtype=np.float32)
+            return vec / float(np.linalg.norm(vec))
+
+        def encode_video_frames(
+            self, frames: Sequence[Image.Image], *, duration_sec: float, device: DeviceUsed = "cpu"
+        ) -> np.ndarray:
+            return self.encode_prepared_video_frames(
+                self.prepare_video_frames(frames, duration_sec=duration_sec), device=device
+            )
+
+    class _NoopAsr:
+        def transcribe(self, samples: np.ndarray, sample_rate: int, *, device: DeviceUsed = "cpu"):
+            _ = (samples, sample_rate, device)
+            return AsrResult(text="", words=(), language="en")
+
+    class _NoopCap:
+        def caption(
+            self,
+            samples: np.ndarray,
+            sample_rate: int,
+            features: object = None,
+            *,
+            device: DeviceUsed = "cpu",
+        ) -> str:
+            _ = (samples, sample_rate, features, device)
+            return ""
+
+    store = MediaIndexStore(tmp_path / "index.db")
+    backend = _VideoPrepFailBackend()
+    gpu = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: False,
+        supports_gpu=False,
+    )
+    indexer = MediaIndexer(
+        store=store,
+        backend=backend,
+        gpu=gpu,
+        audio_options=AudioPipelineOptions(asr=_NoopAsr(), captioner=_NoopCap()),
+    )
+    try:
+        run1 = await indexer.index_folders([str(root)], batch_size=2)
+        assert run1["indexed"] == 1
+        assert run1["failed"] == 1
+        assert run1["failed_files"] == 1
+        # Second run skips both the indexed video and the permanently failed video cleanly.
+        run2 = await indexer.index_folders([str(root)], batch_size=2)
+        assert run2["indexed"] == 0
+        assert run2["failed"] == 0
+        assert run2["skipped"] == 2
+    finally:
+        store.close()
+
+
+async def test_gpu_slot_releases_during_slow_ocr_and_auto_upgrades_back_to_gpu(
+    tmp_path: Path,
+) -> None:
+    """Blockers 3 & 5: eviction succeeds during slow OCR; auto re-upgrades from CPU to GPU."""
+    from media_index.documents import DocumentExtractionOptions
+
+    root = tmp_path / "imgs"
+    root.mkdir()
+    for i in range(10):
+        _write_png(root / f"img_{i:02d}.png", (20 * i, 80, 220 - 15 * i), size=(24, 24))
+
+    class _FakeProbe:
+        def driver_vram_free_bytes(self) -> int:
+            return 16 * 1024 * 1024 * 1024
+
+    ocr_release = threading.Event()
+    ocr_entered = threading.Event()
+    batch1_started = threading.Event()
+    batch1_release = threading.Event()
+    cpu_seen = threading.Event()
+    cpu_release = threading.Event()
+
+    def _slow_ocr(
+        raw_bytes: bytes, languages: str = "eng"
+    ) -> tuple[str, tuple[float, float, float, float] | None]:
+        _ = (raw_bytes, languages)
+        ocr_entered.set()
+        ocr_release.wait(timeout=5.0)
+        return "text", None
+
+    store = MediaIndexStore(tmp_path / "index.db")
+    backend = StubImageBackend(dim=16, simulate_gpu=True)
+    gpu = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: backend.gpu_resident,
+        supports_gpu=True,
+        vram_probe=_FakeProbe(),
+    )
+    indexer = MediaIndexer(
+        store=store,
+        backend=backend,
+        gpu=gpu,
+        document_options=DocumentExtractionOptions(ocr_fn=_slow_ocr),
+    )
+
+    devices_seen: list[str] = []
+    orig_encode = backend.encode_image_bytes
+
+    def _track_encode(
+        items: Sequence[tuple[str, bytes]],
+        *,
+        pool: PoolMode = "mean",
+        device: DeviceUsed = "cpu",
+    ) -> tuple[dict[str, np.ndarray], dict[str, str]]:
+        devices_seen.append(device)
+        if len(devices_seen) == 1:
+            batch1_started.set()
+            assert batch1_release.wait(timeout=5.0)
+        elif device == "cpu" and not cpu_seen.is_set():
+            cpu_seen.set()
+            assert cpu_release.wait(timeout=5.0)
+        return orig_encode(items, pool=pool, device=device)
+
+    backend.encode_image_bytes = _track_encode  # type: ignore[method-assign]
+
+    try:
+        # 1) Blocker 3: evict_if_idle succeeds immediately while OCR is STILL blocked!
+        idx_task = asyncio.create_task(
+            indexer.index_folders([str(root)], batch_size=2, device="auto")
+        )
+        while not (batch1_started.is_set() and ocr_entered.is_set()):
+            assert not idx_task.done(), idx_task.exception()
+            await asyncio.sleep(0.005)
+        evict_task = asyncio.create_task(gpu.evict_if_idle(client="comfyui", wait_s=1.0))
+        while not gpu.should_yield_gpu():
+            await asyncio.sleep(0.005)
+        # Release GPU batch 1 while OCR is STILL blocked: GPU slot must release immediately!
+        batch1_release.set()
+        evict_res = await evict_task
+        assert evict_res.get("lease_id"), f"GPU slot stayed held during slow OCR: {evict_res}"
+        assert not ocr_release.is_set()
+
+        # 2) Blocker 5: release OCR -> next batch runs on CPU under the lease; release lease
+        #    -> remaining batches in the same run upgrade back to GPU automatically!
+        ocr_release.set()
+        while not cpu_seen.is_set():
+            assert not idx_task.done(), idx_task.exception()
+            await asyncio.sleep(0.005)
+        await gpu.release_lease(str(evict_res["lease_id"]))
+        cpu_release.set()
+        res = await idx_task
+        assert res["indexed"] == 10
+        assert res["failed"] == 0
+        assert devices_seen[0] == "gpu"
+        cpu_idx = devices_seen.index("cpu")
+        assert "gpu" in devices_seen[cpu_idx + 1 :], f"never upgraded back to GPU: {devices_seen}"
+    finally:
+        batch1_release.set()
+        ocr_release.set()
+        cpu_release.set()
+        store.close()
+
+
+async def test_vectors_generation_bumps_on_prune_and_clock_stays_monotonic_across_reopen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Should 6 & 7: prune bumps generation; clock step-back across reopen stays > cursor."""
+    import time
+
+    db_path = tmp_path / "index.db"
+    root = tmp_path / "imgs"
+    root.mkdir()
+    img1 = root / "one.png"
+    img2 = root / "two.png"
+    _write_png(img1, (200, 10, 10), size=(16, 16))
+    _write_png(img2, (10, 200, 10), size=(16, 16))
+
+    backend = StubImageBackend(dim=16, simulate_gpu=False)
+    store1 = MediaIndexStore(db_path)
+    gpu1 = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: False,
+        supports_gpu=False,
+    )
+    indexer1 = MediaIndexer(store=store1, backend=backend, gpu=gpu1)
+    await indexer1.index_folders([str(root)], batch_size=2)
+    v1 = indexer1.vectors(roots=[str(root)])
+    gen1 = int(v1["generation"])
+    cursor1 = float(v1["cursor"])
+    store1.close()
+
+    # Delete img2, step wall clock backward by 1 hour, reopen store, add img3, re-index.
+    img2.unlink()
+    img3 = root / "three.png"
+    _write_png(img3, (10, 10, 200), size=(16, 16))
+    monkeypatch.setattr(time, "time", lambda: cursor1 - 3600.0)
+
+    store2 = MediaIndexStore(db_path)
+    gpu2 = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: False,
+        supports_gpu=False,
+    )
+    indexer2 = MediaIndexer(store=store2, backend=backend, gpu=gpu2)
+    try:
+        res2 = await indexer2.index_folders([str(root)], batch_size=2)
+        assert res2["pruned"] == 1
+        assert res2["indexed"] == 1
+        v_delta = indexer2.vectors(roots=[str(root)], since=cursor1)
+        assert int(v_delta["generation"]) > gen1
+        assert float(v_delta["cursor"]) > cursor1
+        assert list(v_delta["vectors"].keys()) == [str(img3.resolve())]
+    finally:
+        store2.close()

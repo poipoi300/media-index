@@ -8,7 +8,6 @@ import os
 import re
 import shutil
 import subprocess
-import tempfile
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -664,15 +663,13 @@ def _extract_pdf_born_digital_pages(raw_bytes: bytes) -> list[str]:
 
     if shutil.which("pdftotext") is None:
         return []
-    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=True) as tmp:
-        tmp.write(raw_bytes)
-        tmp.flush()
-        proc = subprocess.run(
-            ["pdftotext", "-enc", "UTF-8", tmp.name, "-"],
-            capture_output=True,
-            check=False,
-            timeout=30.0,
-        )
+    proc = subprocess.run(
+        ["pdftotext", "-enc", "UTF-8", "-", "-"],
+        input=raw_bytes,
+        capture_output=True,
+        check=False,
+        timeout=30.0,
+    )
     if proc.returncode != 0:
         return []
     raw_text = proc.stdout.decode("utf-8", errors="replace")
@@ -707,31 +704,25 @@ def _render_pdf_page_png(raw_bytes: bytes, page_num: int, *, dpi: int = 150) -> 
 
     if shutil.which("pdftoppm") is None:
         return None
-    with tempfile.TemporaryDirectory(prefix="mi-pdf-") as tmpdir:
-        pdf_path = Path(tmpdir) / "doc.pdf"
-        pdf_path.write_bytes(raw_bytes)
-        proc = subprocess.run(
-            [
-                "pdftoppm",
-                "-png",
-                "-r",
-                str(dpi),
-                "-f",
-                str(page_num),
-                "-l",
-                str(page_num),
-                "-singlefile",
-                str(pdf_path),
-                str(Path(tmpdir) / "page"),
-            ],
-            capture_output=True,
-            check=False,
-            timeout=30.0,
-        )
-        out_png = Path(tmpdir) / "page.png"
-        if proc.returncode != 0 or not out_png.exists():
-            return None
-        return out_png.read_bytes()
+    proc = subprocess.run(
+        [
+            "pdftoppm",
+            "-png",
+            "-r",
+            str(dpi),
+            "-f",
+            str(page_num),
+            "-l",
+            str(page_num),
+        ],
+        input=raw_bytes,
+        capture_output=True,
+        check=False,
+        timeout=30.0,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    return proc.stdout
 
 
 def _pdf_page_count(raw_bytes: bytes) -> int:
@@ -747,18 +738,15 @@ def _pdf_page_count(raw_bytes: bytes) -> int:
         finally:
             doc.close()
     if shutil.which("pdfinfo") is not None:
-        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=True) as tmp:
-            tmp.write(raw_bytes)
-            tmp.flush()
-            proc = subprocess.run(
-                ["pdfinfo", tmp.name],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=10.0,
-            )
+        proc = subprocess.run(
+            ["pdfinfo", "-"],
+            input=raw_bytes,
+            capture_output=True,
+            check=False,
+            timeout=10.0,
+        )
         if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
+            for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
                 if line.startswith("Pages:"):
                     try:
                         return max(0, int(line.split(":", 1)[1].strip()))

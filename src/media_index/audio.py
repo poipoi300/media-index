@@ -6,13 +6,16 @@ from __future__ import annotations
 import ctypes
 import gc
 import importlib.util
+import io
 import itertools
 import json
 import math
 import shutil
+import struct
 import subprocess
 import threading
 import wave
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -162,6 +165,7 @@ class VideoVisualSegment:
     start_sec: float
     end_sec: float
     frame_images: tuple[bytes, ...]
+    pil_frames: tuple[Any, ...] = ()
 
 
 class AsrBackend(Protocol):
@@ -450,6 +454,59 @@ def _decode_wav_stdlib(path: Path, target_rate: int) -> np.ndarray | None:
     return _resample_linear(data, framerate, target_rate)
 
 
+def _proc_fd_pass_fds(path: Path) -> tuple[int, ...]:
+    """Return ``(fd,)`` when ``path`` is a Linux ``/proc/self/fd/<n>`` pinned descriptor."""
+    raw = str(path)
+    prefix = "/proc/self/fd/"
+    if not raw.startswith(prefix):
+        return ()
+    tail = raw[len(prefix) :]
+    if tail.isdigit():
+        return (int(tail),)
+    return ()
+
+
+def _looks_like_wav(path: Path) -> bool:
+    if path.suffix.lower() == ".wav":
+        return True
+    try:
+        with open(path, "rb") as fh:
+            hdr = fh.read(12)
+        return len(hdr) == 12 and hdr[:4] == b"RIFF" and hdr[8:12] == b"WAVE"
+    except OSError:
+        return False
+
+
+def _decode_audio_pyav(path: Path, target_rate: int) -> np.ndarray | None:
+    """Decode audio stream in-process via PyAV (zero subprocesses, works on ``/proc/self/fd``).
+
+    Returns ``None`` when PyAV is unavailable or cannot open the container, or an empty
+    array when the container validly has no audio stream.
+    """
+    try:
+        import av
+    except ImportError:
+        return None
+    try:
+        with av.open(str(path)) as container:
+            astreams = container.streams.audio
+            if not astreams:
+                return np.zeros(0, dtype=np.float32)
+            astream = astreams[0]
+            resampler = av.AudioResampler(format="flt", layout="mono", rate=target_rate)
+            chunks: list[np.ndarray] = []
+            for frame in container.decode(astream):
+                for rf in resampler.resample(frame):
+                    chunks.append(rf.to_ndarray().reshape(-1))
+            for rf in resampler.resample(None):
+                chunks.append(rf.to_ndarray().reshape(-1))
+            if not chunks:
+                return np.zeros(0, dtype=np.float32)
+            return np.concatenate(chunks).astype(np.float32, copy=False)
+    except Exception:
+        return None
+
+
 def decode_audio_mono_16k(
     path: Path,
     *,
@@ -457,14 +514,19 @@ def decode_audio_mono_16k(
     timeout_s: float = 60.0,
 ) -> tuple[np.ndarray, int]:
     """Decode standalone audio or a video soundtrack into mono float32 PCM in ``[-1, 1]``."""
-    if path.suffix.lower() == ".wav":
+    if _looks_like_wav(path):
         decoded = _decode_wav_stdlib(path, target_rate)
         if decoded is not None:
             return decoded, target_rate
 
+    pyav_samples = _decode_audio_pyav(path, target_rate)
+    if pyav_samples is not None:
+        return pyav_samples, target_rate
+
     if shutil.which("ffmpeg") is None:
         return np.zeros(0, dtype=np.float32), target_rate
 
+    pass_fds = _proc_fd_pass_fds(path)
     proc = subprocess.run(
         [
             "ffmpeg",
@@ -485,6 +547,7 @@ def decode_audio_mono_16k(
         capture_output=True,
         check=False,
         timeout=timeout_s,
+        pass_fds=pass_fds,
     )
     if proc.returncode != 0 or not proc.stdout:
         return np.zeros(0, dtype=np.float32), target_rate
@@ -792,6 +855,17 @@ def process_audio_samples(
         window_sec=opts.window_sec,
         hop_sec=opts.hop_sec,
     )
+    if not windows:
+        return []
+    caption_batch_fn = getattr(captioner, "caption_batch", None)
+    batched_captions: list[str] | None = None
+    if len(windows) > 1 and callable(caption_batch_fn):
+        batched_captions = caption_batch_fn(
+            [chunk for _, _, chunk in windows],
+            sample_rate,
+            device=device,
+        )
+
     units: list[AudioWindowUnit] = []
     for idx, (start_sec, end_sec, chunk) in enumerate(windows):
         asr_res = asr.transcribe(chunk, sample_rate=sample_rate, device=device)
@@ -801,7 +875,11 @@ def process_audio_samples(
             asr_result=asr_res,
             min_pause_sec=opts.min_pause_sec,
         )
-        caption = captioner.caption(chunk, sample_rate, features, device=device)
+        caption = (
+            batched_captions[idx]
+            if batched_captions is not None
+            else captioner.caption(chunk, sample_rate, features, device=device)
+        )
         document = format_audio_window_document(
             transcript=asr_res.text,
             features=features,
@@ -857,6 +935,7 @@ def probe_media_duration_seconds(path: Path, *, timeout_s: float = 10.0) -> floa
         text=True,
         check=False,
         timeout=timeout_s,
+        pass_fds=_proc_fd_pass_fds(path),
     )
     if proc.returncode != 0:
         return None
@@ -900,10 +979,163 @@ def _extract_single_video_frame_jpeg(
         capture_output=True,
         check=False,
         timeout=timeout_s,
+        pass_fds=_proc_fd_pass_fds(path),
     )
     if proc.returncode != 0 or not proc.stdout:
         return None
     return proc.stdout
+
+
+def _pil_to_jpeg_bytes(img: Any) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+def _video_stream_rotation_ccw(vstream: Any) -> int:
+    """Return counter-clockwise display rotation in ``{0, 90, 180, 270}`` matching ffmpeg."""
+    angle: float | None = None
+    csd = getattr(getattr(vstream, "codec_context", None), "coded_side_data", None)
+    raw = csd.get("display_matrix") if isinstance(csd, dict) else None
+    if isinstance(raw, (bytes, bytearray)) and len(raw) == 36:
+        m = struct.unpack("<9i", raw)
+        s0 = math.hypot(m[0], m[3])
+        s1 = math.hypot(m[1], m[4])
+        if s0 > 0.0 and s1 > 0.0:
+            # Matches libavutil av_display_rotation_get().
+            angle = -math.degrees(math.atan2(m[1] / s1, m[0] / s0))
+    if angle is None:
+        meta = getattr(vstream, "metadata", None)
+        rot_str = meta.get("rotate") if isinstance(meta, dict) else None
+        if rot_str is not None:
+            with suppress(ValueError, TypeError):
+                # Stream rotate tag is clockwise; convert to CCW to match PIL transpose.
+                angle = -float(rot_str)
+    if angle is None or not math.isfinite(angle):
+        return 0
+    return int(round(angle / 90.0) * 90) % 360
+
+
+def _apply_video_rotation(img: Any, rot_ccw: int) -> Any:
+    """Apply ``rot_ccw`` degrees counter-clockwise rotation matching ffmpeg auto-rotate."""
+    if rot_ccw == 0:
+        return img
+    from PIL import Image
+
+    if rot_ccw == 90:
+        return img.transpose(Image.Transpose.ROTATE_90)
+    if rot_ccw == 180:
+        return img.transpose(Image.Transpose.ROTATE_180)
+    if rot_ccw == 270:
+        return img.transpose(Image.Transpose.ROTATE_270)
+    return img
+
+
+def _extract_video_segments_pyav(
+    path: Path,
+    *,
+    segment_sec: float,
+    n_frames: int,
+    include_jpeg: bool,
+) -> list[VideoVisualSegment] | None:
+    """In-process PyAV keyframe-seek + forward-decode extractor (zero subprocesses)."""
+    try:
+        import av
+    except ImportError:
+        return None
+    try:
+        with av.open(str(path)) as container:
+            vstreams = container.streams.video
+            if not vstreams:
+                return []
+            vstream = vstreams[0]
+            vstream.thread_type = "AUTO"
+            rot_ccw = _video_stream_rotation_ccw(vstream)
+            duration: float | None = None
+            if container.duration is not None and container.duration > 0:
+                duration = float(container.duration) / float(av.time_base)
+            elif (
+                vstream.duration is not None
+                and vstream.time_base is not None
+                and vstream.duration > 0
+            ):
+                duration = float(vstream.duration * vstream.time_base)
+
+            def _decode_at(ts: float) -> Any | None:
+                if ts > 0.0:
+                    try:
+                        container.seek(int(ts * av.time_base), any_frame=False, backward=True)
+                    except Exception:
+                        return None
+                else:
+                    with suppress(Exception):
+                        container.seek(0, any_frame=False, backward=True)
+                chosen: Any | None = None
+                # Seek lands on the nearest preceding keyframe; decode forward to ts so
+                # sparse-keyframe clips yield distinct frames matching ffmpeg -ss.
+                for decoded_idx, frame in enumerate(container.decode(video=0)):
+                    chosen = frame
+                    ftime = frame.time
+                    if ftime is None or ftime >= ts - 1e-3 or decoded_idx >= 600:
+                        break
+                if chosen is None:
+                    return None
+                img: Any = chosen.to_image()  # type: ignore[no-untyped-call]
+                return _apply_video_rotation(img.convert("RGB"), rot_ccw)
+
+            if duration is None or not math.isfinite(duration) or duration <= 0.0:
+                first_img = _decode_at(0.0)
+                if first_img is None:
+                    return None
+                jpegs = (_pil_to_jpeg_bytes(first_img),) if include_jpeg else ()
+                return [
+                    VideoVisualSegment(
+                        unit_index=0,
+                        start_sec=0.0,
+                        end_sec=0.0,
+                        frame_images=jpegs,
+                        pil_frames=(first_img,),
+                    )
+                ]
+
+            segments: list[VideoVisualSegment] = []
+            seg_idx = 0
+            start = 0.0
+            while start < duration:
+                end = min(duration, start + segment_sec)
+                span = max(0.01, end - start)
+                timestamps = [
+                    min(start + span * ((i + 0.5) / n_frames), max(0.0, duration - 0.05))
+                    for i in range(n_frames)
+                ]
+                pil_list: list[Any] = []
+                jpeg_list: list[bytes] = []
+                for ts in timestamps:
+                    img = _decode_at(ts)
+                    if img is not None:
+                        pil_list.append(img)
+                        if include_jpeg:
+                            jpeg_list.append(_pil_to_jpeg_bytes(img))
+                if pil_list:
+                    segments.append(
+                        VideoVisualSegment(
+                            unit_index=seg_idx,
+                            start_sec=round(start, 3),
+                            end_sec=round(end, 3),
+                            frame_images=tuple(jpeg_list),
+                            pil_frames=tuple(pil_list),
+                        )
+                    )
+                    seg_idx += 1
+                if end >= duration:
+                    break
+                start += segment_sec
+            # If every seek failed on a video with positive duration, let ffmpeg try.
+            if not segments:
+                return None
+            return segments
+    except Exception:
+        return None
 
 
 def extract_video_segments(
@@ -911,19 +1143,29 @@ def extract_video_segments(
     *,
     segment_sec: float = DEFAULT_VIDEO_SEGMENT_SEC,
     frames_per_segment: int = 4,
+    include_jpeg: bool = True,
 ) -> list[VideoVisualSegment]:
     """Sample native 60 s visual video segments densely enough for ``Δt_patch = 2`` pairing."""
+    # Keep frame count even (>= 2) to respect temporal patch stride Δt_patch = 2.
+    n_frames = max(2, int(frames_per_segment))
+    if n_frames % 2 != 0:
+        n_frames += 1
+
+    pyav_segs = _extract_video_segments_pyav(
+        path,
+        segment_sec=segment_sec,
+        n_frames=n_frames,
+        include_jpeg=include_jpeg,
+    )
+    if pyav_segs is not None:
+        return pyav_segs
+
     duration = probe_media_duration_seconds(path)
     if duration is None or duration <= 0.0:
         frame = _extract_single_video_frame_jpeg(path, 0.0)
         if frame is None:
             return []
         return [VideoVisualSegment(unit_index=0, start_sec=0.0, end_sec=0.0, frame_images=(frame,))]
-
-    # Keep frame count even (>= 2) to respect temporal patch stride Δt_patch = 2.
-    n_frames = max(2, int(frames_per_segment))
-    if n_frames % 2 != 0:
-        n_frames += 1
 
     segments: list[VideoVisualSegment] = []
     seg_idx = 0
@@ -951,3 +1193,22 @@ def extract_video_segments(
             break
         start += segment_sec
     return segments
+
+
+def extract_video_media_cpu(
+    path: Path,
+    *,
+    segment_sec: float = DEFAULT_VIDEO_SEGMENT_SEC,
+    frames_per_segment: int = 4,
+    target_sample_rate: int = TARGET_SAMPLE_RATE,
+    include_jpeg: bool = False,
+) -> tuple[list[VideoVisualSegment], np.ndarray, int]:
+    """Decode both video visual segments and 16 kHz mono audio strictly on CPU (no GPU lock)."""
+    segments = extract_video_segments(
+        path,
+        segment_sec=segment_sec,
+        frames_per_segment=frames_per_segment,
+        include_jpeg=include_jpeg,
+    )
+    samples, sr = decode_audio_mono_16k(path, target_rate=target_sample_rate)
+    return segments, samples, sr

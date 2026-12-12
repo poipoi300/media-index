@@ -7,7 +7,6 @@ import errno
 import gc
 import hashlib
 import json
-import logging
 import os
 import stat
 import tempfile
@@ -1614,11 +1613,11 @@ def test_r14_client_prepare_binary_buffers_validates_descriptors_before_allocati
         assert exc_info.value.code == "invalid_response"
 
 
-async def test_r2_large_media_above_256mib_uses_private_0600_snapshot_under_overwrite(
+async def test_r2_large_media_above_256mib_uses_zero_copy_fd_and_never_poisons_cache(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """R2: files above the former 256 MiB threshold still hash & decode a private 0600 snapshot."""
+    """R2: large media uses zero-copy /proc/self/fd (0 /tmp writes) and never poisons cache."""
     wav = tmp_path / "large_clip.wav"
     _write_wav(wav, freq_hz=260.0, duration_s=0.15)
     orig_bytes = wav.read_bytes()
@@ -1627,7 +1626,12 @@ async def test_r2_large_media_above_256mib_uses_private_0600_snapshot_under_over
     repl_wav = tmp_path / "repl_clip.wav"
     _write_wav(repl_wav, freq_hz=880.0, duration_s=0.2)
     repl_bytes = repl_wav.read_bytes()
-    assert hashlib.sha256(repl_bytes).hexdigest() != orig_sha
+    repl_sha = hashlib.sha256(repl_bytes).hexdigest()
+    assert repl_sha != orig_sha
+
+    snap_tmp = tmp_path / "snap_tmp"
+    snap_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(snap_tmp))
 
     real_fstat = os.fstat
 
@@ -1648,7 +1652,8 @@ async def test_r2_large_media_above_256mib_uses_private_0600_snapshot_under_over
     monkeypatch.setattr(os, "fstat", _fake_fstat)
 
     observed_decode_paths: list[Path] = []
-    observed_modes: list[int] = []
+    mutation_mode = "atomic_replace"
+    mutated_once = False
 
     class _OverwriteDuringDecodeBackend(MultiSpaceStubBackend):
         def __init__(self) -> None:
@@ -1662,13 +1667,19 @@ async def test_r2_large_media_above_256mib_uses_private_0600_snapshot_under_over
             pool: PoolMode = "mean",
             device: DeviceUsed = "cpu",
         ) -> tuple[dict[str, tuple[np.ndarray, list[UnitRecord]]], dict[str, str]] | None:
+            nonlocal mutated_once
             if modality != "audio":
                 return None
-            # Overwrite the live user file mid-decode BEFORE reading the snapshot!
-            wav.write_bytes(repl_bytes)
+            if not mutated_once:
+                mutated_once = True
+                if mutation_mode == "atomic_replace":
+                    staged = tmp_path / "staged_repl.wav"
+                    staged.write_bytes(repl_bytes)
+                    os.replace(staged, wav)
+                else:
+                    wav.write_bytes(repl_bytes)
             for _, decode_path, _ in items:
                 observed_decode_paths.append(decode_path)
-                observed_modes.append(stat.S_IMODE(decode_path.lstat().st_mode))
             return super().encode_modality_batch(modality, items, pool=pool, device=device)
 
     backend = _OverwriteDuringDecodeBackend()
@@ -1680,6 +1691,7 @@ async def test_r2_large_media_above_256mib_uses_private_0600_snapshot_under_over
     await server.start()
     try:
         aclient = AsyncMediaIndexClient(sock_path)
+        # 1) Atomic rename/replace mid-decode: pinned /proc/self/fd reads the original inode.
         resp = await aclient.embed_paths([str(wav)], binary=True)
         item = resp.header["items"][0]
         assert item["status"] == "ok"
@@ -1689,10 +1701,26 @@ async def test_r2_large_media_above_256mib_uses_private_0600_snapshot_under_over
         assert np.allclose(vec, expected_orig_vec)
         assert not np.allclose(vec, expected_repl_vec)
         assert len(observed_decode_paths) == 1
-        assert observed_decode_paths[0] != wav.resolve()
-        assert observed_modes == [0o600]
-        # Temp snapshot directory is cleaned up after encoding.
-        assert not observed_decode_paths[0].exists()
+        assert str(observed_decode_paths[0]).startswith("/proc/self/fd/")
+        assert list(snap_tmp.iterdir()) == []
+
+        # 2) In-place overwrite mid-decode on a fresh uncached file: fstat ctime/mtime/size
+        #    catches it -> retries cleanly and never caches repl_vec under wav2's original sha.
+        wav2 = tmp_path / "large_clip_inplace.wav"
+        _write_wav(wav2, freq_hz=330.0, duration_s=0.18)
+        wav2_orig_sha = hashlib.sha256(wav2.read_bytes()).hexdigest()
+        assert wav2_orig_sha not in (orig_sha, repl_sha)
+        mutation_mode = "in_place"
+        mutated_once = False
+        wav = wav2  # target for in-place write in _OverwriteDuringDecodeBackend
+        resp2 = await aclient.embed_paths([str(wav2)], binary=True)
+        item2 = resp2.header["items"][0]
+        assert item2["status"] == "ok"
+        assert item2["sha256"] == repl_sha
+        vec2 = resp2.vector_for(item2)
+        assert vec2 is not None
+        assert np.allclose(vec2, expected_repl_vec)
+        assert list(snap_tmp.iterdir()) == []
     finally:
         await server.stop()
         store.close()
@@ -2099,11 +2127,11 @@ async def test_r21_embed_images_other_pool_preserves_existing_pool_file_vectors(
         sock_dir.cleanup()
 
 
-async def test_r19_v1_audio_index_uses_stable_snapshot_against_mid_decode_edit(
+async def test_r19_v1_audio_index_uses_zero_copy_fd_and_never_poisons_under_mid_decode_edit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """R19: v1 index_folders hashes & decodes audio from a private snapshot to prevent poisoning."""
+    """R19: v1 index_folders pins audio by FD (0 /tmp writes) and blocks in-place poisoning."""
     folder = tmp_path / "audio_root"
     folder.mkdir()
     clip = folder / "clip.wav"
@@ -2118,24 +2146,26 @@ async def test_r19_v1_audio_index_uses_stable_snapshot_against_mid_decode_edit(
     repl_sha = hashlib.sha256(repl_bytes).hexdigest()
     assert repl_sha != orig_sha
 
+    snap_tmp = tmp_path / "snap_tmp"
+    snap_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(snap_tmp))
+
     observed_paths: list[Path] = []
-    observed_modes: list[int] = []
-    observed_decoded_shas: list[str] = []
+    inject_in_place_race = True
 
     def _racy_extract_audio(path: Path, *args: Any, **kwargs: Any) -> Any:
-        # Simulate live file replacement between hash and decode, then restore before commit.
-        clip.write_bytes(repl_bytes)
         observed_paths.append(path)
-        observed_modes.append(stat.S_IMODE(path.lstat().st_mode))
-        observed_decoded_shas.append(hashlib.sha256(path.read_bytes()).hexdigest())
-        try:
-            return real_extract_audio_units(path, *args, **kwargs)
-        finally:
-            clip.write_bytes(orig_bytes)
-            os.utime(clip, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        if inject_in_place_race:
+            # Simulate live in-place overwrite mid-decode, then restore before commit.
+            clip.write_bytes(repl_bytes)
+            try:
+                return real_extract_audio_units(path, *args, **kwargs)
+            finally:
+                clip.write_bytes(orig_bytes)
+                os.utime(clip, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+        return real_extract_audio_units(path, *args, **kwargs)
 
     backend = StubImageBackend(dim=32)
-    # Compute reference vectors without race for orig vs repl.
     ref_store, _ref_idx, ref_srv, ref_sd, ref_sp = _make_server(tmp_path / "ref_db", backend)
     await ref_srv.start()
     try:
@@ -2158,16 +2188,22 @@ async def test_r19_v1_audio_index_uses_stable_snapshot_against_mid_decode_edit(
     await server.start()
     try:
         aclient = AsyncMediaIndexClient(sock_path)
+        # Run 1: in-place overwrite mid-decode is caught by fstat -> NOT committed (no poisoning).
         v1 = await aclient.request({"cmd": "index_folders", "roots": [str(folder)]})
         assert v1["ok"] is True
-        assert v1["indexed"] == 1
+        assert v1["indexed"] == 0
+        assert v1["failed"] == 0
         assert len(observed_paths) == 1
-        assert observed_paths[0] != clip.resolve()
-        assert observed_modes == [0o600]
-        assert observed_decoded_shas == [orig_sha]
-        assert not observed_paths[0].exists()
+        assert str(observed_paths[0]).startswith("/proc/self/fd/")
+        assert list(snap_tmp.iterdir()) == []
 
-        # V2 must return the original WAV's vector under orig_sha, never repl_wav's vector.
+        # Run 2: clean decode indexes orig_vec cleanly, zero /tmp files.
+        inject_in_place_race = False
+        v1_clean = await aclient.request({"cmd": "index_folders", "roots": [str(folder)]})
+        assert v1_clean["ok"] is True
+        assert v1_clean["indexed"] == 1
+        assert list(snap_tmp.iterdir()) == []
+
         v2 = await aclient.embed_paths([str(clip)], binary=True)
         item = v2.header["items"][0]
         assert item["status"] == "ok"
@@ -2182,10 +2218,11 @@ async def test_r19_v1_audio_index_uses_stable_snapshot_against_mid_decode_edit(
         sock_dir.cleanup()
 
 
-async def test_r20_custom_path_reading_encoders_receive_private_snapshots(
+async def test_r20_custom_path_reading_encoders_receive_pinned_fds_without_tmp_copies(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """R20: custom path-reading encoders receive 0600 snapshots for image/doc, never live paths."""
+    """R20: custom path-reading encoders receive pinned /proc/self/fd paths with 0 /tmp copies."""
     img = tmp_path / "scene.png"
     _write_png(img, (240, 20, 20))
     orig_img_bytes = img.read_bytes()
@@ -2201,15 +2238,16 @@ async def test_r20_custom_path_reading_encoders_receive_private_snapshots(
     orig_doc_sha = hashlib.sha256(orig_doc_bytes).hexdigest()
     repl_doc_bytes = b"replacement submarine trench"
 
-    live_replacements = {
-        ".png": (img, repl_img_bytes),
-        ".txt": (doc, repl_doc_bytes),
-    }
+    snap_tmp = tmp_path / "snap_tmp"
+    snap_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(snap_tmp))
+
+    live_targets = {"image": (img, repl_img_bytes), "document": (doc, repl_doc_bytes)}
 
     class _PathReadingBatchBackend(StubImageBackend):
         def __init__(self) -> None:
             super().__init__(dim=32, model_id="path-reader-batch-v1", simulate_gpu=False)
-            self.observed: list[tuple[str, Path, int]] = []
+            self.observed: list[tuple[str, Path]] = []
 
         def encode_modality_batch(
             self,
@@ -2224,11 +2262,11 @@ async def test_r20_custom_path_reading_encoders_receive_private_snapshots(
                 return None
             out: dict[str, tuple[np.ndarray, list[UnitRecord]]] = {}
             for key, decode_path, _ignored_raw in items:
-                live_target, repl_b = live_replacements[decode_path.suffix]
-                live_target.write_bytes(repl_b)
-                self.observed.append(
-                    (modality, decode_path, stat.S_IMODE(decode_path.lstat().st_mode))
-                )
+                live_target, repl_b = live_targets[modality]
+                staged = tmp_path / f"staged_{modality}.tmp"
+                staged.write_bytes(repl_b)
+                os.replace(staged, live_target)
+                self.observed.append((modality, decode_path))
                 disk_bytes = decode_path.read_bytes()
                 if modality == "image":
                     vecs, _ = self.encode_image_bytes([(key, disk_bytes)], pool=pool)
@@ -2285,27 +2323,25 @@ async def test_r20_custom_path_reading_encoders_receive_private_snapshots(
         assert by_path[str(doc)]["sha256"] == orig_doc_sha
         assert "alpine" in (by_path[str(doc)]["snippet"] or "").lower()
 
-        # Every custom encoder call received a private 0600 temp snapshot that was cleaned up.
+        # Every custom encoder call received a pinned /proc/self/fd descriptor and 0 /tmp files.
         assert len(backend.observed) == 4
         live_resolved = {img.resolve(), doc.resolve()}
-        for _mod, snap_path, mode in backend.observed:
+        for _mod, snap_path in backend.observed:
             assert snap_path not in live_resolved
-            assert snap_path.suffix in (".png", ".txt")
-            assert mode == 0o600
-            assert not snap_path.exists()
+            assert str(snap_path).startswith("/proc/self/fd/")
+        assert list(snap_tmp.iterdir()) == []
     finally:
         await server.stop()
         store.close()
         sock_dir.cleanup()
 
-    # Also verify single-item encode_modality receives a private 0600 snapshot.
+    # Also verify single-item encode_modality receives a pinned FD with zero /tmp writes.
     doc.write_bytes(orig_doc_bytes)
 
     class _PathReadingSingleBackend(StubImageBackend):
         def __init__(self) -> None:
             super().__init__(dim=32, model_id="path-reader-single-v1", simulate_gpu=False)
             self.observed_path: Path | None = None
-            self.observed_mode: int | None = None
 
         def encode_modality(
             self,
@@ -2319,9 +2355,10 @@ async def test_r20_custom_path_reading_encoders_receive_private_snapshots(
             _ = (raw_bytes, device)
             if modality != "document":
                 return None
-            doc.write_bytes(repl_doc_bytes)
+            staged = tmp_path / "staged_single.tmp"
+            staged.write_bytes(repl_doc_bytes)
+            os.replace(staged, doc)
             self.observed_path = path
-            self.observed_mode = stat.S_IMODE(path.lstat().st_mode)
             text = path.read_text(encoding="utf-8")
             vec = self.encode_texts([text], pool=pool)[0]
             return vec, [
@@ -2347,9 +2384,8 @@ async def test_r20_custom_path_reading_encoders_receive_private_snapshots(
         assert np.allclose(s_vec, s_backend.encode_texts(["original alpine meadow"])[0])
         assert s_backend.observed_path is not None
         assert s_backend.observed_path != doc.resolve()
-        assert s_backend.observed_path.suffix == ".txt"
-        assert s_backend.observed_mode == 0o600
-        assert not s_backend.observed_path.exists()
+        assert str(s_backend.observed_path).startswith("/proc/self/fd/")
+        assert list(snap_tmp.iterdir()) == []
     finally:
         await s_srv.stop()
         s_store.close()
@@ -2848,11 +2884,11 @@ async def test_r25_v2_custom_encoder_default_space_does_not_replace_v1_file_vect
         shared_store.close()
 
 
-async def test_r26_snapshot_enospc_not_cached_as_source_file_failure(
+async def test_r26_zero_tmp_writes_and_emfile_not_cached_as_source_file_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """R26: ENOSPC writing temp media snapshot fails run 1 without caching file_failures."""
+    """R26: media indexing writes zero /tmp files and does not cache transient EMFILE failures."""
     folder = tmp_path / "audio_r26"
     folder.mkdir()
     wav = folder / "valid.wav"
@@ -2861,138 +2897,49 @@ async def test_r26_snapshot_enospc_not_cached_as_source_file_failure(
     snap_tmp = tmp_path / "snap_tmp"
     snap_tmp.mkdir()
 
-    real_fdopen = os.fdopen
-    inject_enospc = True
+    real_open_regular = indexer_mod.open_regular_file_fd
+    inject_emfile = True
 
-    class _EnospcWriter:
-        def __init__(self, inner: Any) -> None:
-            self._inner = inner
-
-        def write(self, data: bytes) -> int:
-            _ = data
-            raise OSError(errno.ENOSPC, "No space left on device")
-
-        def flush(self) -> None:
-            self._inner.flush()
-
-        def close(self) -> None:
-            self._inner.close()
-
-    def _faulty_fdopen(fd: int, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-        fh = real_fdopen(fd, mode, *args, **kwargs)
-        if inject_enospc and mode == "wb":
-            return _EnospcWriter(fh)
-        return fh
+    def _faulty_open_regular(*args: Any, **kwargs: Any) -> int:
+        if inject_emfile:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return real_open_regular(*args, **kwargs)
 
     backend = StubImageBackend(dim=32)
     store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
     monkeypatch.setattr(tempfile, "tempdir", str(snap_tmp))
-    monkeypatch.setattr(os, "fdopen", _faulty_fdopen)
+    monkeypatch.setattr(indexer_mod, "open_regular_file_fd", _faulty_open_regular)
     await server.start()
     try:
         aclient = AsyncMediaIndexClient(sock_path)
         resolved_str = str(wav.resolve())
 
-        # Run 1: temp snapshot hits ENOSPC -> reported in run errors, NOT persisted in
-        # file_failures, and partial temp file/dir is cleaned up.
+        # Run 1: transient EMFILE fails run 1 without caching file_failures and writes 0 /tmp.
         run1 = await aclient.request({"cmd": "index_folders", "roots": [str(folder)]})
         assert run1["ok"] is True
         assert run1["indexed"] == 0
         assert run1["failed"] == 1
         assert run1["failed_files"] == 0
         assert resolved_str in run1["errors"]
-        assert "No space left on device" in run1["errors"][resolved_str]
+        assert "Too many open files" in run1["errors"][resolved_str]
         assert store.get_file_failure(resolved_str, backend.layout_space_id("mean")) is None
         assert list(snap_tmp.iterdir()) == []
 
-        # Run 2: disk space recovers -> valid WAV is indexed and returned by vectors.
-        inject_enospc = False
+        # Run 2: descriptors recover -> valid WAV is indexed with ZERO /tmp files written.
+        inject_emfile = False
         run2 = await aclient.request({"cmd": "index_folders", "roots": [str(folder)]})
         assert run2["ok"] is True
         assert run2["indexed"] == 1
         assert run2["skipped"] == 0
         assert run2["failed"] == 0
         assert run2["failed_files"] == 0
+        assert list(snap_tmp.iterdir()) == []
 
         vecs = await aclient.request({"cmd": "vectors"})
         assert vecs["ok"] is True
         assert resolved_str in vecs["vectors"]
         assert len(vecs["vectors"][resolved_str]) == 32
     finally:
-        await server.stop()
-        store.close()
-        sock_dir.cleanup()
-
-
-async def test_r26_snapshot_enospc_preserved_when_cleanup_raises_eio(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """R26: cleanup EIO after snapshot ENOSPC preserves _SnapshotStorageError."""
-    folder = tmp_path / "audio_r26_eio"
-    folder.mkdir()
-    wav = folder / "valid.wav"
-    _write_wav(wav, freq_hz=440.0, duration_s=0.2)
-
-    snap_tmp = tmp_path / "snap_tmp"
-    snap_tmp.mkdir()
-    real_fdopen = os.fdopen
-    real_cleanup = tempfile.TemporaryDirectory.cleanup
-    inject_faults = True
-
-    class _EnospcWriter:
-        def __init__(self, inner: Any) -> None:
-            self._inner = inner
-
-        def write(self, data: bytes) -> int:
-            _ = data
-            raise OSError(errno.ENOSPC, "No space left on device")
-
-        def flush(self) -> None:
-            self._inner.flush()
-
-        def close(self) -> None:
-            self._inner.close()
-
-    def _faulty_fdopen(fd: int, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-        fh = real_fdopen(fd, mode, *args, **kwargs)
-        if inject_faults and mode == "wb":
-            return _EnospcWriter(fh)
-        return fh
-
-    def _faulty_cleanup(self: tempfile.TemporaryDirectory[str]) -> None:
-        if inject_faults and Path(self.name).parent == snap_tmp:
-            raise OSError(errno.EIO, "Input/output error during cleanup")
-        real_cleanup(self)
-
-    backend = StubImageBackend(dim=32)
-    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
-    monkeypatch.setattr(tempfile, "tempdir", str(snap_tmp))
-    monkeypatch.setattr(os, "fdopen", _faulty_fdopen)
-    monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", _faulty_cleanup)
-    await server.start()
-    try:
-        aclient = AsyncMediaIndexClient(sock_path)
-        resolved_str = str(wav.resolve())
-        with caplog.at_level(logging.WARNING, logger="media_index.indexer"):
-            run1 = await aclient.request({"cmd": "index_folders", "roots": [str(folder)]})
-        assert run1["ok"] is True
-        assert run1["indexed"] == 0
-        assert run1["failed"] == 1
-        assert run1["failed_files"] == 0
-        assert "No space left on device" in run1["errors"][resolved_str]
-        assert store.get_file_failure(resolved_str, backend.layout_space_id("mean")) is None
-        assert any("Input/output error during cleanup" in rec.message for rec in caplog.records)
-
-        inject_faults = False
-        run2 = await aclient.request({"cmd": "index_folders", "roots": [str(folder)]})
-        assert run2["ok"] is True
-        assert run2["indexed"] == 1
-        assert run2["skipped"] == 0
-        assert run2["failed"] == 0
-    finally:
-        inject_faults = False
         await server.stop()
         store.close()
         sock_dir.cleanup()

@@ -526,11 +526,31 @@ class TransformersLayoutBackend:
             self._cpu_model = None
             gc.collect()
 
+    def _pin_inputs_if_gpu_resident(self, raw_inputs: dict[str, Any]) -> dict[str, Any]:
+        """Pin CPU tensors only when CUDA is already resident (never initializes CUDA on CPU)."""
+        if not self._gpu_resident:
+            return raw_inputs
+        pinned: dict[str, Any] = {}
+        for key, value in raw_inputs.items():
+            pin_fn = getattr(value, "pin_memory", None)
+            if callable(pin_fn) and getattr(getattr(value, "device", None), "type", None) == "cpu":
+                try:
+                    pinned[key] = pin_fn()
+                except Exception:
+                    pinned[key] = value
+            else:
+                pinned[key] = value
+        return pinned
+
     def _move_inputs(self, inputs: Mapping[str, Any], target_device: Any) -> dict[str, Any]:
+        is_cuda = getattr(target_device, "type", None) == "cuda"
         moved: dict[str, Any] = {}
         for key, value in inputs.items():
             if hasattr(value, "to"):
-                moved[key] = value.to(target_device)
+                if is_cuda and getattr(value, "is_pinned", None) and value.is_pinned():
+                    moved[key] = value.to(target_device, non_blocking=True)
+                else:
+                    moved[key] = value.to(target_device)
             else:
                 moved[key] = value
         return moved
@@ -788,7 +808,7 @@ class TransformersLayoutBackend:
                 imgs,
                 already_resized=(self._family == "qwen3_vl"),
             )
-            prepared_chunks.append((keys, raw_inputs))
+            prepared_chunks.append((keys, self._pin_inputs_if_gpu_resident(raw_inputs)))
         return PreparedImageBatch(pool=pool, chunks=tuple(prepared_chunks), errors=errors)
 
     def encode_prepared_images(
@@ -915,20 +935,13 @@ class TransformersLayoutBackend:
         """Whether :meth:`encode_video_frames` embeds a frame sequence as one video input."""
         return self._family == "qwen3_vl"
 
-    def encode_video_frames(
+    def prepare_video_frames(
         self,
         frames: Sequence[Image.Image],
         *,
         duration_sec: float,
-        device: DeviceUsed = "cpu",
-    ) -> np.ndarray:
-        """Embed pre-sampled, evenly spaced frames as one Qwen3-VL video input.
-
-        Every frame is kept (``do_sample_frames=False``) and the real timing goes into the
-        video metadata, so the prompt carries correct timestamps; without it the processor
-        assumes 24 fps and drops frames.
-        """
-        self._validate_pool_and_device("mean", device)
+    ) -> dict[str, Any]:
+        """Run CPU processor preparation for one Qwen3-VL video segment without GPU lock."""
         if not self.supports_native_video:
             raise ProtocolError(
                 "unsupported_modality",
@@ -937,7 +950,7 @@ class TransformersLayoutBackend:
         if not frames:
             raise ValueError("encode_video_frames needs at least one frame")
         processor = self._get_processor()
-        rgb = [f.convert("RGB") for f in frames]
+        rgb = [f if f.mode == "RGB" else f.convert("RGB") for f in frames]
         if len(rgb) == 1:
             # The processor groups frames in temporal pairs and rejects a lone frame.
             rgb = rgb * 2
@@ -966,14 +979,42 @@ class TransformersLayoutBackend:
                 padding=True,
                 return_tensors="pt",
             )
+        return self._pin_inputs_if_gpu_resident(raw)
+
+    def encode_prepared_video_frames(
+        self,
+        prepared: Mapping[str, Any],
+        *,
+        device: DeviceUsed = "cpu",
+    ) -> np.ndarray:
+        """Run the device forward pass on pre-prepared Qwen3-VL video tensors."""
+        self._validate_pool_and_device("mean", device)
+        if not self.supports_native_video:
+            raise ProtocolError(
+                "unsupported_modality",
+                f"Layout backend {self._model_id!r} has no native video input.",
+            )
         with self._use_model(device) as (model, target_device):
-            inputs = self._move_inputs(raw, target_device)
-            with self._torch.inference_mode():
-                outputs = model(**inputs)
-                feats = self._pool_last_token(outputs.last_hidden_state, inputs["attention_mask"])
-                arr = feats.detach().to(device="cpu", dtype=self._torch.float32).numpy()
-        out: np.ndarray = _l2_normalize_rows(arr)[0]
-        return out
+            out = self._forward_qwen3_vl_inputs(model, prepared, target_device=target_device)
+        vec: np.ndarray = out[0]
+        return vec
+
+    def encode_video_frames(
+        self,
+        frames: Sequence[Image.Image],
+        *,
+        duration_sec: float,
+        device: DeviceUsed = "cpu",
+    ) -> np.ndarray:
+        """Embed pre-sampled, evenly spaced frames as one Qwen3-VL video input.
+
+        Every frame is kept (``do_sample_frames=False``) and the real timing goes into the
+        video metadata, so the prompt carries correct timestamps; without it the processor
+        assumes 24 fps and drops frames.
+        """
+        self._validate_pool_and_device("mean", device)
+        raw = self.prepare_video_frames(frames, duration_sec=duration_sec)
+        return self.encode_prepared_video_frames(raw, device=device)
 
     def score_texts_against_vectors(
         self,

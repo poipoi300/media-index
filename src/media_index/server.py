@@ -463,7 +463,8 @@ class MediaIndexServer:
             return await self.indexer.status()
 
         if cmd == "resume":
-            return await self.indexer.resume()
+            wait_resume = validate_bool(req.get("wait", MISSING), "wait", default=True)
+            return await self.indexer.resume(wait=wait_resume)
 
         if cmd == "add_root":
             root = req.get("root")
@@ -572,15 +573,18 @@ class MediaIndexServer:
                 if raw_roots is MISSING or raw_roots is None
                 else validate_str_list(raw_roots, "roots")
             )
+            since = validate_optional_finite_float(req.get("since", MISSING), "since")
+            if since is not None and since < 0.0:
+                raise ProtocolError("invalid_request", "Field 'since' must be >= 0")
             binary = validate_bool(req.get("binary", MISSING), "binary", default=False)
             if binary:
                 raw_pool = req.get("pool", MISSING)
                 bin_pool: PoolMode | None = (
                     None if raw_pool is MISSING or raw_pool is None else validate_pool(raw_pool)
                 )
-                return self.indexer.vectors_binary(roots=vec_roots, pool=bin_pool)
+                return self.indexer.vectors_binary(roots=vec_roots, pool=bin_pool, since=since)
             pool = validate_pool(req.get("pool", MISSING))
-            return self.indexer.vectors(roots=vec_roots, pool=pool)
+            return self.indexer.vectors(roots=vec_roots, pool=pool, since=since)
 
         if cmd == "embed_paths":
             paths = validate_str_list(req.get("paths", MISSING), "paths", allow_empty=True)

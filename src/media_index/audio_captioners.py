@@ -11,6 +11,7 @@ from __future__ import annotations
 import gc
 import threading
 from collections.abc import Iterable, Mapping
+from itertools import batched
 from typing import Any
 
 import numpy as np
@@ -209,3 +210,44 @@ class ParaSpeechClapCaptioner:
         if samples_16k.size < TARGET_SAMPLE_RATE // 10:
             return ""
         return render_clap_caption(self.scores(samples_16k, device=device))
+
+    def caption_batch(
+        self,
+        chunks: list[np.ndarray],
+        sample_rate: int,
+        *,
+        device: DeviceUsed = "cpu",
+    ) -> list[str]:
+        """Score and render captions for multiple audio windows in one GPU/CPU forward pass."""
+        import torch
+
+        if sample_rate != TARGET_SAMPLE_RATE:
+            raise ValueError(f"expected {TARGET_SAMPLE_RATE} Hz samples, got {sample_rate}")
+        min_len = TARGET_SAMPLE_RATE // 10
+        out = [""] * len(chunks)
+        valid_idx = [i for i, ch in enumerate(chunks) if ch.size >= min_len]
+        if not valid_idx:
+            return out
+        target = "cuda" if device == "gpu" else "cpu"
+        with self._locks[device]:
+            st = self._state(device)
+            # Group windows by exact sample length (all full 30 s windows share length) to avoid
+            # padding artifacts on trailing partial windows.
+            groups: dict[int, list[int]] = {}
+            for i in valid_idx:
+                groups.setdefault(int(chunks[i].size), []).append(i)
+            for indices in groups.values():
+                for chunk_indices in batched(indices, 8):
+                    batch_arrays = [chunks[i] for i in chunk_indices]
+                    feats = st.fe(
+                        batch_arrays,
+                        sampling_rate=TARGET_SAMPLE_RATE,
+                        return_tensors="pt",
+                        padding="do_not_pad",
+                    ).input_values.to(target)
+                    with torch.inference_mode():
+                        embs = st.model.get_audio_embedding(feats, normalize=True)
+                        sims = (embs @ st.text_emb.T).detach().cpu().tolist()
+                    for idx, row in zip(chunk_indices, sims, strict=True):
+                        out[idx] = render_clap_caption(dict(zip(st.keys, row, strict=True)))
+        return out
