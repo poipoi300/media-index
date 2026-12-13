@@ -26,7 +26,11 @@ from typing import Any
 
 import numpy as np
 
-from media_index.backend import EmbeddingBackend, StubImageBackend
+from media_index.backend import (
+    DOCUMENT_TEXT_INSTRUCTION,
+    EmbeddingBackend,
+    StubImageBackend,
+)
 from media_index.multimodal_backends import (
     MODEL_CANDIDATES,
     MultiVectorStubBackend,
@@ -234,7 +238,9 @@ def evaluate_backend_on_dataset(
             mv_index.add(item.item_id, rec)
     else:
         texts = [it.text or it.path for it in items]
-        sv_matrix = l2_normalize_rows(backend.encode_texts(texts, device="cpu"))
+        sv_matrix = l2_normalize_rows(
+            backend.encode_texts(texts, device="cpu", instruction=DOCUMENT_TEXT_INSTRUCTION)
+        )
 
     elapsed = max(1e-6, time.perf_counter() - t0)
     throughput = len(items) / elapsed

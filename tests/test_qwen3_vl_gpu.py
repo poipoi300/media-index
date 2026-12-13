@@ -38,6 +38,7 @@ from bakeoff_encoders import (  # type: ignore[import-not-found]  # noqa: E402
     load_input,
 )
 
+from media_index.backend import DOCUMENT_TEXT_INSTRUCTION  # noqa: E402
 from media_index.transformers_backend import TransformersLayoutBackend  # noqa: E402
 
 MODEL_ID = "Qwen/Qwen3-VL-Embedding-2B"
@@ -91,9 +92,13 @@ def test_production_texts_and_queries_match_bakeoff(
 ) -> None:
     ref, prod = encoders
     texts = [load_input(it) for it in _items("text", 4)]
-    _assert_close(prod.encode_texts(texts, device="gpu"), np.stack(ref.encode_chunk("text", texts)))
+    # The reference encoder uses one instruction for everything; production queries default to
+    # a retrieval instruction, so pin the shared one to compare the two pipelines.
+    got = prod.encode_texts(texts, device="gpu", instruction=DOCUMENT_TEXT_INSTRUCTION)
+    _assert_close(got, np.stack(ref.encode_chunk("text", texts)))
     queries = ["a dog running on a beach", "quarterly revenue table", "a man cooking pasta"]
-    _assert_close(prod.encode_texts(queries, device="gpu"), np.stack(ref.encode_queries(queries)))
+    got = prod.encode_texts(queries, device="gpu", instruction=DOCUMENT_TEXT_INSTRUCTION)
+    _assert_close(got, np.stack(ref.encode_queries(queries)))
 
 
 def test_production_native_video_matches_bakeoff(

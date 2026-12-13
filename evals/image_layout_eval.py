@@ -936,7 +936,7 @@ def _profile_transformers_stages(
             if backend.family == "qwen3_vl":
                 raw_inputs = backend._prepare_qwen3_vl_inputs(processor, images=chunk)
             else:
-                raw_inputs = backend._prepare_siglip_images(processor, chunk)
+                raw_inputs = backend._prepare_pixel_images(processor, chunk)
             preprocess_ms += (time.perf_counter() - t1) * 1000.0
 
             if sync_gpu:

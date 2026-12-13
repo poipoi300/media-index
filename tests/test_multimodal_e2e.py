@@ -44,9 +44,10 @@ class TrackingStubBackend(StubImageBackend):
         *,
         pool: PoolMode = "mean",
         device: DeviceUsed = "cpu",
+        instruction: str | None = None,
     ) -> np.ndarray:
         self.text_encode_calls += 1
-        return super().encode_texts(texts, pool=pool, device=device)
+        return super().encode_texts(texts, pool=pool, device=device, instruction=instruction)
 
     def encode_image_bytes(
         self,
