@@ -141,6 +141,25 @@ def _prepare_binary_buffers(
     return buffers, raw_total
 
 
+def _catalog_payload(
+    paths: Sequence[str] | None, roots: Sequence[str] | None, weights: Mapping[str, float] | None
+) -> dict[str, Any]:
+    return {
+        "paths": list(paths) if paths is not None else None,
+        "roots": list(roots) if roots is not None else None,
+        "space_weights": dict(weights) if weights is not None else None,
+    }
+
+
+def _select_space(
+    payload: dict[str, Any], layout_space_id: str | None, space_weights: Mapping[str, float] | None
+) -> None:
+    if layout_space_id is not None:
+        payload["layout_space_id"] = layout_space_id
+    if space_weights is not None:
+        payload["space_weights"] = dict(space_weights)
+
+
 def _build_embed_paths_payload(
     paths: Sequence[str],
     *,
@@ -168,6 +187,7 @@ def _build_score_paths_payload(
     paths: Sequence[str],
     queries: str | Sequence[str],
     *,
+    instruction: str | None,
     device: DeviceRequest,
     pool: PoolMode | None,
     known_digests: Mapping[str, str] | None,
@@ -179,6 +199,8 @@ def _build_score_paths_payload(
         "device": device,
         "persist": persist,
     }
+    if instruction is not None:
+        payload["instruction"] = instruction
     if isinstance(queries, str):
         payload["query"] = queries
     else:
@@ -195,6 +217,7 @@ def _build_search_paths_payload(
     query: str,
     *,
     top_k: int,
+    mode: SearchMode,
     min_score: float | None,
     device: DeviceRequest,
     pool: PoolMode | None,
@@ -206,6 +229,7 @@ def _build_search_paths_payload(
         "paths": list(paths),
         "query": query,
         "top_k": top_k,
+        "mode": mode,
         "device": device,
         "persist": persist,
     }
@@ -332,6 +356,58 @@ class MediaIndexClient:
 
         return BinaryVectorResponse(header=resp, streams=streams_out)
 
+    def list_spaces(self, roots: Sequence[str] | None = None) -> dict[str, Any]:
+        """List stored spaces, dimensions, file counts and text support."""
+        return self.request(
+            {"cmd": "list_spaces", "roots": list(roots) if roots is not None else None}
+        )
+
+    def project_manifold(
+        self,
+        paths: Sequence[str] | None = None,
+        *,
+        roots: Sequence[str] | None = None,
+        space_weights: Mapping[str, float] | None = None,
+        method: str = "tsne_3d",
+        params: Mapping[str, Any] | None = None,
+        device: DeviceRequest = "auto",
+        force_refit: bool = False,
+    ) -> dict[str, Any]:
+        """Fit or reuse a three-dimensional layout for the selected catalog."""
+        return self.request(
+            {
+                "cmd": "project_manifold",
+                **_catalog_payload(paths, roots, space_weights),
+                "method": method,
+                "params": dict(params) if params is not None else None,
+                "device": device,
+                "force_refit": force_refit,
+            }
+        )
+
+    def exemplar_axis(
+        self,
+        positive_paths: Sequence[str],
+        negative_paths: Sequence[str],
+        *,
+        paths: Sequence[str] | None = None,
+        roots: Sequence[str] | None = None,
+        space_weights: Mapping[str, float] | None = None,
+        solver: str = "ridge",
+        ridge_lambda: float = 0.08,
+    ) -> dict[str, Any]:
+        """Score a catalog along the direction defined by two sets of examples."""
+        return self.request(
+            {
+                "cmd": "exemplar_axis",
+                **_catalog_payload(paths, roots, space_weights),
+                "positive_paths": list(positive_paths),
+                "negative_paths": list(negative_paths),
+                "solver": solver,
+                "ridge_lambda": ridge_lambda,
+            }
+        )
+
     def hello(
         self,
         *,
@@ -358,6 +434,8 @@ class MediaIndexClient:
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
         known_digests: Mapping[str, str] | None = None,
+        layout_space_id: str | None = None,
+        space_weights: Mapping[str, float] | None = None,
         binary: Literal[True],
     ) -> BinaryVectorResponse: ...
 
@@ -370,6 +448,8 @@ class MediaIndexClient:
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
         known_digests: Mapping[str, str] | None = None,
+        layout_space_id: str | None = None,
+        space_weights: Mapping[str, float] | None = None,
         binary: Literal[False] = False,
     ) -> dict[str, Any]: ...
 
@@ -381,6 +461,8 @@ class MediaIndexClient:
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
         known_digests: Mapping[str, str] | None = None,
+        layout_space_id: str | None = None,
+        space_weights: Mapping[str, float] | None = None,
         binary: bool = False,
     ) -> dict[str, Any] | BinaryVectorResponse:
         """Embed mixed-modality paths with SHA-256 change detection and optional binary output."""
@@ -392,6 +474,7 @@ class MediaIndexClient:
             known_digests=known_digests,
             binary=binary,
         )
+        _select_space(payload, layout_space_id, space_weights)
         if binary:
             return self.request_binary(payload)
         return self.request(payload)
@@ -400,10 +483,16 @@ class MediaIndexClient:
         self,
         roots: Sequence[str] | None = None,
         *,
+        layout_space_id: str | None = None,
+        space_weights: Mapping[str, float] | None = None,
         pool: PoolMode = "mean",
+        since: float | None = None,
     ) -> BinaryVectorResponse:
         """Fetch permanently indexed vectors using v2 binary float32 streaming."""
         payload: dict[str, Any] = {"cmd": "vectors", "pool": pool, "binary": True}
+        _select_space(payload, layout_space_id, space_weights)
+        if since is not None:
+            payload["since"] = since
         if roots is not None:
             payload["roots"] = list(roots)
         return self.request_binary(payload)
@@ -413,6 +502,7 @@ class MediaIndexClient:
         paths: Sequence[str],
         queries: str | Sequence[str],
         *,
+        instruction: str | None = None,
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
         known_digests: Mapping[str, str] | None = None,
@@ -423,6 +513,7 @@ class MediaIndexClient:
             _build_score_paths_payload(
                 paths,
                 queries,
+                instruction=instruction,
                 device=device,
                 pool=pool,
                 known_digests=known_digests,
@@ -436,6 +527,7 @@ class MediaIndexClient:
         query: str,
         *,
         top_k: int = 50,
+        mode: SearchMode = "hybrid",
         min_score: float | None = None,
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
@@ -448,6 +540,7 @@ class MediaIndexClient:
                 paths,
                 query,
                 top_k=top_k,
+                mode=mode,
                 min_score=min_score,
                 device=device,
                 pool=pool,
@@ -523,9 +616,15 @@ class MediaIndexClient:
         self,
         roots: Sequence[str] | None = None,
         *,
+        layout_space_id: str | None = None,
+        space_weights: Mapping[str, float] | None = None,
+        since: float | None = None,
         pool: PoolMode = "mean",
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {"cmd": "vectors", "pool": pool}
+        _select_space(payload, layout_space_id, space_weights)
+        if since is not None:
+            payload["since"] = since
         if roots is not None:
             payload["roots"] = list(roots)
         return self.request(payload)
@@ -552,11 +651,18 @@ class MediaIndexClient:
         self,
         texts: Sequence[str],
         *,
+        instruction: str | None = None,
         pool: PoolMode = "mean",
         device: DeviceRequest = "auto",
     ) -> dict[str, Any]:
         return self.request(
-            {"cmd": "embed_text", "texts": list(texts), "pool": pool, "device": device}
+            {
+                "cmd": "embed_text",
+                "texts": list(texts),
+                "pool": pool,
+                "device": device,
+                "instruction": instruction,
+            }
         )
 
     def score_texts(
@@ -726,6 +832,93 @@ class AsyncMediaIndexClient:
             await writer.wait_closed()
         return BinaryVectorResponse(header=resp, streams=streams_out)
 
+    async def list_spaces(self, roots: Sequence[str] | None = None) -> dict[str, Any]:
+        """List stored spaces, dimensions, file counts and text support."""
+        return await self.request(
+            {"cmd": "list_spaces", "roots": list(roots) if roots is not None else None}
+        )
+
+    async def project_manifold(
+        self,
+        paths: Sequence[str] | None = None,
+        *,
+        roots: Sequence[str] | None = None,
+        space_weights: Mapping[str, float] | None = None,
+        method: str = "tsne_3d",
+        params: Mapping[str, Any] | None = None,
+        device: DeviceRequest = "auto",
+        force_refit: bool = False,
+    ) -> dict[str, Any]:
+        """Fit or reuse a three-dimensional layout for the selected catalog."""
+        return await self.request(
+            {
+                "cmd": "project_manifold",
+                **_catalog_payload(paths, roots, space_weights),
+                "method": method,
+                "params": dict(params) if params is not None else None,
+                "device": device,
+                "force_refit": force_refit,
+            }
+        )
+
+    async def exemplar_axis(
+        self,
+        positive_paths: Sequence[str],
+        negative_paths: Sequence[str],
+        *,
+        paths: Sequence[str] | None = None,
+        roots: Sequence[str] | None = None,
+        space_weights: Mapping[str, float] | None = None,
+        solver: str = "ridge",
+        ridge_lambda: float = 0.08,
+    ) -> dict[str, Any]:
+        """Score a catalog along the direction defined by two sets of examples."""
+        return await self.request(
+            {
+                "cmd": "exemplar_axis",
+                **_catalog_payload(paths, roots, space_weights),
+                "positive_paths": list(positive_paths),
+                "negative_paths": list(negative_paths),
+                "solver": solver,
+                "ridge_lambda": ridge_lambda,
+            }
+        )
+
+    async def vectors(
+        self,
+        roots: Sequence[str] | None = None,
+        *,
+        layout_space_id: str | None = None,
+        space_weights: Mapping[str, float] | None = None,
+        since: float | None = None,
+        pool: PoolMode = "mean",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"cmd": "vectors", "pool": pool}
+        _select_space(payload, layout_space_id, space_weights)
+        if since is not None:
+            payload["since"] = since
+        if roots is not None:
+            payload["roots"] = list(roots)
+        return await self.request(payload)
+
+    async def embed_text(
+        self,
+        texts: Sequence[str],
+        *,
+        instruction: str | None = None,
+        pool: PoolMode = "mean",
+        device: DeviceRequest = "auto",
+    ) -> dict[str, Any]:
+        return await self.request(
+            {
+                "cmd": "embed_text",
+                "texts": list(texts),
+                "pool": pool,
+                "device": device,
+                "instruction": instruction,
+            }
+        )
+
     async def hello(
         self,
         *,
@@ -752,6 +945,8 @@ class AsyncMediaIndexClient:
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
         known_digests: Mapping[str, str] | None = None,
+        layout_space_id: str | None = None,
+        space_weights: Mapping[str, float] | None = None,
         binary: Literal[True],
     ) -> BinaryVectorResponse: ...
 
@@ -764,6 +959,8 @@ class AsyncMediaIndexClient:
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
         known_digests: Mapping[str, str] | None = None,
+        layout_space_id: str | None = None,
+        space_weights: Mapping[str, float] | None = None,
         binary: Literal[False] = False,
     ) -> dict[str, Any]: ...
 
@@ -775,6 +972,8 @@ class AsyncMediaIndexClient:
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
         known_digests: Mapping[str, str] | None = None,
+        layout_space_id: str | None = None,
+        space_weights: Mapping[str, float] | None = None,
         binary: bool = False,
     ) -> dict[str, Any] | BinaryVectorResponse:
         """Embed mixed-modality paths with SHA-256 change detection and optional binary output."""
@@ -786,6 +985,7 @@ class AsyncMediaIndexClient:
             known_digests=known_digests,
             binary=binary,
         )
+        _select_space(payload, layout_space_id, space_weights)
         if binary:
             return await self.request_binary(payload)
         return await self.request(payload)
@@ -794,10 +994,16 @@ class AsyncMediaIndexClient:
         self,
         roots: Sequence[str] | None = None,
         *,
+        layout_space_id: str | None = None,
+        space_weights: Mapping[str, float] | None = None,
         pool: PoolMode = "mean",
+        since: float | None = None,
     ) -> BinaryVectorResponse:
         """Fetch permanently indexed vectors using v2 binary float32 streaming."""
         payload: dict[str, Any] = {"cmd": "vectors", "pool": pool, "binary": True}
+        _select_space(payload, layout_space_id, space_weights)
+        if since is not None:
+            payload["since"] = since
         if roots is not None:
             payload["roots"] = list(roots)
         return await self.request_binary(payload)
@@ -807,6 +1013,7 @@ class AsyncMediaIndexClient:
         paths: Sequence[str],
         queries: str | Sequence[str],
         *,
+        instruction: str | None = None,
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
         known_digests: Mapping[str, str] | None = None,
@@ -817,6 +1024,7 @@ class AsyncMediaIndexClient:
             _build_score_paths_payload(
                 paths,
                 queries,
+                instruction=instruction,
                 device=device,
                 pool=pool,
                 known_digests=known_digests,
@@ -830,6 +1038,7 @@ class AsyncMediaIndexClient:
         query: str,
         *,
         top_k: int = 50,
+        mode: SearchMode = "hybrid",
         min_score: float | None = None,
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
@@ -842,6 +1051,7 @@ class AsyncMediaIndexClient:
                 paths,
                 query,
                 top_k=top_k,
+                mode=mode,
                 min_score=min_score,
                 device=device,
                 pool=pool,
