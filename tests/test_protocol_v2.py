@@ -2897,7 +2897,7 @@ async def test_r26_zero_tmp_writes_and_emfile_not_cached_as_source_file_failure(
     snap_tmp = tmp_path / "snap_tmp"
     snap_tmp.mkdir()
 
-    real_open_regular = indexer_mod.open_regular_file_fd
+    real_open_regular = open_regular_file_fd
     inject_emfile = True
 
     def _faulty_open_regular(*args: Any, **kwargs: Any) -> int:

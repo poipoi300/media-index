@@ -1277,12 +1277,12 @@ async def test_zero_tmp_usage_incremental_vectors_cursor_and_by_kind_eta(
         supports_gpu=False,
     )
     fake_now = [100.0]
-    from media_index.audio import AudioPipelineOptions
+    from media_index.audio import AsrResult, AudioPipelineOptions
 
     class _NoopAsr:
-        def transcribe(self, samples: np.ndarray, sample_rate: int, *, device: DeviceUsed = "cpu"):
-            from media_index.audio import AsrResult
-
+        def transcribe(
+            self, samples_16k: np.ndarray, sample_rate: int = 16000, *, device: DeviceUsed = "cpu"
+        ) -> AsrResult:
             return AsrResult(text="", words=(), language="en")
 
     class _NoopCaptioner:
@@ -1588,8 +1588,10 @@ async def test_bad_video_value_error_records_failure_without_aborting_run(tmp_pa
             )
 
     class _NoopAsr:
-        def transcribe(self, samples: np.ndarray, sample_rate: int, *, device: DeviceUsed = "cpu"):
-            _ = (samples, sample_rate, device)
+        def transcribe(
+            self, samples_16k: np.ndarray, sample_rate: int = 16000, *, device: DeviceUsed = "cpu"
+        ) -> AsrResult:
+            _ = (samples_16k, sample_rate, device)
             return AsrResult(text="", words=(), language="en")
 
     class _NoopCap:
