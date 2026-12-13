@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
+import inspect
 import io
 import json
 import logging
@@ -27,6 +28,7 @@ from typing import Any, Literal
 import numpy as np
 from PIL import Image
 
+from media_index import backend as backend_module
 from media_index.audio import (
     AudioPipelineOptions,
     DeterministicAcousticCaptioner,
@@ -52,6 +54,15 @@ from media_index.documents import (
     extract_image_ocr_unit,
 )
 from media_index.gpu_manager import GpuResourceManager
+from media_index.manifold import (
+    MAX_DENSE_GPU,
+    compute_exemplar_axis,
+    mix_id,
+    mix_space_vectors,
+    project_manifold,
+    projection_params,
+    validate_weights,
+)
 from media_index.multivector import (
     MultiVectorRecord,
     ThreeStageMultiVectorIndex,
@@ -84,6 +95,7 @@ from media_index.store import (
     ThroughputRateDelta,
     UnitRecord,
     UnitVectorRow,
+    VectorRow,
     classify_file_kind,
     is_skipped_dir,
     is_supported_image,
@@ -2036,6 +2048,13 @@ def _lexical_match_and_snippet(
     return 0.0, (body[:220].strip() or None)
 
 
+def _components(rows: Sequence[VectorRow]) -> dict[str, dict[str, np.ndarray]]:
+    result: dict[str, dict[str, np.ndarray]] = {}
+    for row in rows:
+        result.setdefault(row.layout_space_id, {})[row.path] = row.vector
+    return result
+
+
 class MediaIndexer:
     """Coordinates incremental multimodal indexing, ad-hoc embedding, and hybrid search."""
 
@@ -2050,6 +2069,7 @@ class MediaIndexer:
         audio_options: AudioPipelineOptions | None = None,
     ) -> None:
         self.store = store
+        self._layout_lock = asyncio.Lock()
         self.backend = backend
         self.gpu = gpu
         self.default_pool: PoolMode = default_pool
@@ -2935,7 +2955,7 @@ class MediaIndexer:
             )
             texts = [u.text or safe_name for u in extracted]
             text_vecs = await _run_in_thread_shielded(
-                self.backend.encode_texts, texts, pool=use_pool, device=device_used
+                self._encode_documents, texts, pool=use_pool, device=device_used
             )
             page_img_items = [
                 (f"{path_str}#page={u.page}", u.page_image_bytes)
@@ -3009,7 +3029,7 @@ class MediaIndexer:
                 if strict_decode:
                     raise ValueError(f"Failed to decode audio file: {path.name}")
                 fallback_mat = await _run_in_thread_shielded(
-                    self.backend.encode_texts, [safe_name], pool=use_pool, device=device_used
+                    self._encode_documents, [safe_name], pool=use_pool, device=device_used
                 )
                 return _NonImageBuildResult(
                     vector=fallback_mat[0],
@@ -3029,7 +3049,7 @@ class MediaIndexer:
                 )
             docs = [au.document or safe_name for au in audio_units]
             doc_vecs = await _run_in_thread_shielded(
-                self.backend.encode_texts, docs, pool=use_pool, device=device_used
+                self._encode_documents, docs, pool=use_pool, device=device_used
             )
             unit_records = []
             for idx, au in enumerate(audio_units):
@@ -3166,7 +3186,7 @@ class MediaIndexer:
             if audio_units:
                 docs = [au.document or safe_name for au in audio_units]
                 doc_vecs = await _run_in_thread_shielded(
-                    self.backend.encode_texts, docs, pool=use_pool, device=device_used
+                    self._encode_documents, docs, pool=use_pool, device=device_used
                 )
                 for idx, au in enumerate(audio_units):
                     pooled_inputs.append(doc_vecs[idx])
@@ -3196,7 +3216,7 @@ class MediaIndexer:
                 if strict_decode:
                     raise ValueError(f"Failed to decode video file: {path.name}")
                 fallback_mat = await _run_in_thread_shielded(
-                    self.backend.encode_texts, [safe_name], pool=use_pool, device=device_used
+                    self._encode_documents, [safe_name], pool=use_pool, device=device_used
                 )
                 pooled_inputs.append(fallback_mat[0])
                 unit_records.append(
@@ -4971,12 +4991,236 @@ class MediaIndexer:
             "errors": errors_out,
         }
 
+    def _instruction_kwargs(self, instruction: str | None) -> dict[str, Any]:
+        if instruction is not None:
+            try:
+                inspect.signature(self.backend.encode_texts).bind(
+                    [], pool=self.default_pool, device="cpu", instruction=instruction
+                )
+            except (ValueError, TypeError):
+                return {}
+            return {"instruction": instruction}
+        return {}
+
+    def _encode_documents(
+        self, texts: Sequence[str], *, pool: PoolMode, device: DeviceUsed
+    ) -> np.ndarray:
+        # Preserve stored vectors when the default query prompt changes.
+        prompt = getattr(backend_module, "DOCUMENT_TEXT_INSTRUCTION", "Represent the user's input.")
+        return self.backend.encode_texts(
+            texts, pool=pool, device=device, **self._instruction_kwargs(prompt)
+        )
+
+    def _score_queries(
+        self,
+        vectors: dict[str, np.ndarray],
+        queries: Sequence[str],
+        *,
+        pool: PoolMode,
+        device: DeviceUsed,
+        instruction: str | None,
+    ) -> tuple[str, dict[str, list[float]]]:
+        kwargs = self._instruction_kwargs(instruction)
+        if not kwargs:
+            return self.backend.score_texts_against_vectors(
+                vectors, queries, pool=pool, device=device
+            )
+        texts = self.backend.encode_texts(queries, pool=pool, device=device, **kwargs)
+        return "cosine", {
+            key: [round(float(v), 6) for v in np.clip((texts @ x + 1) * 0.5, 0, 1)]
+            for key, x in vectors.items()
+        }
+
+    def list_spaces(self, roots: Sequence[str] | None = None) -> dict[str, Any]:
+        """List stored spaces, dimensions, file counts and text support."""
+        active = self.backend.layout_space_id(self.default_pool)
+        spaces = []
+        for sid, dim, count in self.store.list_layout_spaces(roots):
+            name = re.sub("[-_]", "", sid.casefold())
+            supports = not any(marker in name for marker in ("dinov2", "wdeva02", "wdtagger"))
+            if sid == active:
+                supports = getattr(self.backend, "supports_text", supports)
+            spaces.append({"space_id": sid, "dim": dim, "count": count, "supports_text": supports})
+        return {"spaces": spaces}
+
+    def _layout_weights(self, weights: dict[str, float] | None) -> dict[str, float]:
+        return (
+            validate_weights(weights)
+            if weights is not None
+            else {self.backend.layout_space_id(self.default_pool): 1.0}
+        )
+
+    def _catalog(
+        self, paths: Sequence[str] | None, roots: Sequence[str] | None, weights: dict[str, float]
+    ) -> tuple[dict[str, float], np.ndarray]:
+        rows = self.store.load_vectors(layout_space_id=list(weights), paths=paths, roots=roots)
+        _, vectors = mix_space_vectors(_components(rows), weights)
+        if not vectors:
+            raise ProtocolError("invalid_request", "No common indexed paths for these spaces")
+        stamps = dict.fromkeys(vectors, 0.0)
+        for row in rows:
+            if row.path in stamps:
+                stamps[row.path] = max(stamps[row.path], row.updated_at)
+        return stamps, np.stack(list(vectors.values()))
+
+    async def project_manifold(
+        self,
+        *,
+        paths: Sequence[str] | None = None,
+        roots: Sequence[str] | None = None,
+        space_weights: dict[str, float] | None = None,
+        method: str = "tsne_3d",
+        params: dict[str, Any] | None = None,
+        device: DeviceRequest = "auto",
+        force_refit: bool = False,
+    ) -> dict[str, Any]:
+        """Fit or reuse a three-dimensional layout for the selected catalog."""
+        options = projection_params(method, params)
+        async with self._layout_lock:
+            self._admit()
+            generation = self.store.vector_generation()
+            weights = self._layout_weights(space_weights)
+            weights_json = json.dumps(weights, sort_keys=True)
+            base = {"method": method, "space_weights": weights}
+
+            def identity(stamps: dict[str, float]) -> tuple[str, str]:
+                # Include full weights, since display IDs round them to four places.
+                key = json.dumps([method, weights, options, list(stamps), device], sort_keys=True)
+                return hashlib.sha256(key.encode()).hexdigest(), hashlib.sha256(
+                    json.dumps(stamps, sort_keys=True).encode()
+                ).hexdigest()
+
+            if not force_refit:
+                stamps = self.store.layout_stamps(list(weights), paths, roots)
+                cached = self.store.get_layout(*identity(stamps))
+                if cached is not None:
+                    coords, scale, seconds, source = cached
+                    return {
+                        **base,
+                        "paths": list(stamps),
+                        "coords": coords.tolist(),
+                        "device_used": source,
+                        "scale_p98": scale,
+                        "fit_seconds": seconds,
+                        "cache_hit": True,
+                    }
+            # Derive the stored identity from the same snapshot as the fitted vectors.
+            stamps, x = self._catalog(paths, roots, weights)
+            names = list(stamps)
+            key, digest = identity(stamps)
+            request: DeviceRequest = "cpu"
+            if method == "tsne_3d" and 3 <= len(x) <= MAX_DENSE_GPU and self.gpu.supports_gpu:
+                request = device
+            async with self.gpu.inference_slot(request) as chosen:
+                start = time.perf_counter()
+                coords, scale, used = await _run_in_thread_shielded(
+                    project_manifold,
+                    x,
+                    method,
+                    options,
+                    chosen,
+                    device_index=getattr(self.backend, "_device_index", 0),
+                )
+                seconds = time.perf_counter() - start
+            self.store.put_layout(
+                key,
+                method=method,
+                weights_json=weights_json,
+                params_json=json.dumps({**options, "device_used": used}, sort_keys=True),
+                digest=digest,
+                paths=names,
+                coords=coords,
+                scale=scale,
+                seconds=seconds,
+                generation=generation,
+            )
+            return {
+                **base,
+                "paths": names,
+                "coords": coords.tolist(),
+                "device_used": used,
+                "scale_p98": scale,
+                "fit_seconds": seconds,
+                "cache_hit": False,
+            }
+
+    async def exemplar_axis(
+        self,
+        positive_paths: Sequence[str],
+        negative_paths: Sequence[str],
+        *,
+        paths: Sequence[str] | None = None,
+        roots: Sequence[str] | None = None,
+        space_weights: dict[str, float] | None = None,
+        solver: str = "ridge",
+        ridge_lambda: float = 0.08,
+    ) -> dict[str, Any]:
+        """Score a catalog along the direction defined by two sets of examples."""
+        self._admit()
+        weights = self._layout_weights(space_weights)
+        stamps, x = self._catalog(paths, roots, weights)
+        names = list(stamps)
+        indices = {p: i for i, p in enumerate(names)}
+        try:
+            pos = [indices[p] for p in positive_paths]
+            neg = [indices[p] for p in negative_paths]
+        except KeyError as exc:
+            raise ProtocolError("invalid_request", "Exemplar outside the selected catalog") from exc
+        scores, direction, mean, scale = await _run_in_thread_shielded(
+            compute_exemplar_axis, x, pos, neg, solver, ridge_lambda
+        )
+        return {
+            "solver": solver,
+            "space_weights": weights,
+            "paths": names,
+            "scores": scores.tolist(),
+            "direction": direction.tolist(),
+            "mean_projection": mean,
+            "scale_p98": scale,
+        }
+
+    def _selected_vectors(
+        self,
+        pool: PoolMode,
+        roots: Sequence[str] | None,
+        since: float | None,
+        layout_space_id: str | None,
+        space_weights: dict[str, float] | None,
+    ) -> tuple[dict[str, Any], list[VectorRow]]:
+        active = self.backend.layout_space_id(pool)
+        if space_weights is None:
+            sid = layout_space_id or active
+            rows = self.store.load_vectors(layout_space_id=sid, roots=roots, since_updated_at=since)
+            if sid == active:
+                return self._layout_meta(pool), rows
+        else:
+            weights = validate_weights(space_weights)
+            components = self.store.load_vectors(layout_space_id=list(weights), roots=roots)
+            sid, mixed = mix_space_vectors(_components(components), weights)
+            latest: dict[str, VectorRow] = {}
+            for row in components:
+                if row.path not in latest or row.updated_at > latest[row.path].updated_at:
+                    latest[row.path] = row
+            rows = [
+                replace(latest[path], layout_space_id=sid, vector=vec)
+                for path, vec in mixed.items()
+                if since is None or latest[path].updated_at > since
+            ]
+        if rows:
+            dim = int(rows[0].vector.size)
+        else:
+            dims = {s: d for s, d, _ in self.store.list_layout_spaces()}
+            selected = list(space_weights or {sid: 1.0})
+            dim = sum(dims[s] for s in selected) if all(s in dims for s in selected) else 0
+        return {"layout_space_id": sid, "model_id": sid.split(":")[0], "dim": dim}, rows
+
     async def embed_text(
         self,
         texts: Sequence[str],
         *,
         pool: PoolMode | None = None,
         device: DeviceRequest = "auto",
+        instruction: str | None = None,
     ) -> dict[str, Any]:
         """Embed text queries into the layout vector space."""
         use_pool = pool or self.default_pool
@@ -4986,6 +5230,7 @@ class MediaIndexer:
                 texts,
                 pool=use_pool,
                 device=chosen,
+                **self._instruction_kwargs(instruction),
             )
         return {
             **self._layout_meta(use_pool),
@@ -4999,16 +5244,15 @@ class MediaIndexer:
         roots: Sequence[str] | None = None,
         pool: PoolMode | None = None,
         since: float | None = None,
+        layout_space_id: str | None = None,
+        space_weights: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         """Return permanently indexed layout vectors for ``roots`` (optionally incremental)."""
         use_pool = pool or self.default_pool
-        layout_id = self.backend.layout_space_id(use_pool)
-        rows = self.store.load_vectors(
-            layout_space_id=layout_id, roots=roots, since_updated_at=since
-        )
+        meta, rows = self._selected_vectors(use_pool, roots, since, layout_space_id, space_weights)
         cursor = max((row.updated_at for row in rows), default=since or 0.0)
         return {
-            **self._layout_meta(use_pool),
+            **meta,
             "cursor": cursor,
             "generation": self.store.vector_generation(),
             "vectors": {row.path: row.vector.astype(float).tolist() for row in rows},
@@ -5430,13 +5674,12 @@ class MediaIndexer:
         roots: Sequence[str] | None = None,
         pool: PoolMode | None = None,
         since: float | None = None,
+        layout_space_id: str | None = None,
+        space_weights: dict[str, float] | None = None,
     ) -> BinaryResponse:
         """Return permanently indexed layout vectors as v2 binary float32 streams."""
         use_pool = pool or self.default_pool
-        layout_id = self.backend.layout_space_id(use_pool)
-        rows = self.store.load_vectors(
-            layout_space_id=layout_id, roots=roots, since_updated_at=since
-        )
+        meta, rows = self._selected_vectors(use_pool, roots, since, layout_space_id, space_weights)
         cursor = max((row.updated_at for row in rows), default=since or 0.0)
         builder = BinaryStreamBuilder()
         items: list[dict[str, Any]] = []
@@ -5456,7 +5699,7 @@ class MediaIndexer:
         streams, descriptors, total_bytes = builder.build()
         return BinaryResponse(
             payload={
-                **self._layout_meta(use_pool),
+                **meta,
                 "cursor": cursor,
                 "generation": self.store.vector_generation(),
                 "items": items,
@@ -6374,6 +6617,86 @@ class MediaIndexer:
 
         return results, failures, device_used
 
+    async def _embed_selected(
+        self,
+        checks: list[tuple[int, _PathCheck]],
+        specs: dict[str, EmbeddingSpaceSpec],
+        pool: PoolMode,
+        device: DeviceRequest,
+        persist: bool,
+        layout_space_id: str | None,
+        weights: dict[str, float] | None,
+    ) -> tuple[
+        dict[int, _EncodedPathResult],
+        dict[int, tuple[str, str]],
+        DeviceUsed,
+        dict[str, EmbeddingSpaceSpec],
+    ]:
+        """Match stored components against the digest verified by the active encoder."""
+        if weights is not None:
+            weights = validate_weights(weights)
+        ids = list(weights) if weights else [layout_space_id] if layout_space_id else []
+        pending = [
+            (idx, c)
+            for idx, c in checks
+            if not ids or (c.modality and specs[c.modality].space_id in ids)
+        ]
+        encoded, errors, used = await self._encode_path_checks(
+            pending, specs=specs, use_pool=pool, device=device, persist=persist
+        )
+        if not ids:
+            return encoded, errors, used, specs
+        sid = mix_id(weights) if weights else ids[0]
+        dims = {s: d for s, d, _ in self.store.list_layout_spaces()}
+        dims.update({spec.space_id: spec.dimension for spec in specs.values()})
+        dim = sum(dims[s] for s in ids) if all(s in dims for s in ids) else 0
+        needed = {
+            s for _, c in checks if c.modality for s in ids if s != specs[c.modality].space_id
+        }
+        stored = (
+            self.store.load_vectors(
+                layout_space_id=sorted(needed),
+                strict_embedding=True,
+                paths=[str(c.resolved) for _, c in checks],
+            )
+            if needed
+            else []
+        )
+        by_key = {(r.path, r.layout_space_id, r.source_sha256): r for r in stored}
+        parts: dict[str, dict[str, np.ndarray]] = {s: {} for s in ids}
+        counts: dict[str, int] = {}
+        for idx, chk in checks:
+            if idx in errors:
+                continue
+            assert chk.modality and chk.sha256
+            key = str(idx)
+            for s in ids:
+                if s == specs[chk.modality].space_id:
+                    item = encoded[idx]
+                    vector, count = item.vector, item.unit_count
+                else:
+                    row = by_key.get((str(chk.resolved), s, chk.sha256))
+                    if row is None:
+                        errors[idx] = (
+                            "incompatible_space",
+                            "No current vector in the requested space",
+                        )
+                        break
+                    vector, count = row.vector, row.unit_count
+                if vector.shape != (dims[s],) or not np.isfinite(vector).all() or not vector.any():
+                    errors[idx] = ("error", "Invalid component vector")
+                    break
+                parts[s][key] = vector
+                counts[key] = max(counts.get(key, 0), count)
+        vectors = mix_space_vectors(parts, weights)[1] if weights else parts[sid]
+        spec = EmbeddingSpaceSpec(space_id=sid, model_id=sid, dimension=dim)
+        return (
+            {int(i): _EncodedPathResult(v, counts[i]) for i, v in vectors.items()},
+            errors,
+            used,
+            dict.fromkeys(specs, spec),
+        )
+
     async def embed_paths(
         self,
         paths: Sequence[str],
@@ -6384,6 +6707,8 @@ class MediaIndexer:
         known_digests: dict[str, str] | None = None,
         binary: bool = False,
         max_json_bytes: int = MAX_JSON_RESPONSE_BYTES,
+        layout_space_id: str | None = None,
+        space_weights: dict[str, float] | None = None,
     ) -> dict[str, Any] | BinaryResponse:
         """Embed mixed-modality paths with SHA-256 change detection and optional binary output."""
         self._admit()
@@ -6406,12 +6731,8 @@ class MediaIndexer:
                 continue
             to_encode.append((idx, chk))
 
-        encoded_map, encode_failures, device_used = await self._encode_path_checks(
-            to_encode,
-            specs=specs,
-            use_pool=use_pool,
-            device=device,
-            persist=persist,
+        encoded_map, encode_failures, device_used, specs = await self._embed_selected(
+            to_encode, specs, use_pool, device, persist, layout_space_id, space_weights
         )
 
         running_json_bytes = 0
@@ -6587,6 +6908,7 @@ class MediaIndexer:
         pool: PoolMode | None = None,
         known_digests: dict[str, str] | None = None,
         persist: bool = False,
+        instruction: str | None = None,
     ) -> dict[str, Any]:
         """Score mixed-modality paths against text queries, rejecting incompatible spaces."""
         self._admit()
@@ -6638,11 +6960,12 @@ class MediaIndexer:
                 async with self.gpu.inference_slot(device) as chosen:
                     device_used = chosen
                     scoring_mode, raw_scores = await _run_in_thread_shielded(
-                        self.backend.score_texts_against_vectors,
+                        self._score_queries,
                         vec_map,
                         list(queries),
                         pool=use_pool,
                         device=chosen,
+                        instruction=instruction,
                     )
                 for key, vals in raw_scores.items():
                     scores_by_idx[int(key)] = vals
@@ -6739,6 +7062,7 @@ class MediaIndexer:
         pool: PoolMode | None = None,
         modalities: Sequence[str] | None = None,
         persist: bool = False,
+        mode: SearchMode = "hybrid",
     ) -> dict[str, Any]:
         """Search an explicit mixed-modality path set and return provenance-tagged hits."""
         self._admit()
@@ -6926,15 +7250,25 @@ class MediaIndexer:
                     cos = float(np.dot(np.asarray(u.vector, dtype=np.float32), q_vec))
                     sem_score = max(0.0, min(1.0, (cos + 1.0) * 0.5))
 
-                lex_score, snippet = _lexical_match_and_snippet(
-                    query,
-                    filename=filename,
-                    stem=stem,
-                    text=u.text,
-                    transcript=u.transcript,
-                    caption=u.caption,
-                )
-                if lex_score >= 0.999:
+                if mode == "semantic":
+                    lex_score, snippet = (
+                        0.0,
+                        (u.text or u.transcript or u.caption or "")[:220] or None,
+                    )
+                else:
+                    lex_score, snippet = _lexical_match_and_snippet(
+                        query,
+                        filename=filename,
+                        stem=stem,
+                        text=u.text,
+                        transcript=u.transcript,
+                        caption=u.caption,
+                    )
+                if mode == "fts":
+                    if lex_score <= 0:
+                        continue
+                    fused = lex_score
+                elif lex_score >= 0.999:
                     fused = 1.0
                 elif lex_score > 0.0:
                     fused = max(sem_score, min(0.99, 0.65 * lex_score + 0.35 * sem_score))

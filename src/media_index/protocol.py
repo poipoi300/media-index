@@ -30,6 +30,10 @@ V2_CAPABILITIES: tuple[str, ...] = (
     "score_paths",
     "search_paths",
     "sha256_change_detection",
+    "manifold_project",
+    "weighted_mix",
+    "exemplar_axis",
+    "list_spaces",
 )
 
 MODALITIES: tuple[str, ...] = ("image", "video", "audio", "pdf", "document", "text")
@@ -134,6 +138,21 @@ def validate_search_mode(value: Any, default: SearchMode = "hybrid") -> SearchMo
             f"Expected mode in {sorted(VALID_SEARCH_MODES)}, got {value!r}",
         )
     return value  # type: ignore[return-value]
+
+
+def optional_string(value: Any, field: str) -> str | None:
+    if value is not None and not isinstance(value, str):
+        raise ProtocolError("invalid_request", f"Expected string or null for {field}")
+    return value
+
+
+def optional_paths(value: Any, field: str) -> list[str] | None:
+    if value is None:
+        return None
+    result = validate_str_list(value, field)
+    if any(not path or "\x00" in path for path in result):
+        raise ProtocolError("invalid_request", f"Invalid path in {field}")
+    return result
 
 
 def validate_str_list(value: Any, field: str, *, allow_empty: bool = True) -> list[str]:

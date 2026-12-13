@@ -1903,6 +1903,10 @@ async def test_r12_v1_cached_corrupt_wav_fallback_rejected_by_v2(tmp_path: Path)
         assert it_bad["error"]
         assert it_good["status"] == "ok"
 
+        sid = backend.layout_space_id("mean")
+        direct = await aclient.embed_paths([str(corrupt_wav)], layout_space_id=sid)
+        mixed = await aclient.embed_paths([str(corrupt_wav)], space_weights={sid: 1.0})
+        assert direct["items"][0]["status"] == mixed["items"][0]["status"] == "error"
         # v2 score_paths and search_paths must also reject the v1 filename fallback.
         scored = await aclient.score_paths([str(corrupt_wav)], ["broken"])
         assert scored["items"][0]["status"] == "error"
@@ -3084,3 +3088,305 @@ def test_r28_v2_variant_reads_use_single_sql_snapshot(tmp_path: Path) -> None:
     finally:
         reader.close()
         writer.close()
+
+
+async def test_semantic_scores_ignore_filename_and_fts(tmp_path: Path) -> None:
+    backend = StubImageBackend(dim=32, simulate_gpu=False)
+    store, indexer, server, sock_dir, _ = _make_server(tmp_path, backend)
+    try:
+        root = tmp_path / "images"
+        paths = [str(root / name) for name in ("match.png", "unrelated.png")]
+        for path in paths:
+            _write_png(Path(path), (31, 92, 45))
+        await indexer.index_folders([str(root)], device="cpu")
+        expected = (await indexer.score_paths(paths, ["match"]))["items"][0]["scores"][0]
+        for cmd in ("search", "search_paths"):
+            result = await server.dispatch_raw(
+                json.dumps(
+                    {"cmd": cmd, "mode": "semantic", "paths": paths, "query": "match"}
+                ).encode()
+            )
+            assert {hit["path"] for hit in result["hits"]} == set(paths)
+            assert all(
+                hit["score"] == pytest.approx(expected, abs=1e-6) for hit in result["hits"]
+            ), result
+    finally:
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_catalog_layout_socket(tmp_path: Path) -> None:
+    backend = StubImageBackend(dim=16, simulate_gpu=False)
+    store, indexer, server, sock_dir, sock = _make_server(tmp_path, backend)
+    await server.start()
+    try:
+        client = AsyncMediaIndexClient(sock)
+        sync = MediaIndexClient(sock)
+        root = tmp_path / "catalog"
+        paths = [str(root / f"{i}.png") for i in range(4)]
+        for i, path in enumerate(paths):
+            _write_png(Path(path), (90 * i % 255, 10, 60))
+        await indexer.index_folders([str(root)], device="cpu")
+        active = backend.layout_space_id("mean")
+        other = "wd-eva02:vision:v1:mean"
+
+        def put(path: str, vector: np.ndarray) -> None:
+            file = Path(path)
+            store.upsert_indexed_file(
+                path=path,
+                root_path=str(root),
+                size=file.stat().st_size,
+                mtime_ns=file.stat().st_mtime_ns,
+                digest=hashlib.sha256(file.read_bytes()).hexdigest(),
+                kind="image",
+                width=16,
+                height=16,
+                layout_space_id=other,
+                vector=vector,
+            )
+
+        for i, path in enumerate(paths[:3]):
+            put(path, np.eye(3)[i])
+        spaces = await client.list_spaces(roots=[str(root)])
+        assert spaces["protocol_version"] == 2
+        assert spaces["spaces"] == [
+            {"space_id": active, "dim": 16, "count": 4, "supports_text": True},
+            {"space_id": other, "dim": 3, "count": 3, "supports_text": False},
+        ]
+        assert not (await asyncio.to_thread(sync.list_spaces, [str(tmp_path / "catalog2")]))[
+            "spaces"
+        ]
+        assert list(store.get_vectors_for_space(other, paths=paths[1:])) == paths[1:3]
+        weights = {other: 3.0, active: 1.0}
+        mixed = await client.vectors(space_weights=weights)
+        assert mixed["dim"] == 19 and list(mixed["vectors"]) == paths[:3]
+        assert mixed["layout_space_id"] == f"mix:0.2500*{active}+0.7500*{other}"
+        np.testing.assert_allclose(mixed["vectors"][paths[0]][-3:], [np.sqrt(0.75), 0, 0])
+        binary = await asyncio.to_thread(sync.vectors_binary, space_weights=weights)
+        for item in binary.header["items"]:
+            vec = binary.vector_for(item)
+            assert vec is not None
+            np.testing.assert_allclose(vec, mixed["vectors"][item["path"]])
+        selected = await client.embed_paths(paths, layout_space_id=other)
+        assert selected["items"][0]["vector"] == [1.0, 0.0, 0.0]
+        assert selected["items"][3]["status"] == "incompatible_space"
+        result = await client.embed_paths(paths, space_weights=weights, binary=True)
+        first = result.header["items"][0]
+        assert first["space_id"] == mixed["layout_space_id"]
+        vec = result.vector_for(first)
+        assert vec is not None
+        np.testing.assert_allclose(vec, mixed["vectors"][paths[0]])
+        subset = await client.project_manifold(paths[1:3], method="pca_3d", space_weights=weights)
+        assert subset["paths"] == paths[1:3]
+        layout = await client.project_manifold(method="pca_3d", space_weights=weights)
+        assert not layout["cache_hit"] and layout["device_used"] == "cpu"
+        assert layout["paths"] == paths[:3] and np.shape(layout["coords"]) == (3, 3)
+        hit = await asyncio.to_thread(
+            sync.project_manifold,
+            paths[::-1],
+            method="pca_3d",
+            space_weights={active: 1.0, other: 3.0},
+        )
+        assert hit == {**layout, "cache_hit": True}
+        forced = await client.project_manifold(
+            method="pca_3d", space_weights=weights, force_refit=True
+        )
+        assert not forced["cache_hit"]
+        put(paths[0], np.array([0.0, 1.0, 0.0]))
+        assert not (await client.project_manifold(method="pca_3d", space_weights=weights))[
+            "cache_hit"
+        ]
+        delta = await client.vectors(space_weights=weights, since=mixed["cursor"])
+        assert list(delta["vectors"]) == paths[:1]
+        for solver in ("ridge", "centroid"):
+            axis = await client.exemplar_axis(
+                paths[:1], paths[1:2], space_weights=weights, solver=solver
+            )
+            assert len(axis["direction"]) == 19 and axis["scores"][0] > axis["scores"][1]
+        default = await asyncio.to_thread(sync.exemplar_axis, paths[:1], paths[1:2])
+        assert default["space_weights"] == {active: 1.0}
+        _write_png(Path(paths[0]), (1, 1, 1))
+        stale = await client.embed_paths(paths[:1], space_weights=weights)
+        assert stale["items"][0]["status"] == "incompatible_space"
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_query_and_document_prompts(tmp_path: Path) -> None:
+    prompts: list[str | None] = []
+
+    class PromptBackend(StubImageBackend):
+        def encode_texts(
+            self,
+            texts: Sequence[str],
+            *,
+            pool: PoolMode = "mean",
+            device: DeviceUsed = "cpu",
+            instruction: str | None = None,
+        ) -> np.ndarray:
+            prompts.append(instruction)
+            return super().encode_texts(texts, pool=pool, device=device)
+
+    store, _, server, sock_dir, sock = _make_server(tmp_path, PromptBackend(simulate_gpu=False))
+    await server.start()
+    try:
+        client = AsyncMediaIndexClient(sock)
+        document = tmp_path / "note.txt"
+        document.write_text("sample")
+        await client.embed_paths([str(document)])
+        assert prompts == ["Represent the user's input."]
+        await client.embed_text(["q"], instruction="custom")
+        image = tmp_path / "a.png"
+        _write_png(image, (10, 20, 30))
+        scored = await client.score_paths([str(image)], "q", instruction="retrieve")
+        v = (await client.embed_paths([str(image)]))["items"][0]["vector"]
+        q = (await client.embed_text(["q"]))["vectors"][0]
+        expected = (np.dot(v, q) + 1) / 2
+        assert scored["items"][0]["scores"][0] == pytest.approx(expected, abs=1e-6)
+        assert prompts[-3:] == ["custom", "retrieve", None]
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_layout_validation(tmp_path: Path) -> None:
+    store, _, server, sock_dir, _ = _make_server(tmp_path, StubImageBackend(simulate_gpu=False))
+    try:
+        for payload in [
+            {"cmd": "project_manifold", "method": []},
+            {"cmd": "project_manifold", "params": {"perplexity": False}},
+            {"cmd": "project_manifold", "space_weights": {"x": 0}},
+            {"cmd": "vectors", "layout_space_id": "x", "space_weights": {"x": 1}},
+            {"cmd": "exemplar_axis", "positive_paths": [], "negative_paths": ["q"]},
+            {"cmd": "list_spaces", "roots": 42},
+            {"cmd": "score_paths", "paths": [], "queries": [], "instruction": 43},
+        ]:
+            res = await server.dispatch_raw(json.dumps(payload).encode())
+            assert res["protocol_version"] == 2 and res["error"]["code"] == "invalid_request", res
+    finally:
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_projection_respects_gpu_lease_and_refit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Probe:
+        def driver_vram_free_bytes(self) -> int:
+            return 10 << 30
+
+    store, indexer, _, sock_dir, _ = _make_server(tmp_path, StubImageBackend(simulate_gpu=True))
+    gpu = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=lambda: None,
+        is_gpu_resident=lambda: False,
+        vram_probe=Probe(),
+    )
+    indexer.gpu = gpu
+
+    def fit(
+        x: np.ndarray, method: str, params: dict[str, Any], device: DeviceUsed, *, device_index: int
+    ) -> tuple[np.ndarray, float, DeviceUsed]:
+        assert method == "tsne_3d" and params["perplexity"] == 30
+        return np.zeros((len(x), 3)), 1.0, device
+
+    monkeypatch.setattr(indexer_mod, "project_manifold", fit)
+    try:
+        root = tmp_path / "data"
+        for i in range(3):
+            _write_png(root / f"{i}.png", (10, i, 1))
+        await indexer.index_folders([str(root)], device="cpu")
+        assert (await indexer.project_manifold())["device_used"] == "gpu"
+        await gpu.evict_if_idle(client="test", wait_s=1, ttl_s=30)
+        with pytest.raises(ProtocolError) as error:
+            await indexer.project_manifold(device="gpu")
+        assert error.value.code == "gpu_yield_blocked"
+        refitted = await indexer.project_manifold(force_refit=True)
+        assert refitted["device_used"] == "cpu"
+        assert (await indexer.project_manifold()) == {**refitted, "cache_hit": True}
+    finally:
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_selected_embedding_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backend = StubImageBackend(dim=16)
+    store, indexer, _, sock_dir, _ = _make_server(tmp_path, backend)
+    try:
+        p = tmp_path / "image.png"
+        _write_png(p, (100, 0, 0))
+        old = hashlib.sha256(p.read_bytes()).hexdigest()
+        store.upsert_indexed_file(
+            path=str(p),
+            root_path=str(tmp_path),
+            size=p.stat().st_size,
+            mtime_ns=p.stat().st_mtime_ns,
+            digest=old,
+            kind="image",
+            width=16,
+            height=16,
+            layout_space_id="other",
+            vector=np.array([0.0, 1.0]),
+        )
+        inspect = indexer_mod._inspect_and_hash_paths
+
+        def swap(paths: list[str]) -> list[indexer_mod._PathCheck]:
+            checks = inspect(paths)
+            _write_png(p, (0, 100, 0))
+            return checks
+
+        monkeypatch.setattr(indexer_mod, "_inspect_and_hash_paths", swap)
+        weights = {"other": 1.0, backend.layout_space_id("mean"): 1.0}
+        reply = await indexer.embed_paths([str(p)], space_weights=weights)
+        assert isinstance(reply, dict)
+        assert reply["items"][0]["status"] == "incompatible_space"
+    finally:
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_selected_document_preserves_unit_count(tmp_path: Path) -> None:
+    backend = StubImageBackend(dim=16)
+    store, indexer, _, sock_dir, _ = _make_server(tmp_path, backend)
+    try:
+        root = tmp_path / "docs"
+        root.mkdir()
+        p = root / "note.txt"
+        p.write_text("alpha beta gamma delta. " * 600)
+        await indexer.index_folders([str(root)], device="cpu")
+        plain = await indexer.embed_paths([str(p)])
+        selected = await indexer.embed_paths(
+            [str(p)], layout_space_id=backend.layout_space_id("mean")
+        )
+        assert isinstance(plain, dict) and isinstance(selected, dict)
+        assert selected["items"][0]["unit_count"] == plain["items"][0]["unit_count"] > 1
+        # Reopen a database with the pre-layout schema before another space rewrites units.
+        store.close()
+        import sqlite3
+
+        with sqlite3.connect(tmp_path / "index.db") as legacy:
+            legacy.execute("DROP TABLE manifold_layouts")
+            legacy.execute("ALTER TABLE file_vectors DROP COLUMN unit_count")
+        legacy.close()
+        store = MediaIndexStore(tmp_path / "index.db")
+        _, second, _, other_dir, _ = _make_server(
+            tmp_path,
+            StubImageBackend(dim=16, model_id="other"),
+            document_options=DocumentExtractionOptions(
+                max_chunk_chars=50000, chunk_overlap_chars=0
+            ),
+            store=store,
+        )
+        other_dir.cleanup()
+        await second.index_folders([str(root)], device="cpu")
+        original = await second.embed_paths(
+            [str(p)], layout_space_id=backend.layout_space_id("mean")
+        )
+        assert isinstance(original, dict)
+        assert original["items"][0]["unit_count"] == plain["items"][0]["unit_count"]
+    finally:
+        store.close()
+        sock_dir.cleanup()

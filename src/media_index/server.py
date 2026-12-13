@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from media_index.indexer import MediaIndexer
+from media_index.manifold import validate_weights
 from media_index.protocol import (
     BINARY_CHUNK_BYTES,
     MAX_JSON_RESPONSE_BYTES,
@@ -31,6 +32,8 @@ from media_index.protocol import (
     ProtocolError,
     error_response,
     ok_response,
+    optional_paths,
+    optional_string,
     validate_bool,
     validate_device,
     validate_known_digests,
@@ -45,7 +48,17 @@ from media_index.protocol import (
 )
 
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
-V2_COMMANDS: frozenset[str] = frozenset({"hello", "embed_paths", "score_paths", "search_paths"})
+V2_COMMANDS: frozenset[str] = frozenset(
+    {
+        "hello",
+        "embed_paths",
+        "score_paths",
+        "search_paths",
+        "list_spaces",
+        "project_manifold",
+        "exemplar_axis",
+    }
+)
 
 
 def default_socket_path() -> Path:
@@ -391,7 +404,15 @@ class MediaIndexServer:
             return error_response("invalid_request", "Request body must be a JSON object")
         cmd = payload.get("cmd")
         is_v2 = isinstance(cmd, str) and (
-            cmd in V2_COMMANDS or (cmd == "vectors" and payload.get("binary") is True)
+            cmd in V2_COMMANDS
+            or (
+                cmd == "vectors"
+                and (
+                    payload.get("binary") is True
+                    or payload.get("space_weights") is not None
+                    or payload.get("layout_space_id") is not None
+                )
+            )
         )
         proto_ver = PROTOCOL_VERSION_V2 if is_v2 else PROTOCOL_VERSION
         try:
@@ -572,6 +593,47 @@ class MediaIndexServer:
                 confirmed_roots=confirmed_roots,
             )
 
+        if cmd == "list_spaces":
+            return self.indexer.list_spaces(roots=optional_paths(req.get("roots"), "roots"))
+
+        if cmd in ("vectors", "embed_paths", "project_manifold", "exemplar_axis"):
+            raw_weights = req.get("space_weights")
+            weights = None if raw_weights is None else validate_weights(raw_weights)
+            layout_id = optional_string(req.get("layout_space_id"), "layout_space_id")
+            if layout_id is not None and (
+                not layout_id.strip()
+                or weights is not None
+                or cmd not in ("vectors", "embed_paths")
+            ):
+                raise ProtocolError(
+                    "invalid_request", "Select one layout_space_id or space_weights"
+                )
+
+        if cmd in ("project_manifold", "exemplar_axis"):
+            selected_paths = optional_paths(req.get("paths"), "paths")
+            selected_roots = optional_paths(req.get("roots"), "roots")
+            if cmd == "project_manifold":
+                return await self.indexer.project_manifold(
+                    paths=selected_paths,
+                    roots=selected_roots,
+                    space_weights=weights,
+                    method=req.get("method", "tsne_3d"),
+                    params=req.get("params"),
+                    device=validate_device(req.get("device", MISSING)),
+                    force_refit=validate_bool(
+                        req.get("force_refit", MISSING), "force_refit", default=False
+                    ),
+                )
+            return await self.indexer.exemplar_axis(
+                validate_str_list(req.get("positive_paths"), "positive_paths", allow_empty=False),
+                validate_str_list(req.get("negative_paths"), "negative_paths", allow_empty=False),
+                paths=selected_paths,
+                roots=selected_roots,
+                space_weights=weights,
+                solver=req.get("solver", "ridge"),
+                ridge_lambda=req.get("ridge_lambda", 0.08),
+            )
+
         if cmd == "vectors":
             raw_roots = req.get("roots", MISSING)
             vec_roots: list[str] | None = (
@@ -588,9 +650,21 @@ class MediaIndexServer:
                 bin_pool: PoolMode | None = (
                     None if raw_pool is MISSING or raw_pool is None else validate_pool(raw_pool)
                 )
-                return self.indexer.vectors_binary(roots=vec_roots, pool=bin_pool, since=since)
+                return self.indexer.vectors_binary(
+                    roots=vec_roots,
+                    pool=bin_pool,
+                    since=since,
+                    layout_space_id=layout_id,
+                    space_weights=weights,
+                )
             pool = validate_pool(req.get("pool", MISSING))
-            return self.indexer.vectors(roots=vec_roots, pool=pool, since=since)
+            return self.indexer.vectors(
+                roots=vec_roots,
+                pool=pool,
+                since=since,
+                layout_space_id=layout_id,
+                space_weights=weights,
+            )
 
         if cmd == "embed_paths":
             paths = validate_str_list(req.get("paths", MISSING), "paths", allow_empty=True)
@@ -610,6 +684,8 @@ class MediaIndexServer:
                 known_digests=known_digests,
                 binary=binary,
                 max_json_bytes=self.max_response_bytes,
+                layout_space_id=layout_id,
+                space_weights=weights,
             )
 
         if cmd == "score_paths":
@@ -643,6 +719,7 @@ class MediaIndexServer:
                 queries,
                 device=device,
                 pool=score_pool,
+                instruction=optional_string(req.get("instruction"), "instruction"),
                 known_digests=known_digests,
                 persist=persist,
             )
@@ -674,6 +751,7 @@ class MediaIndexServer:
                 min_score=min_score,
                 device=device,
                 pool=search_pool,
+                mode=validate_search_mode(req.get("mode", MISSING)),
                 modalities=modalities,
                 persist=persist,
             )
@@ -682,7 +760,12 @@ class MediaIndexServer:
             texts = validate_str_list(req.get("texts", MISSING), "texts", allow_empty=True)
             pool = validate_pool(req.get("pool", MISSING))
             device = validate_device(req.get("device", MISSING))
-            return await self.indexer.embed_text(texts, pool=pool, device=device)
+            return await self.indexer.embed_text(
+                texts,
+                pool=pool,
+                device=device,
+                instruction=optional_string(req.get("instruction"), "instruction"),
+            )
 
         if cmd == "embed_images":
             paths = validate_str_list(req.get("paths", MISSING), "paths", allow_empty=True)
