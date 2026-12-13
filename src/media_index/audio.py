@@ -1084,7 +1084,7 @@ def _extract_video_segments_pyav(
                         break
                 if chosen is None:
                     return None
-                img: Any = chosen.to_image()  # type: ignore[no-untyped-call]
+                img: Any = chosen.to_image()
                 return _apply_video_rotation(img.convert("RGB"), rot_ccw)
 
             if duration is None or not math.isfinite(duration) or duration <= 0.0:
