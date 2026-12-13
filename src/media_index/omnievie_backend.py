@@ -109,6 +109,10 @@ class OmniEVIE4BBackend:
         return "multi_vector_int8"
 
     @property
+    def supports_text(self) -> bool:
+        return True
+
+    @property
     def preprocess_version(self) -> str:
         return f"omnievie-v1-d{self._head_dim}"
 
@@ -354,9 +358,14 @@ class OmniEVIE4BBackend:
     # ------------------------------------------------------------------ single-vector contract
 
     def encode_texts(
-        self, texts: Sequence[str], *, pool: PoolMode = "mean", device: DeviceUsed = "gpu"
+        self,
+        texts: Sequence[str],
+        *,
+        pool: PoolMode = "mean",
+        device: DeviceUsed = "gpu",
+        instruction: str | None = None,
     ) -> np.ndarray:
-        _ = pool
+        _ = pool, instruction
         if not texts:
             return np.zeros((0, self._head_dim), dtype=np.float32)
         return np.stack([r.mean_f32 for r in self.encode_texts_multi_vector(texts, device=device)])

@@ -27,7 +27,7 @@ from media_index.protocol import (
     make_layout_space_id,
 )
 
-ModelFamily = Literal["siglip", "qwen3_vl"]
+ModelFamily = Literal["siglip", "qwen3_vl", "dinov2", "wd_tagger"]
 DtypeName = Literal["float32", "bfloat16", "float16"]
 
 QWEN3_VL_IMAGE_FACTOR = 32
@@ -35,8 +35,47 @@ QWEN3_VL_MIN_PIXELS = 4 * QWEN3_VL_IMAGE_FACTOR * QWEN3_VL_IMAGE_FACTOR
 # The shipped Qwen3-VL-Embedding-2B processor budget (``max_pixels`` 1310720), which the
 # ``media-index#2`` bakeoff measured.
 QWEN3_VL_MAX_PIXELS = 1280 * QWEN3_VL_IMAGE_FACTOR * QWEN3_VL_IMAGE_FACTOR
+# Indexed image and video vectors were built with this instruction; changing it would
+# invalidate them.
 QWEN3_VL_DEFAULT_INSTRUCTION = "Represent the user's input."
+QWEN3_VL_QUERY_INSTRUCTION = "Retrieve images relevant to the user's query."
+# ASCII, ellipsis, CJK, Arabic and Devanagari sentence endings.
+SENTENCE_ENDINGS = tuple(".!?\u2026\u3002\uff01\uff1f\u061f\u0964")
 SIGLIP_MAX_TEXT_LENGTH = 64
+
+RGB = tuple[int, int, int]
+NEUTRAL_FILL: RGB = (124, 116, 104)
+WHITE_FILL: RGB = (255, 255, 255)
+
+
+@dataclass(frozen=True, slots=True)
+class SquarePreprocess:
+    """Aspect-preserving padded-square input recipe of a vision-only encoder."""
+
+    size: int
+    fill: RGB
+    mean: tuple[float, float, float]
+    std: tuple[float, float, float]
+    bgr: bool = False
+
+
+# Families listed here have no text tower.
+VISION_ONLY_PREPROCESS: Mapping[ModelFamily, SquarePreprocess] = {
+    "dinov2": SquarePreprocess(
+        size=336,
+        fill=NEUTRAL_FILL,
+        mean=(0.485, 0.456, 0.406),
+        std=(0.229, 0.224, 0.225),
+    ),
+    # The WD taggers were trained on white-padded BGR input.
+    "wd_tagger": SquarePreprocess(
+        size=448,
+        fill=WHITE_FILL,
+        mean=(0.5, 0.5, 0.5),
+        std=(0.5, 0.5, 0.5),
+        bgr=True,
+    ),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +90,11 @@ class LayoutModelSpec:
     cpu_dtype: Literal["float32", "bfloat16"] = "float32"
     preprocess_version: str = "v1"
     batch_size: int = 32
+
+    @property
+    def supports_text(self) -> bool:
+        """Whether the model embeds text into the same space as its images."""
+        return self.family not in VISION_ONLY_PREPROCESS
 
 
 KNOWN_LAYOUT_MODELS: dict[str, LayoutModelSpec] = {
@@ -84,6 +128,26 @@ KNOWN_LAYOUT_MODELS: dict[str, LayoutModelSpec] = {
         # v2: shipped 1.31 MP image budget and native video segments.
         preprocess_version="v2",
         batch_size=8,
+    ),
+    "facebook/dinov2-with-registers-large": LayoutModelSpec(
+        model_id="facebook/dinov2-with-registers-large",
+        family="dinov2",
+        dim=2048,  # 1024-d CLS token + 1024-d mean patch token.
+        peak_vram_mib=2304,  # 1938 MiB NVML peak, by the evals/image_layout_eval.py rule.
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        preprocess_version="v1",
+        batch_size=32,
+    ),
+    "SmilingWolf/wd-eva02-large-tagger-v3": LayoutModelSpec(
+        model_id="SmilingWolf/wd-eva02-large-tagger-v3",
+        family="wd_tagger",
+        dim=1024,
+        peak_vram_mib=3072,  # 2710 MiB NVML peak, by the evals/image_layout_eval.py rule.
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        preprocess_version="v1",
+        batch_size=32,
     ),
 }
 
@@ -153,6 +217,17 @@ def _require_torch_and_transformers() -> tuple[Any, Any]:
     return torch_mod, transformers_mod
 
 
+def _require_timm() -> Any:
+    """Import ``timm`` lazily with an actionable install error."""
+    try:
+        return importlib.import_module("timm")
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "timm is required for WD tagger encoders. Install the optional "
+            "'media-index[tagger]' dependencies with 'uv sync --extra tagger'."
+        ) from exc
+
+
 def _detect_cuda_available(torch_mod: Any, device_index: int) -> bool:
     if device_index < 0:
         return False
@@ -191,6 +266,76 @@ def _l2_normalize_rows(matrix: np.ndarray) -> np.ndarray:
     safe = np.where(norms < 1e-12, 1.0, norms)
     normalized = np.where(norms < 1e-12, 0.0, arr / safe)
     return normalized.astype(np.float32, copy=False)
+
+
+def normalize_qwen3_vl_query_instruction(instruction: str | None) -> str:
+    """Return the text-query system instruction, ending in one of :data:`SENTENCE_ENDINGS`.
+
+    ``None`` and blank strings select :data:`QWEN3_VL_QUERY_INSTRUCTION`. The Qwen3-VL-Embedding
+    guide requires instructions to end with punctuation.
+    """
+    text = (instruction or "").strip()
+    if not text:
+        return QWEN3_VL_QUERY_INSTRUCTION
+    return text if text.endswith(SENTENCE_ENDINGS) else f"{text}."
+
+
+def build_qwen3_vl_axis_instruction(negative: str | None, positive: str | None) -> str:
+    """Build an opt-in query instruction naming both poles of a text axis.
+
+    Use it as ``instruction`` when embedding either pole. Against the default query instruction
+    it raised mean ROC-AUC by 0.03 over 24 axes but won only 13 of them, so compare both on your
+    axis. With fewer than two poles the default query instruction is returned.
+    """
+    neg, pos = (" ".join((pole or "").split()).rstrip(" .!?") for pole in (negative, positive))
+    if not neg or not pos:
+        return QWEN3_VL_QUERY_INSTRUCTION
+    return f"Retrieve images that match the user's query on an axis ranging from {neg} to {pos}."
+
+
+def composite_to_rgb(image: Image.Image, background: RGB = NEUTRAL_FILL) -> Image.Image:
+    """Convert to RGB, compositing any transparency over ``background``.
+
+    A plain ``convert("RGB")`` drops alpha and exposes whatever color the encoder left in the
+    invisible pixels.
+    """
+    if not image.has_transparency_data:
+        return image.convert("RGB")
+    rgba = image if image.mode == "RGBA" else image.convert("RGBA")
+    canvas = Image.new("RGB", rgba.size, background)
+    canvas.paste(rgba, mask=rgba)
+    return canvas
+
+
+def pad_square_resize(image: Image.Image, size: int, fill: RGB) -> Image.Image:
+    """Fit an RGB image inside a centered ``size`` x ``size`` square, padding with ``fill``."""
+    scale = size / max(image.size)
+    width, height = (max(1, round(side * scale)) for side in image.size)
+    resized = image.resize((width, height), Image.Resampling.BICUBIC)
+    if width == height:
+        return resized
+    canvas = Image.new("RGB", (size, size), fill)
+    canvas.paste(resized, ((size - width) // 2, (size - height) // 2))
+    return canvas
+
+
+class _SquareImageProcessor:
+    """Normalize pre-squared RGB images into a ``pixel_values`` tensor, like a HF processor."""
+
+    def __init__(self, torch_mod: Any, preprocess: SquarePreprocess) -> None:
+        self._torch = torch_mod
+        self._preprocess = preprocess
+
+    def __call__(self, *, images: Sequence[Image.Image], return_tensors: str) -> dict[str, Any]:
+        _ = return_tensors
+        cfg = self._preprocess
+        pixels = np.stack([np.asarray(img, dtype=np.float32) for img in images]) / 255.0
+        pixels -= np.asarray(cfg.mean, dtype=np.float32)
+        pixels /= np.asarray(cfg.std, dtype=np.float32)
+        if cfg.bgr:
+            pixels = pixels[..., ::-1]
+        nchw = np.ascontiguousarray(pixels.transpose(0, 3, 1, 2), dtype=np.float32)
+        return {"pixel_values": self._torch.from_numpy(nchw)}
 
 
 def smart_resize_qwen3_vl(
@@ -264,7 +409,10 @@ def _infer_family_and_dim(
 
 
 class TransformersLayoutBackend:
-    """Production single-vector image/text layout encoder with verified GPU and CPU paths.
+    """Production single-vector layout encoder with verified GPU and CPU paths.
+
+    Vision-language families embed images and text in one space; vision-only families
+    (``supports_text`` is ``False``) embed images alone.
 
     Maintains isolated GPU and CPU model instances behind separate locks so:
     - CPU fallback never initializes CUDA or perturbs GPU residency.
@@ -278,7 +426,7 @@ class TransformersLayoutBackend:
         self,
         model_id: str = DEFAULT_LAYOUT_MODEL_ID,
         *,
-        family: Literal["auto", "siglip", "qwen3_vl"] = "auto",
+        family: Literal["auto"] | ModelFamily = "auto",
         dim: int | None = None,
         peak_vram_mib: int | None = None,
         gpu_dtype: DtypeName | None = None,
@@ -292,11 +440,15 @@ class TransformersLayoutBackend:
         processor_factory: Callable[[], Any] | None = None,
         supports_gpu_override: bool | None = None,
     ) -> None:
+        spec = KNOWN_LAYOUT_MODELS.get(model_id)
+        requested_family = spec.family if family == "auto" and spec is not None else family
+        if requested_family == "wd_tagger" and model_factory is None:
+            # Checked before torch: the tagger extra installs every dependency.
+            _require_timm()
         torch_mod, transformers_mod = _require_torch_and_transformers()
         self._torch = torch_mod
         self._transformers = transformers_mod
 
-        spec = KNOWN_LAYOUT_MODELS.get(model_id)
         if family != "auto":
             resolved_family: ModelFamily = family
         elif spec is not None:
@@ -383,6 +535,11 @@ class TransformersLayoutBackend:
         return self._family
 
     @property
+    def supports_text(self) -> bool:
+        """Whether :meth:`encode_texts` can embed text into the image space."""
+        return self._family not in VISION_ONLY_PREPROCESS
+
+    @property
     def representation(self) -> str:
         return self._representation
 
@@ -448,6 +605,10 @@ class TransformersLayoutBackend:
             if self._processor is None:
                 if self._processor_factory is not None:
                     self._processor = self._processor_factory()
+                elif self._family in VISION_ONLY_PREPROCESS:
+                    self._processor = _SquareImageProcessor(
+                        self._torch, VISION_ONLY_PREPROCESS[self._family]
+                    )
                 elif self._family == "qwen3_vl":
                     self._processor = self._transformers.AutoProcessor.from_pretrained(
                         self._model_id,
@@ -466,6 +627,11 @@ class TransformersLayoutBackend:
             model = self._model_factory(target_device, target_dtype)
             model.eval()
             return model
+        if self._family == "wd_tagger":
+            model = _require_timm().create_model(self._timm_model_name(), pretrained=True)
+            model = model.to(device=target_device, dtype=target_dtype)
+            model.eval()
+            return model
         if self._family == "qwen3_vl":
             model = self._transformers.Qwen3VLModel.from_pretrained(
                 self._model_id,
@@ -481,6 +647,13 @@ class TransformersLayoutBackend:
         model = model.to(target_device)
         model.eval()
         return model
+
+    def _timm_model_name(self) -> str:
+        """Return the timm source for this model, without network access when local-only."""
+        if not self._local_files_only:
+            return f"hf-hub:{self._model_id}"
+        hub = importlib.import_module("huggingface_hub")
+        return f"local-dir:{hub.snapshot_download(self._model_id, local_files_only=True)}"
 
     def _release_cuda_cache(self) -> None:
         if _detect_cuda_available(self._torch, self._device_index):
@@ -572,7 +745,7 @@ class TransformersLayoutBackend:
         row = self._torch.arange(hidden.shape[0], device=hidden.device)
         return hidden[row, col]
 
-    def _prepare_siglip_images(
+    def _prepare_pixel_images(
         self, processor: Any, images: Sequence[Image.Image]
     ) -> dict[str, Any]:
         with self._proc_lock:
@@ -599,6 +772,7 @@ class TransformersLayoutBackend:
         images: Sequence[Image.Image] | None = None,
         texts: Sequence[str] | None = None,
         already_resized: bool = False,
+        text_instruction: str = QWEN3_VL_DEFAULT_INSTRUCTION,
     ) -> dict[str, Any]:
         conversations: list[list[dict[str, Any]]] = []
         resized_images: list[Image.Image] | None = None
@@ -622,7 +796,7 @@ class TransformersLayoutBackend:
                     [
                         {
                             "role": "system",
-                            "content": [{"type": "text", "text": QWEN3_VL_DEFAULT_INSTRUCTION}],
+                            "content": [{"type": "text", "text": text_instruction}],
                         },
                         {"role": "user", "content": [{"type": "text", "text": text}]},
                     ]
@@ -664,6 +838,34 @@ class TransformersLayoutBackend:
             arr = feats.detach().to(device="cpu", dtype=self._torch.float32).numpy()
         return _l2_normalize_rows(arr)
 
+    def _forward_vision_only_inputs(
+        self,
+        model: Any,
+        raw_inputs: Mapping[str, Any],
+        *,
+        target_device: Any,
+    ) -> np.ndarray:
+        on_gpu = str(target_device).startswith("cuda")
+        dtype = _resolve_dtype(
+            self._torch, self._gpu_dtype_name if on_gpu else self._cpu_dtype_name
+        )
+        pixels = self._move_inputs(raw_inputs, target_device)["pixel_values"].to(dtype=dtype)
+        with self._torch.inference_mode():
+            if self._family == "wd_tagger":
+                feats = model.forward_head(model.forward_features(pixels), pre_logits=True)
+                return _l2_normalize_rows(self._to_numpy(feats))
+            # Pool in float32: a bfloat16 mean over hundreds of patches loses precision.
+            hidden = model(pixel_values=pixels).last_hidden_state.to(dtype=self._torch.float32)
+            first_patch = 1 + int(getattr(model.config, "num_register_tokens", 0))
+            cls = _l2_normalize_rows(self._to_numpy(hidden[:, 0, :]))
+            patches = _l2_normalize_rows(self._to_numpy(hidden[:, first_patch:, :].mean(dim=1)))
+        # Two unit halves, so normalizing weights CLS and patches equally (sqrt(0.5) each).
+        return _l2_normalize_rows(np.concatenate([cls, patches], axis=1))
+
+    def _to_numpy(self, tensor: Any) -> np.ndarray:
+        arr: np.ndarray = tensor.detach().to(device="cpu", dtype=self._torch.float32).numpy()
+        return arr
+
     def _encode_siglip_images(
         self,
         model: Any,
@@ -672,7 +874,7 @@ class TransformersLayoutBackend:
         *,
         target_device: Any,
     ) -> np.ndarray:
-        raw_inputs = self._prepare_siglip_images(processor, images)
+        raw_inputs = self._prepare_pixel_images(processor, images)
         return self._forward_siglip_image_inputs(model, raw_inputs, target_device=target_device)
 
     def _encode_siglip_texts(
@@ -716,9 +918,12 @@ class TransformersLayoutBackend:
         *,
         images: Sequence[Image.Image] | None = None,
         texts: Sequence[str] | None = None,
+        text_instruction: str = QWEN3_VL_DEFAULT_INSTRUCTION,
         target_device: Any,
     ) -> np.ndarray:
-        raw_inputs = self._prepare_qwen3_vl_inputs(processor, images=images, texts=texts)
+        raw_inputs = self._prepare_qwen3_vl_inputs(
+            processor, images=images, texts=texts, text_instruction=text_instruction
+        )
         return self._forward_qwen3_vl_inputs(model, raw_inputs, target_device=target_device)
 
     def _validate_pool_and_device(self, pool: PoolMode, device: DeviceUsed) -> None:
@@ -729,16 +934,28 @@ class TransformersLayoutBackend:
                 "Active layout backend does not support GPU inference.",
             )
 
+    def _require_text_support(self) -> None:
+        if not self.supports_text:
+            raise ProtocolError(
+                "unsupported_modality",
+                f"Layout backend {self._model_id!r} is vision-only and cannot embed text.",
+            )
+
     def decode_image_rgb(self, raw_bytes: bytes) -> Image.Image:
-        """Decode image bytes into an EXIF-oriented RGB PIL image."""
+        """Decode image bytes into an EXIF-oriented RGB image, flattening transparency."""
+        recipe = VISION_ONLY_PREPROCESS.get(self._family)
+        background = recipe.fill if recipe is not None else NEUTRAL_FILL
         with Image.open(io.BytesIO(raw_bytes)) as img:
             oriented = ImageOps.exif_transpose(img)
-            return oriented.convert("RGB")
+            return composite_to_rgb(oriented, background)
 
     def _decode_image_for_model(self, raw_bytes: bytes) -> Image.Image:
         img = self.decode_image_rgb(raw_bytes)
         if self._family == "qwen3_vl":
             return smart_resize_qwen3_vl(img)
+        recipe = VISION_ONLY_PREPROCESS.get(self._family)
+        if recipe is not None:
+            return pad_square_resize(img, recipe.size, recipe.fill)
         return img
 
     def _decode_images_batch(
@@ -779,7 +996,7 @@ class TransformersLayoutBackend:
                 images=imgs,
                 already_resized=already_resized,
             )
-        return self._prepare_siglip_images(processor, imgs)
+        return self._prepare_pixel_images(processor, imgs)
 
     def _forward_prepared_image_chunk(
         self,
@@ -790,6 +1007,8 @@ class TransformersLayoutBackend:
     ) -> np.ndarray:
         if self._family == "qwen3_vl":
             return self._forward_qwen3_vl_inputs(model, raw_inputs, target_device=target_device)
+        if self._family in VISION_ONLY_PREPROCESS:
+            return self._forward_vision_only_inputs(model, raw_inputs, target_device=target_device)
         return self._forward_siglip_image_inputs(model, raw_inputs, target_device=target_device)
 
     def prepare_image_bytes(
@@ -913,8 +1132,22 @@ class TransformersLayoutBackend:
         *,
         pool: PoolMode = "mean",
         device: DeviceUsed = "cpu",
+        instruction: str | None = None,
     ) -> np.ndarray:
-        """Embed text strings into the same normalized layout vector space."""
+        """Embed text strings into the same normalized layout vector space.
+
+        Args:
+            texts: Texts to embed, as queries unless ``instruction`` says otherwise.
+            pool: Pooling mode; only ``"mean"`` is supported.
+            device: Device to run on.
+            instruction: Qwen3-VL system instruction, ``None`` for the image-retrieval query
+                default. Pass :data:`QWEN3_VL_DEFAULT_INSTRUCTION` for text that is stored
+                next to images. SigLIP has no instruction and ignores it.
+
+        Raises:
+            ProtocolError: ``unsupported_modality`` if the model is vision-only.
+        """
+        self._require_text_support()
         self._validate_pool_and_device(pool, device)
         if not texts:
             return np.zeros((0, self._dim), dtype=np.float32)
@@ -928,6 +1161,7 @@ class TransformersLayoutBackend:
                         model,
                         processor,
                         texts=chunk,
+                        text_instruction=normalize_qwen3_vl_query_instruction(instruction),
                         target_device=target_device,
                     )
                 else:
@@ -1035,6 +1269,7 @@ class TransformersLayoutBackend:
         device: DeviceUsed = "cpu",
     ) -> tuple[str, dict[str, list[float]]]:
         """Score precomputed layout vectors against text queries using normalized cosine."""
+        self._require_text_support()
         self._validate_pool_and_device(pool, device)
         if not vectors_by_path:
             return "cosine", {}

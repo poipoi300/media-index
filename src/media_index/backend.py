@@ -16,6 +16,7 @@ from PIL import Image
 from media_index.protocol import DeviceUsed, PoolMode, make_layout_space_id
 from media_index.transformers_backend import (
     DEFAULT_LAYOUT_MODEL_ID,
+    QWEN3_VL_DEFAULT_INSTRUCTION,
     DtypeName,
     TransformersLayoutBackend,
     transformers_available,
@@ -25,6 +26,10 @@ BackendKind = Literal["transformers", "stub"]
 
 # The media-index#2 bakeoff winner: search and Spatial Renderer layout from one model.
 DEFAULT_EMBEDDING_MODEL_ID = "Qwen/Qwen3-VL-Embedding-2B"
+
+# ``encode_texts(..., instruction=DOCUMENT_TEXT_INSTRUCTION)`` embeds text to be stored in the
+# index, matching existing vectors; the default instruction is for queries.
+DOCUMENT_TEXT_INSTRUCTION = QWEN3_VL_DEFAULT_INSTRUCTION
 
 
 class EmbeddingBackend(Protocol):
@@ -51,6 +56,11 @@ class EmbeddingBackend(Protocol):
     @property
     def gpu_resident(self) -> bool: ...
 
+    @property
+    def supports_text(self) -> bool:
+        """Whether :meth:`encode_texts` works; ``False`` for vision-only encoders."""
+        ...
+
     def layout_space_id(self, pool: PoolMode = "mean") -> str: ...
 
     def encode_image_bytes(
@@ -67,7 +77,10 @@ class EmbeddingBackend(Protocol):
         *,
         pool: PoolMode = "mean",
         device: DeviceUsed = "cpu",
-    ) -> np.ndarray: ...
+        instruction: str | None = None,
+    ) -> np.ndarray:
+        """Embed texts as queries, or under ``instruction`` for models that take one."""
+        ...
 
     def score_texts_against_vectors(
         self,
@@ -142,6 +155,10 @@ class StubImageBackend:
     @property
     def gpu_resident(self) -> bool:
         return self._gpu_resident
+
+    @property
+    def supports_text(self) -> bool:
+        return True
 
     def layout_space_id(self, pool: PoolMode = "mean") -> str:
         return make_layout_space_id(
@@ -238,7 +255,9 @@ class StubImageBackend:
         *,
         pool: PoolMode = "mean",
         device: DeviceUsed = "cpu",
+        instruction: str | None = None,
     ) -> np.ndarray:
+        _ = instruction
         self._touch_device(device)
         if not texts:
             return np.zeros((0, self._dim), dtype=np.float32)
@@ -301,6 +320,7 @@ def create_backend(
 __all__ = [
     "DEFAULT_EMBEDDING_MODEL_ID",
     "DEFAULT_LAYOUT_MODEL_ID",
+    "DOCUMENT_TEXT_INSTRUCTION",
     "BackendKind",
     "EmbeddingBackend",
     "StubImageBackend",

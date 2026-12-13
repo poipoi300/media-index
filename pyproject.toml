@@ -18,6 +18,12 @@ gpu = [
     "transformers>=5.0",
     "accelerate>=1.0",
 ]
+# WD tagger image encoders (`--model SmilingWolf/wd-eva02-large-tagger-v3`).
+tagger = [
+    "media-index[gpu]",
+    # First release with `local-dir:` sources, which `local_files_only` loading needs.
+    "timm>=1.0.16",
+]
 # Audio transcripts (`--asr`) and the ParaSpeechCLAP captioner (`--audio-captioner`).
 audio = [
     "media-index[gpu]",

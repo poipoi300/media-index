@@ -11,7 +11,7 @@ from typing import Any, Literal, Protocol
 
 import numpy as np
 
-from media_index.backend import EmbeddingBackend, StubImageBackend
+from media_index.backend import DOCUMENT_TEXT_INSTRUCTION, EmbeddingBackend, StubImageBackend
 from media_index.multivector import (
     DEFAULT_MAX_CENTROIDS,
     DEFAULT_MV_DIM,
@@ -472,6 +472,10 @@ class HybridLayoutRetrievalBackend:
         return self.retrieval_backend.gpu_resident or self.layout_backend.gpu_resident
 
     @property
+    def supports_text(self) -> bool:
+        return self.layout_backend.supports_text
+
+    @property
     def cpu_resident(self) -> bool:
         return bool(getattr(self.retrieval_backend, "cpu_resident", False)) or bool(
             getattr(self.layout_backend, "cpu_resident", False)
@@ -516,8 +520,11 @@ class HybridLayoutRetrievalBackend:
         *,
         pool: PoolMode = "mean",
         device: DeviceUsed = "cpu",
+        instruction: str | None = None,
     ) -> np.ndarray:
-        return self.layout_backend.encode_texts(texts, pool=pool, device=device)
+        return self.layout_backend.encode_texts(
+            texts, pool=pool, device=device, instruction=instruction
+        )
 
     def encode_text_multi_vector(
         self,
@@ -529,7 +536,9 @@ class HybridLayoutRetrievalBackend:
         if callable(fn):
             res: MultiVectorRecord = fn(text, device=device)
             return res
-        vec = self.retrieval_backend.encode_texts([text], device=device)[0]
+        vec = self.retrieval_backend.encode_texts(
+            [text], device=device, instruction=DOCUMENT_TEXT_INSTRUCTION
+        )[0]
         return compress_token_vectors(vec[None, :], target_dim=DEFAULT_MV_DIM)
 
     def encode_query_tokens(
