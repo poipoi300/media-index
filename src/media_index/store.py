@@ -158,6 +158,8 @@ class VectorRow:
     layout_space_id: str
     vector: np.ndarray
     updated_at: float = 0.0
+    source_sha256: str = ""
+    unit_count: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,6 +331,8 @@ class MediaIndexStore:
         return int(row["value"]) if row is not None else 0
 
     def _bump_vector_generation_in_tx(self) -> None:
+        # Cached path lists must not outlive removal from the index.
+        self._conn.execute("DELETE FROM manifold_layouts")
         self._conn.execute(
             """
             INSERT INTO store_meta(key, value) VALUES ('vector_generation', '1')
@@ -422,8 +426,26 @@ class MediaIndexStore:
                         pipeline_sig TEXT NOT NULL DEFAULT '',
                         extraction_key TEXT NOT NULL DEFAULT '',
                         decode_fallback INTEGER NOT NULL DEFAULT 0,
+                        unit_count INTEGER NOT NULL DEFAULT 1,
                         PRIMARY KEY (path, layout_space_id),
                         FOREIGN KEY (path) REFERENCES files(path) ON DELETE CASCADE
+                    )
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS manifold_layouts (
+                        cache_key TEXT PRIMARY KEY,
+                        method TEXT NOT NULL,
+                        space_weights_json TEXT NOT NULL,
+                        params_json TEXT NOT NULL,
+                        catalog_digest TEXT NOT NULL,
+                        path_count INTEGER NOT NULL,
+                        paths_json TEXT NOT NULL,
+                        coords_blob BLOB NOT NULL,
+                        scale_p98 REAL NOT NULL,
+                        fit_seconds REAL NOT NULL,
+                        updated_at REAL NOT NULL
                     )
                     """
                 )
@@ -665,6 +687,18 @@ class MediaIndexStore:
             self._conn.execute(
                 "ALTER TABLE file_vectors ADD COLUMN decode_fallback INTEGER NOT NULL DEFAULT 0"
             )
+
+        if "unit_count" not in cols:
+            # Unit rows are shared across layouts. Snapshot their counts before re-extraction.
+            self._conn.execute(
+                "ALTER TABLE file_vectors ADD COLUMN unit_count INTEGER NOT NULL DEFAULT 1"
+            )
+            self._conn.execute("""
+                UPDATE file_vectors AS v SET unit_count=c.n
+                FROM (SELECT path,layout_space_id,COUNT(*) AS n FROM unit_vectors
+                      GROUP BY path,layout_space_id HAVING COUNT(*)>1) AS c
+                WHERE c.path=v.path AND c.layout_space_id=v.layout_space_id
+            """)
 
     def _migrate_units_provenance_columns(self) -> None:
         """Add extraction_key provenance column on legacy units tables."""
@@ -1050,9 +1084,9 @@ class MediaIndexStore:
             INSERT INTO file_vectors (
                 path, layout_space_id, source_size, source_mtime_ns,
                 source_sha256, dim, vector_blob, updated_at, pipeline_sig,
-                extraction_key, decode_fallback
+                extraction_key, decode_fallback,unit_count
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?)
             ON CONFLICT(path, layout_space_id) DO UPDATE SET
                 source_size = excluded.source_size,
                 source_mtime_ns = excluded.source_mtime_ns,
@@ -1062,7 +1096,8 @@ class MediaIndexStore:
                 updated_at = excluded.updated_at,
                 pipeline_sig = excluded.pipeline_sig,
                 extraction_key = excluded.extraction_key,
-                decode_fallback = excluded.decode_fallback
+                decode_fallback = excluded.decode_fallback,
+                unit_count=excluded.unit_count
             """,
             (
                 rec.path,
@@ -1076,6 +1111,7 @@ class MediaIndexStore:
                 rec.pipeline_sig,
                 rec.extraction_key,
                 int(rec.decode_fallback),
+                max(1, len(rec.units)),
             ),
         )
         if rec.pipeline_sig:
@@ -1380,21 +1416,135 @@ class MediaIndexStore:
         ).fetchall()
         return {str(row["kind"]): int(row["n"]) for row in rows}
 
-    def load_vectors(
+    def list_layout_spaces(self, roots: Sequence[str] | None = None) -> list[tuple[str, int, int]]:
+        """Return (space, dimension, file count) for indexed layouts."""
+        where, params = _build_root_filter_sql(roots) if roots else ("1", [])
+        rows = self._conn.execute(
+            f"""
+            SELECT v.layout_space_id, v.dim, COUNT(*)
+            FROM file_vectors v JOIN files f ON f.path=v.path
+            WHERE {where} GROUP BY v.layout_space_id,v.dim ORDER BY v.layout_space_id,v.dim
+        """,
+            params,
+        )
+        return [(str(r[0]), int(r[1]), int(r[2])) for r in rows]
+
+    def get_vectors_for_space(
         self,
-        *,
         layout_space_id: str,
+        *,
+        paths: Sequence[str] | None = None,
         roots: Sequence[str] | None = None,
-        kinds: Sequence[str] | None = None,
-        since_updated_at: float | None = None,
-    ) -> list[VectorRow]:
-        """Load indexed layout vectors filtered by optional roots, kinds, and update cursor."""
-        clauses = ["v.layout_space_id = ?"]
-        params: list[object] = [layout_space_id]
+    ) -> dict[str, np.ndarray]:
+        return {
+            r.path: r.vector
+            for r in self.load_vectors(layout_space_id=layout_space_id, paths=paths, roots=roots)
+        }
+
+    def get_layout(self, key: str, digest: str) -> tuple[np.ndarray, float, float, str] | None:
+        row = self._conn.execute(
+            """
+            SELECT coords_blob, path_count, scale_p98, fit_seconds, params_json
+            FROM manifold_layouts
+            WHERE cache_key=? AND catalog_digest=?
+        """,
+            (key, digest),
+        ).fetchone()
+        if row is None:
+            return None
+        coords = np.frombuffer(row[0], dtype="<f4").reshape(row[1], 3)
+        return coords, float(row[2]), float(row[3]), str(json.loads(row[4])["device_used"])
+
+    def put_layout(
+        self,
+        key: str,
+        *,
+        method: str,
+        weights_json: str,
+        params_json: str,
+        digest: str,
+        paths: Sequence[str],
+        coords: np.ndarray,
+        scale: float,
+        seconds: float,
+        generation: int,
+    ) -> None:
+        with self._write_transaction() as now:
+            if generation != self.vector_generation():
+                return
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO manifold_layouts
+                (cache_key,method,space_weights_json,params_json,catalog_digest,path_count,
+                 paths_json,coords_blob,scale_p98,fit_seconds,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)
+            """,
+                (
+                    key,
+                    method,
+                    weights_json,
+                    params_json,
+                    digest,
+                    len(paths),
+                    json.dumps(paths),
+                    coords.astype("<f4", copy=False).tobytes(),
+                    scale,
+                    seconds,
+                    now,
+                ),
+            )
+
+    @staticmethod
+    def _layout_filters(
+        layout_space_id: str | Sequence[str],
+        paths: Sequence[str] | None,
+        roots: Sequence[str] | None,
+    ) -> tuple[list[str], list[object]]:
+        # Read every component of a mix in one SQLite snapshot, even for large path sets.
+        if isinstance(layout_space_id, str):
+            clauses = ["v.layout_space_id = ?"]
+            params: list[object] = [layout_space_id]
+        else:
+            clauses = ["v.layout_space_id IN (SELECT value FROM json_each(?))"]
+            params = [json.dumps(list(layout_space_id))]
+        if paths is not None:
+            clauses.append("v.path IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(list(paths)))
         if roots:
             root_sql, root_params = _build_root_filter_sql(roots)
             clauses.append(root_sql)
             params.extend(root_params)
+        return clauses, params
+
+    def layout_stamps(
+        self, space_ids: Sequence[str], paths: Sequence[str] | None, roots: Sequence[str] | None
+    ) -> dict[str, float]:
+        """Latest component stamp per complete path, without fetching vector blobs."""
+        clauses, params = self._layout_filters(space_ids, paths, roots)
+        rows = self._conn.execute(
+            f"""
+            SELECT v.path, MAX(v.updated_at) FROM file_vectors v JOIN files f ON f.path=v.path
+            WHERE {" AND ".join(clauses)}
+            GROUP BY v.path HAVING COUNT(*)=? ORDER BY v.path
+        """,
+            [*params, len(space_ids)],
+        )
+        return {str(row[0]): float(row[1]) for row in rows}
+
+    def load_vectors(
+        self,
+        *,
+        layout_space_id: str | Sequence[str],
+        paths: Sequence[str] | None = None,
+        roots: Sequence[str] | None = None,
+        kinds: Sequence[str] | None = None,
+        since_updated_at: float | None = None,
+        strict_embedding: bool = False,
+    ) -> list[VectorRow]:
+        """Load indexed layout vectors filtered by optional roots, kinds, and update cursor."""
+        clauses, params = self._layout_filters(layout_space_id, paths, roots)
+        if strict_embedding:
+            clauses.append("v.decode_fallback = 0")
         if kinds:
             placeholders = ",".join("?" for _ in kinds)
             clauses.append(f"f.kind IN ({placeholders})")
@@ -1405,11 +1555,11 @@ class MediaIndexStore:
 
         sql = f"""
             SELECT f.path, f.root_path, f.kind, v.layout_space_id, v.dim, v.vector_blob,
-                v.updated_at
+                v.updated_at, v.source_sha256, v.unit_count
             FROM files f
             JOIN file_vectors v ON v.path = f.path
             WHERE {" AND ".join(clauses)}
-            ORDER BY f.path
+            ORDER BY f.path,v.layout_space_id
         """
         rows = self._conn.execute(sql, params).fetchall()
         out: list[VectorRow] = []
@@ -1423,6 +1573,8 @@ class MediaIndexStore:
                     layout_space_id=str(row["layout_space_id"]),
                     vector=vec,
                     updated_at=float(row["updated_at"]),
+                    source_sha256=str(row["source_sha256"]),
+                    unit_count=max(1, int(row["unit_count"])),
                 )
             )
         return out
