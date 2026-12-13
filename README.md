@@ -15,10 +15,16 @@ them needs to run anything in the background.
   native video segments and text in one space; `peak_vram_mib = 7168 MiB`). It won the
   `poipoi300/media-index#2` bakeoff on macro MRR and passes the layout PCA gate; see
   [evals/results/bakeoff_public_v1.md](evals/results/bakeoff_public_v1.md) and
-  [evals/results/pca_gate_v1.md](evals/results/pca_gate_v1.md).
+  [evals/results/pca_gate_v1.md](evals/results/pca_gate_v1.md). Text queries use a retrieval
+  instruction that raised macro MRR from 0.780 to 0.828; see
+  [evals/results/query_instruction_v1.md](evals/results/query_instruction_v1.md).
   `google/siglip2-so400m-patch14-384` (`3840 MiB`) and `google/siglip2-base-patch16-224`
   (`2048 MiB`) remain available via `--model` for a lighter image-only layout; their
   evaluation is in [evals/results/image_layout_eval_v1.md](evals/results/image_layout_eval_v1.md).
+- Vision-only layout encoders, also via `--model`: `facebook/dinov2-with-registers-large`
+  (`2304 MiB`) groups images by appearance, and `SmilingWolf/wd-eva02-large-tagger-v3`
+  (`3072 MiB`, needs the `tagger` extra) is tuned for anime-style art. They have no text
+  tower, so text queries fail with `unsupported_modality`.
 - Default audio models (`poipoi300/media-index#3`): the ParaSpeechCLAP voice captioner
   when torch and transformers are installed (the `gpu` extra), and Whisper `small`
   transcripts when faster-whisper imports (the `audio` extra). They run on the device the GPU
