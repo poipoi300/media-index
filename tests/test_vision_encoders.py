@@ -29,6 +29,10 @@ from media_index.transformers_backend import (
 )
 
 DINOV2 = "facebook/dinov2-with-registers-large"
+DINOV3_VITB = "facebook/dinov3-vitb16-pretrain-lvd1689m"
+DINOV3_VITL = "facebook/dinov3-vitl16-pretrain-lvd1689m"
+DINOV3_VITH = "facebook/dinov3-vith16plus-pretrain-lvd1689m"
+DINOV3_CNX = "facebook/dinov3-convnext-large-pretrain-lvd1689m"
 WD_TAGGER = "SmilingWolf/wd-eva02-large-tagger-v3"
 QWEN = "Qwen/Qwen3-VL-Embedding-2B"
 
@@ -124,6 +128,10 @@ def _backend(model_id: str, model: Any, **kwargs: Any) -> TransformersLayoutBack
     ("model_id", "dim", "vram", "batch_size", "supports_text"),
     [
         (DINOV2, 2048, 2304, 32, False),
+        (DINOV3_VITB, 1536, 2048, 32, False),
+        (DINOV3_VITL, 2048, 2560, 32, False),
+        (DINOV3_VITH, 2560, 4096, 16, False),
+        (DINOV3_CNX, 1536, 2816, 32, False),
         (WD_TAGGER, 1024, 3072, 32, False),
         (QWEN, 2048, 7168, 8, True),
         ("google/siglip2-so400m-patch14-384", 1152, 3840, 16, True),
@@ -139,7 +147,10 @@ def test_registry_metadata(
     assert _backend(model_id, SimpleNamespace()).supports_text is supports_text
 
 
-@pytest.mark.parametrize("model_id", [DINOV2, WD_TAGGER])
+@pytest.mark.parametrize(
+    "model_id",
+    [DINOV2, DINOV3_VITB, DINOV3_VITL, DINOV3_VITH, DINOV3_CNX, WD_TAGGER],
+)
 def test_vision_only_backends_reject_text(model_id: str) -> None:
     backend = _backend(model_id, SimpleNamespace())
     calls: list[Callable[[], object]] = [
@@ -247,6 +258,522 @@ def test_dinov2_loads_through_automodel(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(backend, "_transformers", SimpleNamespace(AutoModel=auto_model))
     backend.encode_image_bytes([("a", _png(Image.new("RGB", (8, 8))))])
     assert loaded == [DINOV2]
+
+
+# --------------------------------------------------------------------------- DINOv3
+
+
+class _Dinov3ConvNextModel:
+    """Returns ConvNeXt pooler_output (and optional hidden fallback) and records its input."""
+
+    def __init__(self, *, with_pooler: bool = True, dim: int = 1536) -> None:
+        self.with_pooler = with_pooler
+        self.dim = dim
+        self.pixels: _Tensor | None = None
+
+    def __call__(self, *, pixel_values: _Tensor) -> SimpleNamespace:
+        self.pixels = pixel_values
+        batch = pixel_values.shape[0]
+        pooled = np.zeros((batch, self.dim), dtype=np.float32)
+        pooled[:, 0] = 3.0
+        pooled[:, 1] = 4.0
+        hidden = np.zeros((batch, 5, self.dim), dtype=np.float32)
+        hidden[:, 0, :] = pooled
+        hidden[:, 1:, 2] = 999.0  # Spatial tokens must not alter pooler_output.
+        return SimpleNamespace(
+            pooler_output=_Tensor(pooled) if self.with_pooler else None,
+            last_hidden_state=_Tensor(hidden),
+        )
+
+
+@pytest.mark.parametrize("registers", [0, 4])
+def test_dinov3_vit_balances_cls_and_patch_tokens_and_uses_384_input(registers: int) -> None:
+    model = _Dinov2Model(registers)
+    backend = _backend(DINOV3_VITL, model)
+    vecs, errors = backend.encode_image_bytes(
+        [("wide", _png(Image.new("RGB", (64, 32), (255, 0, 0))))]
+    )
+    assert not errors
+    assert model.pixels is not None
+    assert model.pixels.shape == (1, 3, 384, 384)
+    assert model.pixels.dtypes == ["bfloat16"]
+    expected = np.zeros(2048, dtype=np.float32)
+    expected[0] = np.sqrt(0.5)
+    expected[1024 + 1] = expected[1024 + 2] = 0.5
+    np.testing.assert_allclose(vecs["wide"], expected, atol=1e-6)
+
+
+@pytest.mark.parametrize("with_pooler", [True, False])
+def test_dinov3_convnext_uses_pooler_output_and_384_input(with_pooler: bool) -> None:
+    model = _Dinov3ConvNextModel(with_pooler=with_pooler, dim=1536)
+    backend = _backend(DINOV3_CNX, model)
+    vecs, errors = backend.encode_image_bytes(
+        [("tall", _png(Image.new("RGB", (32, 64), (0, 255, 0))))]
+    )
+    assert not errors
+    assert model.pixels is not None
+    assert model.pixels.shape == (1, 3, 384, 384)
+    assert model.pixels.dtypes == ["bfloat16"]
+    expected = np.zeros(1536, dtype=np.float32)
+    expected[0] = 0.6
+    expected[1] = 0.8
+    np.testing.assert_allclose(vecs["tall"], expected, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("cfg", "expected_family", "expected_dim"),
+    [
+        (SimpleNamespace(model_type="dinov2", hidden_size=384), "dinov2", 768),
+        (SimpleNamespace(model_type="dinov2_with_registers", hidden_size=768), "dinov2", 1536),
+        (SimpleNamespace(model_type="dinov3_vit", hidden_size=1024), "dinov3_vit", 2048),
+        (
+            SimpleNamespace(model_type="dinov3_convnext", hidden_sizes=[192, 384, 768, 1536]),
+            "dinov3_convnext",
+            1536,
+        ),
+    ],
+)
+def test_dinov2_and_dinov3_auto_infer_family_and_dim_from_config(
+    monkeypatch: pytest.MonkeyPatch,
+    cfg: SimpleNamespace,
+    expected_family: str,
+    expected_dim: int,
+) -> None:
+    fake_torch = SimpleNamespace(
+        float32="float32",
+        bfloat16="bfloat16",
+        float16="float16",
+        cuda=SimpleNamespace(is_available=lambda: False, device_count=lambda: 0),
+        device=str,
+        inference_mode=_InferenceMode,
+        from_numpy=_Tensor,
+    )
+    fake_tf = SimpleNamespace(AutoConfig=SimpleNamespace(from_pretrained=lambda *_a, **_kw: cfg))
+    monkeypatch.setattr(
+        "media_index.transformers_backend._require_torch_and_transformers",
+        lambda: (fake_torch, fake_tf),
+    )
+    backend = TransformersLayoutBackend("custom/local-dino-snapshot")
+    assert backend.family == expected_family
+    assert backend.dim == expected_dim
+    assert backend.supports_text is False
+
+
+def test_non_registry_dinov3_reads_checkpoint_normalization_recipe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SAT-493M or custom DINOv3 checkpoints use their preprocessor_config mean/std and fill."""
+    sat_mean = (0.430, 0.411, 0.296)
+    sat_std = (0.213, 0.156, 0.143)
+    cfg = SimpleNamespace(model_type="dinov3_vit", hidden_size=1024)
+    proc = SimpleNamespace(image_mean=list(sat_mean), image_std=list(sat_std))
+    fake_torch = SimpleNamespace(
+        float32="float32",
+        bfloat16="bfloat16",
+        float16="float16",
+        cuda=SimpleNamespace(is_available=lambda: False, device_count=lambda: 0),
+        device=str,
+        inference_mode=_InferenceMode,
+        from_numpy=_Tensor,
+    )
+    fake_tf = SimpleNamespace(
+        AutoConfig=SimpleNamespace(from_pretrained=lambda *_a, **_kw: cfg),
+        AutoImageProcessor=SimpleNamespace(from_pretrained=lambda *_a, **_kw: proc),
+    )
+    monkeypatch.setattr(
+        "media_index.transformers_backend._require_torch_and_transformers",
+        lambda: (fake_torch, fake_tf),
+    )
+    model = _Dinov2Model(4)
+    backend = _backend("facebook/dinov3-vitl16-pretrain-sat493m", model)
+    backend.encode_image_bytes([("wide", _png(Image.new("RGB", (64, 32), (255, 0, 0))))])
+    assert model.pixels is not None
+    pixels = model.pixels.data[0]
+    mean_arr, std_arr = np.array(sat_mean), np.array(sat_std)
+    np.testing.assert_allclose(
+        pixels[:, 192, 192], ([1.0, 0.0, 0.0] - mean_arr) / std_arr, atol=1e-5
+    )
+    expected_fill = np.array([round(c * 255.0) for c in sat_mean]) / 255.0
+    np.testing.assert_allclose(pixels[:, 2, 192], (expected_fill - mean_arr) / std_arr, atol=1e-5)
+
+
+def test_non_registry_dinov3_propagates_processor_load_errors_but_allows_404(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Non-404 processor load failures raise at init instead of falling back to ImageNet."""
+    cfg = SimpleNamespace(model_type="dinov3_vit", hidden_size=1024)
+    fake_torch = SimpleNamespace(
+        float32="float32",
+        bfloat16="bfloat16",
+        float16="float16",
+        cuda=SimpleNamespace(is_available=lambda: False, device_count=lambda: 0),
+        device=str,
+        inference_mode=_InferenceMode,
+        from_numpy=_Tensor,
+    )
+
+    class LocalEntryNotFoundError(OSError):
+        pass
+
+    class RemoteEntryNotFoundError(OSError):
+        pass
+
+    def fail_503(*_args: Any, **_kwargs: Any) -> Any:
+        try:
+            raise LocalEntryNotFoundError("503 Service Unavailable")
+        except LocalEntryNotFoundError as cause:
+            raise OSError("Hub unavailable") from cause
+
+    fake_tf_503 = SimpleNamespace(
+        AutoConfig=SimpleNamespace(from_pretrained=lambda *_a, **_kw: cfg),
+        AutoImageProcessor=SimpleNamespace(from_pretrained=fail_503),
+    )
+    monkeypatch.setattr(
+        "media_index.transformers_backend._require_torch_and_transformers",
+        lambda: (fake_torch, fake_tf_503),
+    )
+    with pytest.raises(OSError, match="Hub unavailable"):
+        TransformersLayoutBackend("facebook/dinov3-vitl16-pretrain-sat493m")
+
+    def fail_404(*_args: Any, **_kwargs: Any) -> Any:
+        try:
+            raise RemoteEntryNotFoundError("404 Not Found")
+        except RemoteEntryNotFoundError as cause:
+            raise OSError("missing preprocessor_config.json") from cause
+
+    fake_tf_404 = SimpleNamespace(
+        AutoConfig=SimpleNamespace(from_pretrained=lambda *_a, **_kw: cfg),
+        AutoImageProcessor=SimpleNamespace(from_pretrained=fail_404),
+    )
+    monkeypatch.setattr(
+        "media_index.transformers_backend._require_torch_and_transformers",
+        lambda: (fake_torch, fake_tf_404),
+    )
+    ok = TransformersLayoutBackend("custom/bare-dinov3")
+    assert ok._vision_preprocess is not None
+    assert ok._vision_preprocess.mean == pytest.approx((0.485, 0.456, 0.406))
+
+    # A local snapshot with a corrupt preprocessor_config.json must raise at init.
+    bad_dir = tmp_path / "corrupt-dinov3"
+    bad_dir.mkdir()
+    (bad_dir / "preprocessor_config.json").write_text("{corrupt json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        TransformersLayoutBackend(str(bad_dir))
+
+
+def test_non_registry_hub_download_handles_404_fallback_503_and_offline_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Production hf_hub_download handles 404, processor_config fallback, 503, and offline cache."""
+    try:
+        hh_mod = importlib.import_module("huggingface_hub")
+        hh_errors = importlib.import_module("huggingface_hub.errors")
+        cached_no_exist: Any = hh_mod._CACHED_NO_EXIST
+        remote_404_cls: Any = hh_errors.RemoteEntryNotFoundError
+        local_not_found_cls: type[Exception] = hh_errors.LocalEntryNotFoundError
+        gated_cls: Any = hh_errors.GatedRepoError
+        dummy_resp = SimpleNamespace(
+            status_code=404, headers={}, request=SimpleNamespace(url="http://hub.test")
+        )
+
+        def _make_remote_404() -> Exception:
+            exc: Exception = remote_404_cls("404 Not Found", response=dummy_resp)
+            return exc
+
+        def _make_local_not_found(msg: str) -> Exception:
+            return local_not_found_cls(msg)
+
+        def _make_gated() -> Exception:
+            exc: Exception = gated_cls("401 Gated", response=dummy_resp)
+            return exc
+    except ImportError:
+        cached_no_exist = object()
+
+        class _FallbackRemote404(OSError):
+            pass
+
+        _FallbackRemote404.__name__ = "RemoteEntryNotFoundError"
+
+        class _FallbackLocalNotFound(OSError):
+            pass
+
+        _FallbackLocalNotFound.__name__ = "LocalEntryNotFoundError"
+
+        class _FallbackGated(OSError):
+            pass
+
+        _FallbackGated.__name__ = "GatedRepoError"
+
+        local_not_found_cls = _FallbackLocalNotFound
+
+        def _make_remote_404() -> Exception:
+            return _FallbackRemote404("404 Not Found")
+
+        def _make_local_not_found(msg: str) -> Exception:
+            return _FallbackLocalNotFound(msg)
+
+        def _make_gated() -> Exception:
+            return _FallbackGated("401 Gated")
+
+    cfg = SimpleNamespace(model_type="dinov3_vit", hidden_size=1024)
+    fake_torch = SimpleNamespace(
+        float32="float32",
+        bfloat16="bfloat16",
+        float16="float16",
+        cuda=SimpleNamespace(is_available=lambda: False, device_count=lambda: 0),
+        device=str,
+        inference_mode=_InferenceMode,
+        from_numpy=_Tensor,
+    )
+
+    def _wire_hub(download_fn: Any, cache_fn: Any) -> None:
+        fake_tf = SimpleNamespace(
+            AutoConfig=SimpleNamespace(from_pretrained=lambda *_a, **_kw: cfg),
+            utils=SimpleNamespace(
+                hub=SimpleNamespace(
+                    hf_hub_download=download_fn,
+                    try_to_load_from_cache=cache_fn,
+                    _CACHED_NO_EXIST=cached_no_exist,
+                )
+            ),
+        )
+        monkeypatch.setattr(
+            "media_index.transformers_backend._require_torch_and_transformers",
+            lambda: (fake_torch, fake_tf),
+        )
+
+    # 1) Both preprocessor_config.json and processor_config.json 404 -> family defaults.
+    seen_both_404: list[str] = []
+
+    def dl_both_404(_repo: str, name: str, **_kw: Any) -> str:
+        seen_both_404.append(name)
+        raise _make_remote_404()
+
+    _wire_hub(dl_both_404, lambda *_a, **_kw: None)
+    bare = TransformersLayoutBackend("org/bare-dinov3", family="dinov2", dim=128)
+    assert seen_both_404 == ["preprocessor_config.json", "processor_config.json"]
+    assert bare._vision_preprocess is not None
+    assert bare._vision_preprocess.mean == pytest.approx((0.485, 0.456, 0.406))
+
+    # 2) preprocessor_config.json 404 -> falls through to processor_config.json (SAT-493M).
+    sat_cfg = tmp_path / "processor_config.json"
+    sat_cfg.write_text(
+        '{"image_processor": {"image_mean": [0.430, 0.411, 0.296], '
+        '"image_std": [0.213, 0.156, 0.143]}}',
+        encoding="utf-8",
+    )
+
+    def dl_second(_repo: str, name: str, **_kw: Any) -> str:
+        if name == "preprocessor_config.json":
+            raise _make_remote_404()
+        return str(sat_cfg)
+
+    _wire_hub(dl_second, lambda *_a, **_kw: None)
+    sat = TransformersLayoutBackend("facebook/dinov3-vitl16-pretrain-sat493m")
+    assert sat._vision_preprocess is not None
+    assert sat._vision_preprocess.mean == pytest.approx((0.430, 0.411, 0.296))
+    assert sat._vision_preprocess.std == pytest.approx((0.213, 0.156, 0.143))
+
+    # 3) 503 uncached -> raises LocalEntryNotFoundError at init.
+    _wire_hub(
+        lambda *_a, **_kw: (_ for _ in ()).throw(_make_local_not_found("503 Service Unavailable")),
+        lambda *_a, **_kw: None,
+    )
+    with pytest.raises(local_not_found_cls):
+        TransformersLayoutBackend("facebook/dinov3-vitl16-pretrain-sat493m")
+
+    # 4) Offline with both files confirmed absent via _CACHED_NO_EXIST -> family defaults.
+    _wire_hub(
+        lambda *_a, **_kw: (_ for _ in ()).throw(_make_local_not_found("offline cache miss")),
+        lambda *_a, **_kw: cached_no_exist,
+    )
+    offline_absent = TransformersLayoutBackend(
+        "org/bare-dinov3", family="dinov2", dim=128, local_files_only=True
+    )
+    assert offline_absent._vision_preprocess is not None
+    assert offline_absent._vision_preprocess.mean == pytest.approx((0.485, 0.456, 0.406))
+
+    # 5) Offline with unknown cache status (None) -> still raises.
+    _wire_hub(
+        lambda *_a, **_kw: (_ for _ in ()).throw(_make_local_not_found("offline cache miss")),
+        lambda *_a, **_kw: None,
+    )
+    with pytest.raises(local_not_found_cls):
+        TransformersLayoutBackend(
+            "org/unknown-dinov3", family="dinov2", dim=128, local_files_only=True
+        )
+
+    # 6) Gated repo -> actionable RuntimeError.
+    _wire_hub(
+        lambda *_a, **_kw: (_ for _ in ()).throw(_make_gated()),
+        lambda *_a, **_kw: None,
+    )
+    with pytest.raises(RuntimeError, match="hf auth login"):
+        TransformersLayoutBackend("org/gated-dinov3", family="dinov2", dim=128)
+
+
+def test_non_registry_real_hub_client_404_processor_config_and_offline_no_exist(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Real transformers + huggingface_hub handle 404, processor_config, and offline .no_exist."""
+    import http.server
+    import json as _json
+    import socketserver
+    import threading
+
+    real_torch = pytest.importorskip("torch")
+    real_tf = pytest.importorskip("transformers")
+    hh_constants = pytest.importorskip("huggingface_hub.constants")
+    hh_errors = pytest.importorskip("huggingface_hub.errors")
+
+    monkeypatch.setattr(
+        "media_index.transformers_backend._require_torch_and_transformers",
+        lambda: (real_torch, real_tf),
+    )
+
+    repo_files: dict[str, dict[str, str]] = {
+        "o/bare": {},
+        "o/sat": {
+            "processor_config.json": _json.dumps(
+                {"image_mean": [0.430, 0.411, 0.296], "image_std": [0.213, 0.156, 0.143]}
+            )
+        },
+        "o/corrupt": {
+            "preprocessor_config.json": "{not valid json",
+        },
+    }
+
+    requests_seen: list[tuple[str, str]] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args: Any) -> None:
+            return None
+
+        def _serve(self, *, head_only: bool) -> None:
+            parts = self.path.strip("/").split("/")
+            repo = f"{parts[0]}/{parts[1]}" if len(parts) >= 2 else ""
+            name = parts[-1] if parts else ""
+            requests_seen.append((repo, name))
+            content = repo_files.get(repo, {}).get(name)
+            if content is not None:
+                body = content.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("X-Repo-Commit", "a" * 40)
+                self.send_header("ETag", f'"etag-{name}"')
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.send_header("X-Error-Code", "EntryNotFound")
+            self.send_header("X-Repo-Commit", "a" * 40)
+            self.end_headers()
+
+        def do_HEAD(self) -> None:
+            self._serve(head_only=True)
+
+        def do_GET(self) -> None:
+            self._serve(head_only=False)
+
+    srv = socketserver.TCPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        cache_dir = str(tmp_path / "hf_cache")
+        endpoint = f"http://127.0.0.1:{port}"
+        monkeypatch.setattr(hh_constants, "ENDPOINT", endpoint)
+        monkeypatch.setattr(
+            hh_constants,
+            "HUGGINGFACE_CO_URL_TEMPLATE",
+            endpoint + "/{repo_id}/resolve/{revision}/{filename}",
+        )
+        monkeypatch.setattr(hh_constants, "HF_HUB_CACHE", cache_dir)
+
+        # Online 404 on both configs -> falls back cleanly to family defaults.
+        bare_online = TransformersLayoutBackend("o/bare", family="dinov2", dim=128)
+        assert bare_online._vision_preprocess is not None
+        assert bare_online._vision_preprocess.mean == pytest.approx((0.485, 0.456, 0.406))
+        assert ("o/bare", "preprocessor_config.json") in requests_seen
+        assert ("o/bare", "processor_config.json") in requests_seen
+
+        # Offline re-open of the same repo uses the cached .no_exist markers.
+        bare_offline = TransformersLayoutBackend(
+            "o/bare", family="dinov2", dim=128, local_files_only=True
+        )
+        assert bare_offline._vision_preprocess is not None
+        assert bare_offline._vision_preprocess.mean == pytest.approx((0.485, 0.456, 0.406))
+
+        # Online 404 on preprocessor_config.json -> reads processor_config.json (SAT-493M).
+        sat_online = TransformersLayoutBackend("o/sat", family="dinov3_vit", dim=128)
+        assert sat_online._vision_preprocess is not None
+        assert sat_online._vision_preprocess.mean == pytest.approx((0.430, 0.411, 0.296))
+        assert sat_online._vision_preprocess.std == pytest.approx((0.213, 0.156, 0.143))
+
+        # Offline re-open of o/sat reads cached .no_exist + cached processor_config.json.
+        sat_offline = TransformersLayoutBackend(
+            "o/sat", family="dinov3_vit", dim=128, local_files_only=True
+        )
+        assert sat_offline._vision_preprocess is not None
+        assert sat_offline._vision_preprocess.mean == pytest.approx((0.430, 0.411, 0.296))
+
+        # Corrupt JSON from Hub raises JSONDecodeError at init.
+        with pytest.raises(_json.JSONDecodeError):
+            TransformersLayoutBackend("o/corrupt", family="dinov3_vit", dim=128)
+
+        # Offline unknown repo (no cache, no .no_exist) -> raises LocalEntryNotFoundError.
+        with pytest.raises(hh_errors.LocalEntryNotFoundError):
+            TransformersLayoutBackend(
+                "o/never-seen", family="dinov2", dim=128, local_files_only=True
+            )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_gated_repo_error_surfaces_actionable_hf_instructions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class GatedRepoError(OSError):
+        pass
+
+    def fail_gated(*_args: Any, **_kwargs: Any) -> Any:
+        try:
+            raise GatedRepoError("401 Client Error: GatedRepo")
+        except GatedRepoError as cause:
+            raise OSError("You are trying to access a gated repo.") from cause
+
+    backend = TransformersLayoutBackend(DINOV3_VITL)
+    monkeypatch.setattr(
+        backend,
+        "_transformers",
+        SimpleNamespace(AutoModel=SimpleNamespace(from_pretrained=fail_gated)),
+    )
+    with pytest.raises(RuntimeError, match="hf auth login") as exc_info:
+        backend.encode_image_bytes([("a", _png(Image.new("RGB", (8, 8))))])
+    assert DINOV3_VITL in str(exc_info.value)
+    assert "HF_TOKEN" in str(exc_info.value)
+
+    fake_torch = SimpleNamespace(
+        float32="float32",
+        bfloat16="bfloat16",
+        float16="float16",
+        cuda=SimpleNamespace(is_available=lambda: False, device_count=lambda: 0),
+        device=str,
+        inference_mode=_InferenceMode,
+        from_numpy=_Tensor,
+    )
+    fake_tf = SimpleNamespace(AutoConfig=SimpleNamespace(from_pretrained=fail_gated))
+    monkeypatch.setattr(
+        "media_index.transformers_backend._require_torch_and_transformers",
+        lambda: (fake_torch, fake_tf),
+    )
+    with pytest.raises(RuntimeError, match="hf auth login"):
+        TransformersLayoutBackend("facebook/dinov3-vit7b16-pretrain-lvd1689m")
 
 
 # --------------------------------------------------------------------------- WD tagger

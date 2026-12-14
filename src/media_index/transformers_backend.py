@@ -6,14 +6,17 @@ import gc
 import importlib
 import importlib.util
 import io
+import json
 import math
 import os
+import sys
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from itertools import batched
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -27,7 +30,7 @@ from media_index.protocol import (
     make_layout_space_id,
 )
 
-ModelFamily = Literal["siglip", "qwen3_vl", "dinov2", "wd_tagger"]
+ModelFamily = Literal["siglip", "qwen3_vl", "dinov2", "dinov3_vit", "dinov3_convnext", "wd_tagger"]
 DtypeName = Literal["float32", "bfloat16", "float16"]
 
 QWEN3_VL_IMAGE_FACTOR = 32
@@ -63,6 +66,20 @@ class SquarePreprocess:
 VISION_ONLY_PREPROCESS: Mapping[ModelFamily, SquarePreprocess] = {
     "dinov2": SquarePreprocess(
         size=336,
+        fill=NEUTRAL_FILL,
+        mean=(0.485, 0.456, 0.406),
+        std=(0.229, 0.224, 0.225),
+    ),
+    # DINOv3 ViTs use patch_size=16 and ConvNeXt has total stride 32: 384 gives a 24x24 patch
+    # grid (matching DINOv2's 336/14=24x24) and divides evenly by 32 for ConvNeXt.
+    "dinov3_vit": SquarePreprocess(
+        size=384,
+        fill=NEUTRAL_FILL,
+        mean=(0.485, 0.456, 0.406),
+        std=(0.229, 0.224, 0.225),
+    ),
+    "dinov3_convnext": SquarePreprocess(
+        size=384,
         fill=NEUTRAL_FILL,
         mean=(0.485, 0.456, 0.406),
         std=(0.229, 0.224, 0.225),
@@ -134,6 +151,48 @@ KNOWN_LAYOUT_MODELS: dict[str, LayoutModelSpec] = {
         family="dinov2",
         dim=2048,  # 1024-d CLS token + 1024-d mean patch token.
         peak_vram_mib=2304,  # 1938 MiB NVML peak, by the evals/image_layout_eval.py rule.
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        preprocess_version="v1",
+        batch_size=32,
+    ),
+    # DINOv3 checkpoints are gated on Hugging Face; VRAM budgets below are calibrated from
+    # real DINOv3 architectures with random weights on RTX 5090 (pending live weight verification).
+    "facebook/dinov3-vitb16-pretrain-lvd1689m": LayoutModelSpec(
+        model_id="facebook/dinov3-vitb16-pretrain-lvd1689m",
+        family="dinov3_vit",
+        dim=1536,  # 768-d CLS token + 768-d mean patch token.
+        peak_vram_mib=2048,
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        preprocess_version="v1",
+        batch_size=32,
+    ),
+    "facebook/dinov3-vitl16-pretrain-lvd1689m": LayoutModelSpec(
+        model_id="facebook/dinov3-vitl16-pretrain-lvd1689m",
+        family="dinov3_vit",
+        dim=2048,  # 1024-d CLS token + 1024-d mean patch token.
+        peak_vram_mib=2560,
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        preprocess_version="v1",
+        batch_size=32,
+    ),
+    "facebook/dinov3-vith16plus-pretrain-lvd1689m": LayoutModelSpec(
+        model_id="facebook/dinov3-vith16plus-pretrain-lvd1689m",
+        family="dinov3_vit",
+        dim=2560,  # 1280-d CLS token + 1280-d mean patch token.
+        peak_vram_mib=4096,
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        preprocess_version="v1",
+        batch_size=16,
+    ),
+    "facebook/dinov3-convnext-large-pretrain-lvd1689m": LayoutModelSpec(
+        model_id="facebook/dinov3-convnext-large-pretrain-lvd1689m",
+        family="dinov3_convnext",
+        dim=1536,  # 1536-d LayerNorm(GlobalAvgPool(last_stage)) pooler_output.
+        peak_vram_mib=2816,
         gpu_dtype="bfloat16",
         cpu_dtype="bfloat16",
         preprocess_version="v1",
@@ -375,6 +434,226 @@ def smart_resize_qwen3_vl(
     return rgb.resize((w_bar, h_bar), Image.Resampling.BICUBIC)
 
 
+def _is_gated_repo_error(exc: BaseException) -> bool:
+    """Return whether ``exc`` or its cause/context chain is a HF ``GatedRepoError``."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if type(cur).__name__ == "GatedRepoError":
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _gated_repo_error(model_id: str) -> RuntimeError:
+    return RuntimeError(
+        f"Hugging Face model {model_id!r} is gated and requires access approval plus "
+        f"authentication. Request access at https://huggingface.co/{model_id}, then "
+        "authenticate with 'hf auth login' or set HF_TOKEN."
+    )
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+def _rgb_float_triple(value: Any) -> tuple[float, float, float] | None:
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        return None
+    try:
+        vals = [float(x) for x in value]
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(x) for x in vals):
+        return None
+    return (vals[0], vals[1], vals[2])
+
+
+def _is_absent_entry_error(exc: BaseException) -> bool:
+    """Return whether ``exc`` proves a Hub repo lacks the file (404), never 503/offline."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        name = type(cur).__name__
+        if name in {"EntryNotFoundError", "RemoteEntryNotFoundError"}:
+            return True
+        if name == "LocalEntryNotFoundError":
+            return False
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _is_local_entry_not_found_error(exc: BaseException) -> bool:
+    """Return whether ``exc`` or its cause/context chain is ``LocalEntryNotFoundError``."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if type(cur).__name__ == "LocalEntryNotFoundError":
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
+def _hub_api_for_transformers(
+    transformers_mod: Any,
+) -> tuple[Callable[..., Any], Callable[..., Any] | None, Any] | None:
+    """Return Hub download/cache helpers for real transformers modules."""
+    hub_utils = getattr(getattr(transformers_mod, "utils", None), "hub", None)
+    if hub_utils is None:
+        return None
+    hf_hub_download = getattr(hub_utils, "hf_hub_download", None)
+    try_to_load_from_cache = getattr(hub_utils, "try_to_load_from_cache", None)
+    cached_no_exist = getattr(hub_utils, "_CACHED_NO_EXIST", None)
+    if not callable(hf_hub_download):
+        try:
+            huggingface_hub = importlib.import_module("huggingface_hub")
+        except ImportError:
+            return None
+        hf_hub_download = getattr(huggingface_hub, "hf_hub_download", None)
+        if not callable(try_to_load_from_cache):
+            try_to_load_from_cache = getattr(huggingface_hub, "try_to_load_from_cache", None)
+        if cached_no_exist is None:
+            cached_no_exist = getattr(huggingface_hub, "_CACHED_NO_EXIST", None)
+    if not callable(hf_hub_download):
+        return None
+    return (
+        hf_hub_download,
+        try_to_load_from_cache if callable(try_to_load_from_cache) else None,
+        cached_no_exist,
+    )
+
+
+def _preprocess_from_mean_std(
+    base: SquarePreprocess,
+    mean_raw: Any,
+    std_raw: Any,
+) -> SquarePreprocess:
+    mean = _rgb_float_triple(mean_raw)
+    std = _rgb_float_triple(std_raw)
+    if mean is None or std is None or not all(s > 0.0 for s in std):
+        return base
+    fill = (
+        max(0, min(255, round(mean[0] * 255.0))),
+        max(0, min(255, round(mean[1] * 255.0))),
+        max(0, min(255, round(mean[2] * 255.0))),
+    )
+    return SquarePreprocess(
+        size=base.size,
+        fill=fill,
+        mean=mean,
+        std=std,
+        bgr=base.bgr,
+    )
+
+
+def _preprocess_from_json_file(base: SquarePreprocess, path: Path) -> SquarePreprocess:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, Mapping):
+        raise ValueError(f"Expected JSON object in image processor config {path}")
+    img_cfg = data.get("image_processor")
+    source = img_cfg if isinstance(img_cfg, Mapping) else data
+    return _preprocess_from_mean_std(base, source.get("image_mean"), source.get("image_std"))
+
+
+def _resolve_vision_preprocess(
+    model_id: str,
+    family: ModelFamily,
+    *,
+    transformers_mod: Any,
+    local_files_only: bool,
+    has_processor_factory: bool,
+) -> SquarePreprocess | None:
+    """Resolve padding and RGB normalization once at backend construction.
+
+    Curated registry entries use their calibrated recipe directly. Non-registry
+    DINOv2/DINOv3 checkpoints (such as SAT-493M satellite weights) read their
+    ``image_mean``/``image_std`` from ``preprocessor_config.json`` or
+    ``processor_config.json``; only confirmed absence falls back to family
+    defaults so Hub outages or corrupt configs never silently write wrong vectors.
+    """
+    base = VISION_ONLY_PREPROCESS.get(family)
+    if base is None:
+        return None
+    if model_id in KNOWN_LAYOUT_MODELS or family == "wd_tagger" or has_processor_factory:
+        return base
+
+    config_names = ("preprocessor_config.json", "processor_config.json")
+    local_dir = Path(model_id)
+    if local_dir.is_dir():
+        for name in config_names:
+            candidate = local_dir / name
+            if candidate.is_file():
+                return _preprocess_from_json_file(base, candidate)
+        return base
+
+    hub_api = _hub_api_for_transformers(transformers_mod)
+    if hub_api is not None:
+        hf_hub_download, try_to_load_from_cache, cached_no_exist = hub_api
+        for name in config_names:
+            try:
+                resolved_path = hf_hub_download(
+                    model_id,
+                    name,
+                    local_files_only=local_files_only,
+                )
+            except Exception as exc:
+                if _is_gated_repo_error(exc):
+                    raise _gated_repo_error(model_id) from exc
+                if _is_absent_entry_error(exc):
+                    continue
+                if (
+                    _is_local_entry_not_found_error(exc)
+                    and try_to_load_from_cache is not None
+                    and cached_no_exist is not None
+                    and try_to_load_from_cache(model_id, name) is cached_no_exist
+                ):
+                    continue
+                raise
+            if resolved_path is not None:
+                return _preprocess_from_json_file(base, Path(resolved_path))
+        return base
+
+    auto_img_proc = getattr(transformers_mod, "AutoImageProcessor", None)
+    if auto_img_proc is None:
+        return base
+    try:
+        proc = auto_img_proc.from_pretrained(model_id, local_files_only=local_files_only)
+    except Exception as exc:
+        if _is_gated_repo_error(exc):
+            raise _gated_repo_error(model_id) from exc
+        if _is_absent_entry_error(exc):
+            return base
+        raise
+    return _preprocess_from_mean_std(
+        base,
+        getattr(proc, "image_mean", None),
+        getattr(proc, "image_std", None),
+    )
+
+
+def _clear_dinov3_vit_cuda_caches() -> None:
+    """Clear transformers' module-level DINOv3 RoPE coordinate cache holding CUDA tensors."""
+    mod = sys.modules.get("transformers.models.dinov3_vit.modeling_dinov3_vit")
+    if mod is None:
+        return
+    fn = getattr(mod, "get_patches_center_coordinates", None)
+    if fn is None:
+        return
+    direct = getattr(fn, "cache_clear", None)
+    if callable(direct):
+        direct()
+    for cell in getattr(fn, "__closure__", None) or ():
+        with suppress(ValueError):
+            clear = getattr(cell.cell_contents, "cache_clear", None)
+            if callable(clear):
+                clear()
+
+
 def _infer_family_and_dim(
     model_id: str,
     *,
@@ -382,8 +661,16 @@ def _infer_family_and_dim(
     local_files_only: bool = False,
 ) -> tuple[ModelFamily, int]:
     """Read model family and embedding dimension from Hugging Face config."""
-    cfg = transformers_mod.AutoConfig.from_pretrained(model_id, local_files_only=local_files_only)
+    try:
+        cfg = transformers_mod.AutoConfig.from_pretrained(
+            model_id, local_files_only=local_files_only
+        )
+    except Exception as exc:
+        if _is_gated_repo_error(exc):
+            raise _gated_repo_error(model_id) from exc
+        raise
     model_type = str(getattr(cfg, "model_type", "")).lower()
+    raw_dim: Any = None
     if model_type in {"siglip", "siglip2"}:
         family: ModelFamily = "siglip"
         text_cfg = getattr(cfg, "text_config", None)
@@ -398,14 +685,32 @@ def _infer_family_and_dim(
         family = "qwen3_vl"
         text_cfg = getattr(cfg, "text_config", None)
         raw_dim = getattr(text_cfg, "hidden_size", None) or getattr(cfg, "hidden_size", None)
+    elif model_type in {"dinov2", "dinov2_with_registers"}:
+        family = "dinov2"
+        hidden = _positive_int(getattr(cfg, "hidden_size", None))
+        raw_dim = hidden * 2 if hidden is not None else None
+    elif model_type == "dinov3_vit":
+        family = "dinov3_vit"
+        hidden = _positive_int(getattr(cfg, "hidden_size", None))
+        raw_dim = hidden * 2 if hidden is not None else None
+    elif model_type == "dinov3_convnext":
+        family = "dinov3_convnext"
+        hidden_sizes = getattr(cfg, "hidden_sizes", None)
+        raw_dim = (
+            hidden_sizes[-1]
+            if isinstance(hidden_sizes, (list, tuple)) and hidden_sizes
+            else getattr(cfg, "hidden_size", None)
+        )
     else:
         raise ValueError(
             f"Unsupported transformers model_type {model_type!r} for {model_id!r}. "
-            "Supported families: siglip, siglip2, qwen3_vl."
+            "Supported families: siglip, siglip2, qwen3_vl, dinov2, dinov2_with_registers, "
+            "dinov3_vit, dinov3_convnext."
         )
-    if not isinstance(raw_dim, int) or raw_dim <= 0:
+    dim = _positive_int(raw_dim)
+    if dim is None:
         raise ValueError(f"Could not determine embedding dimension for {model_id!r}")
-    return family, raw_dim
+    return family, dim
 
 
 class TransformersLayoutBackend:
@@ -521,6 +826,13 @@ class TransformersLayoutBackend:
         self._gpu_lock = threading.RLock()
 
         self._processor: Any = None
+        self._vision_preprocess: SquarePreprocess | None = _resolve_vision_preprocess(
+            model_id,
+            resolved_family,
+            transformers_mod=transformers_mod,
+            local_files_only=local_files_only,
+            has_processor_factory=(processor_factory is not None),
+        )
         self._cpu_model: Any = None
         self._gpu_model: Any = None
         self._gpu_resident = False
@@ -605,21 +917,29 @@ class TransformersLayoutBackend:
             if self._processor is None:
                 if self._processor_factory is not None:
                     self._processor = self._processor_factory()
-                elif self._family in VISION_ONLY_PREPROCESS:
-                    self._processor = _SquareImageProcessor(
-                        self._torch, VISION_ONLY_PREPROCESS[self._family]
-                    )
+                elif self._vision_preprocess is not None:
+                    self._processor = _SquareImageProcessor(self._torch, self._vision_preprocess)
                 elif self._family == "qwen3_vl":
-                    self._processor = self._transformers.AutoProcessor.from_pretrained(
-                        self._model_id,
-                        padding_side="right",
-                        local_files_only=self._local_files_only,
-                    )
+                    try:
+                        self._processor = self._transformers.AutoProcessor.from_pretrained(
+                            self._model_id,
+                            padding_side="right",
+                            local_files_only=self._local_files_only,
+                        )
+                    except Exception as exc:
+                        if _is_gated_repo_error(exc):
+                            raise _gated_repo_error(self._model_id) from exc
+                        raise
                 else:
-                    self._processor = self._transformers.AutoProcessor.from_pretrained(
-                        self._model_id,
-                        local_files_only=self._local_files_only,
-                    )
+                    try:
+                        self._processor = self._transformers.AutoProcessor.from_pretrained(
+                            self._model_id,
+                            local_files_only=self._local_files_only,
+                        )
+                    except Exception as exc:
+                        if _is_gated_repo_error(exc):
+                            raise _gated_repo_error(self._model_id) from exc
+                        raise
             return self._processor
 
     def _instantiate_model(self, target_device: Any, target_dtype: Any) -> Any:
@@ -632,18 +952,23 @@ class TransformersLayoutBackend:
             model = model.to(device=target_device, dtype=target_dtype)
             model.eval()
             return model
-        if self._family == "qwen3_vl":
-            model = self._transformers.Qwen3VLModel.from_pretrained(
-                self._model_id,
-                dtype=target_dtype,
-                local_files_only=self._local_files_only,
-            )
-        else:
-            model = self._transformers.AutoModel.from_pretrained(
-                self._model_id,
-                dtype=target_dtype,
-                local_files_only=self._local_files_only,
-            )
+        try:
+            if self._family == "qwen3_vl":
+                model = self._transformers.Qwen3VLModel.from_pretrained(
+                    self._model_id,
+                    dtype=target_dtype,
+                    local_files_only=self._local_files_only,
+                )
+            else:
+                model = self._transformers.AutoModel.from_pretrained(
+                    self._model_id,
+                    dtype=target_dtype,
+                    local_files_only=self._local_files_only,
+                )
+        except Exception as exc:
+            if _is_gated_repo_error(exc):
+                raise _gated_repo_error(self._model_id) from exc
+            raise
         model = model.to(target_device)
         model.eval()
         return model
@@ -700,6 +1025,8 @@ class TransformersLayoutBackend:
             self._gpu_model = None
             self._gpu_resident = False
             if should_clear:
+                if self._family == "dinov3_vit":
+                    _clear_dinov3_vit_cuda_caches()
                 self._release_cuda_cache()
                 self._cuda_touched = False
 
@@ -854,7 +1181,15 @@ class TransformersLayoutBackend:
             if self._family == "wd_tagger":
                 feats = model.forward_head(model.forward_features(pixels), pre_logits=True)
                 return _l2_normalize_rows(self._to_numpy(feats))
-            # Pool in float32: a bfloat16 mean over hundreds of patches loses precision.
+            if self._family == "dinov3_convnext":
+                # DINOv3ConvNextModel.pooler_output is LayerNorm(GlobalAvgPool(last_stage)).
+                out = model(pixel_values=pixels)
+                pooled = getattr(out, "pooler_output", None)
+                if pooled is None:
+                    pooled = out.last_hidden_state[:, 0, :]
+                return _l2_normalize_rows(self._to_numpy(pooled))
+            # DINOv2 and DINOv3 ViT: pool in float32 because a bfloat16 mean over hundreds of
+            # patches loses precision.
             hidden = model(pixel_values=pixels).last_hidden_state.to(dtype=self._torch.float32)
             first_patch = 1 + int(getattr(model.config, "num_register_tokens", 0))
             cls = _l2_normalize_rows(self._to_numpy(hidden[:, 0, :]))
@@ -943,7 +1278,7 @@ class TransformersLayoutBackend:
 
     def decode_image_rgb(self, raw_bytes: bytes) -> Image.Image:
         """Decode image bytes into an EXIF-oriented RGB image, flattening transparency."""
-        recipe = VISION_ONLY_PREPROCESS.get(self._family)
+        recipe = self._vision_preprocess
         background = recipe.fill if recipe is not None else NEUTRAL_FILL
         with Image.open(io.BytesIO(raw_bytes)) as img:
             oriented = ImageOps.exif_transpose(img)
@@ -953,7 +1288,7 @@ class TransformersLayoutBackend:
         img = self.decode_image_rgb(raw_bytes)
         if self._family == "qwen3_vl":
             return smart_resize_qwen3_vl(img)
-        recipe = VISION_ONLY_PREPROCESS.get(self._family)
+        recipe = self._vision_preprocess
         if recipe is not None:
             return pad_square_resize(img, recipe.size, recipe.fill)
         return img

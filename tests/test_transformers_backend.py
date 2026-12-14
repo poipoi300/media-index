@@ -1366,3 +1366,234 @@ def test_prepared_and_multichunk_encode_match_single_chunk_and_skip_model_on_all
     assert set(multi_vecs) == {"c0", "c1", "c2", "c3", "c4"} == set(prep_vecs)
     for key in multi_vecs:
         assert np.allclose(multi_vecs[key], prep_vecs[key], atol=1e-6)
+
+
+def test_real_tiny_dinov3_vit_and_convnext_end_to_end(tmp_path: Path) -> None:
+    """Exercise real transformers DINOv3 ViT and ConvNeXt models via from_pretrained + unload."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+
+    # 1. Tiny DINOv3 ViT saved as a real local snapshot (keeps RoPE inv_freq float32 as in prod).
+    torch.manual_seed(0)
+    vit_dir = tmp_path / "tiny-dinov3-vit"
+    vit_cfg = transformers.DINOv3ViTConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        patch_size=16,
+        num_register_tokens=4,
+    )
+    transformers.DINOv3ViTModel(vit_cfg).eval().save_pretrained(vit_dir)
+    transformers.DINOv3ViTImageProcessor(
+        image_mean=[0.430, 0.411, 0.296],
+        image_std=[0.213, 0.156, 0.143],
+    ).save_pretrained(vit_dir)
+
+    vit_backend = TransformersLayoutBackend(
+        str(vit_dir),
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        local_files_only=True,
+    )
+    assert vit_backend.family == "dinov3_vit"
+    assert vit_backend.dim == 64
+    assert vit_backend.supports_text is False
+    recipe = vit_backend._vision_preprocess
+    assert recipe is not None
+    assert recipe.mean == pytest.approx((0.430, 0.411, 0.296))
+    assert recipe.std == pytest.approx((0.213, 0.156, 0.143))
+
+    items = [
+        ("red", _make_png_bytes((240, 20, 20), size=(64, 32))),
+        ("blue", _make_png_bytes((20, 30, 235), size=(32, 64))),
+    ]
+    vit_cpu, vit_errs = vit_backend.encode_image_bytes(items, device="cpu")
+    assert not vit_errs
+    for key in ("red", "blue"):
+        assert vit_cpu[key].shape == (64,)
+        assert vit_cpu[key].dtype == np.float32
+        assert np.linalg.norm(vit_cpu[key]) == pytest.approx(1.0, abs=1e-5)
+    assert float(np.dot(vit_cpu["red"], vit_cpu["blue"])) < 0.9999
+
+    if vit_backend.supports_gpu:
+        vit_gpu, gpu_errs = vit_backend.encode_image_bytes(items, device="gpu")
+        assert not gpu_errs
+        for key in ("red", "blue"):
+            assert float(np.dot(vit_gpu[key], vit_cpu[key])) >= 0.999
+        vit_backend.unload_gpu()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_allocated() == 0
+        assert torch.cuda.memory_reserved() == 0
+    vit_backend.unload_cpu()
+
+    # 2. Tiny DINOv3 ConvNeXt saved as a real local snapshot.
+    torch.manual_seed(1)
+    cnx_dir = tmp_path / "tiny-dinov3-convnext"
+    cnx_cfg = transformers.DINOv3ConvNextConfig(
+        hidden_sizes=[16, 32, 64, 128],
+        depths=[1, 1, 1, 1],
+    )
+    transformers.DINOv3ConvNextModel(cnx_cfg).eval().save_pretrained(cnx_dir)
+
+    cnx_backend = TransformersLayoutBackend(
+        str(cnx_dir),
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        local_files_only=True,
+    )
+    assert cnx_backend.family == "dinov3_convnext"
+    assert cnx_backend.dim == 128
+    assert cnx_backend.supports_text is False
+    cnx_cpu, cnx_errs = cnx_backend.encode_image_bytes(items, device="cpu")
+    assert not cnx_errs
+    for key in ("red", "blue"):
+        assert cnx_cpu[key].shape == (128,)
+        assert cnx_cpu[key].dtype == np.float32
+        assert np.linalg.norm(cnx_cpu[key]) == pytest.approx(1.0, abs=1e-5)
+    if cnx_backend.supports_gpu:
+        cnx_gpu, gpu_errs = cnx_backend.encode_image_bytes(items, device="gpu")
+        assert not gpu_errs
+        for key in ("red", "blue"):
+            assert float(np.dot(cnx_gpu[key], cnx_cpu[key])) >= 0.999
+        cnx_backend.unload_gpu()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_allocated() == 0
+        assert torch.cuda.memory_reserved() == 0
+    cnx_backend.unload_cpu()
+
+
+def test_list_spaces_marks_dinov3_as_vision_only(tmp_path: Path) -> None:
+    store = MediaIndexStore(tmp_path / "spaces.db")
+    try:
+        backend = StubImageBackend()
+        gpu = GpuResourceManager(
+            peak_vram_mib=0,
+            unload_callback=backend.unload_gpu,
+            is_gpu_resident=lambda: False,
+            supports_gpu=False,
+        )
+        indexer = MediaIndexer(store=store, backend=backend, gpu=gpu)
+        p = tmp_path / "img.png"
+        p.write_bytes(_make_png_bytes((200, 10, 10)))
+        dinov3_space = "facebook/dinov3-vitl16-pretrain-lvd1689m:single_vector:v1:mean"
+        store.upsert_indexed_file(
+            path=str(p),
+            root_path=str(tmp_path),
+            size=p.stat().st_size,
+            mtime_ns=p.stat().st_mtime_ns,
+            digest="abc",
+            kind="image",
+            width=32,
+            height=32,
+            layout_space_id=dinov3_space,
+            vector=np.ones(8, dtype=np.float32),
+        )
+        spaces = {s["space_id"]: s for s in indexer.list_spaces()["spaces"]}
+        assert spaces[dinov3_space]["supports_text"] is False
+    finally:
+        store.close()
+
+
+def test_eval_harness_handles_vision_only_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Vision-only candidates skip text metrics cleanly and pass GPU/CPU + markdown reporting."""
+    mod = _load_eval_module()
+    for cls_idx, rgb in enumerate(((230, 30, 30), (30, 40, 230))):
+        cdir = tmp_path / f"class_{cls_idx}"
+        cdir.mkdir()
+        for i in range(12):
+            img_rgb = (max(0, min(255, rgb[0] + i)), rgb[1], rgb[2])
+            (cdir / f"img_{i:02d}.png").write_bytes(_make_png_bytes(img_rgb, size=(24, 24)))
+
+    class _FakeCudaTorch:
+        __version__ = "2.5.0-stub"
+
+        @staticmethod
+        def get_num_threads() -> int:
+            return 4
+
+        class _Cuda:
+            def is_available(self) -> bool:
+                return True
+
+            def empty_cache(self) -> None:
+                return None
+
+            def reset_peak_memory_stats(self) -> None:
+                return None
+
+            def synchronize(self) -> None:
+                return None
+
+            def max_memory_allocated(self) -> int:
+                return 1024 * 1024 * 512
+
+            def max_memory_reserved(self) -> int:
+                return 1024 * 1024 * 600
+
+            def memory_allocated(self) -> int:
+                return 0
+
+            def memory_reserved(self) -> int:
+                return 0
+
+        cuda = _Cuda()
+
+    monkeypatch.setitem(sys.modules, "torch", _FakeCudaTorch())
+    monkeypatch.setattr(
+        mod,
+        "_nvidia_smi_pid_vram_mib",
+        lambda _pid, *, allow_absent=False: 0 if allow_absent else 1200,
+    )
+
+    class _VisionOnlyStub(StubImageBackend):
+        def __init__(self) -> None:
+            super().__init__(
+                dim=16,
+                model_id="facebook/dinov3-vitl16-pretrain-lvd1689m",
+                peak_vram_mib=2560,
+                simulate_gpu=True,
+            )
+
+        @property
+        def supports_text(self) -> bool:
+            return False
+
+        def encode_texts(self, *_args: Any, **_kwargs: Any) -> np.ndarray:
+            raise ProtocolError("unsupported_modality", "vision-only")
+
+    monkeypatch.setattr(mod, "_make_candidate_backend", lambda _spec: _VisionOnlyStub())
+    spec = mod.CandidateSpec(
+        name="dinov3-vitl16-bf16",
+        kind="transformers",
+        model_id="facebook/dinov3-vitl16-pretrain-lvd1689m",
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        batch_size=8,
+    )
+    report = mod.run_evaluation(
+        dataset_dir=tmp_path,
+        candidates=(spec,),
+        samples_per_class=6,
+        seed=42,
+        warmup_runs=1,
+        timed_runs=5,
+        require_nvml=True,
+    )
+    assert report["selection"]["winner"] == "dinov3-vitl16-bf16"
+    assert report["selection"]["winner_supports_text"] is False
+    rec = report["candidates"][0]
+    assert rec["failed"] is False
+    assert rec["supports_text"] is False
+    assert rec["val"]["zero_shot_top1_acc"] is None
+    assert rec["val"]["text_to_image"] is None
+    assert rec["test"]["zero_shot_top1_acc"] is None
+    assert rec["test"]["text_to_image"] is None
+    assert "texts" not in rec["hardware"]["vram"]["per_workload_peaks"]
+    assert rec["hardware"]["gpu_cpu_agreement"]["text_min_cosine"] is None
+    md = mod.render_markdown_report(report)
+    assert "| `dinov3-vitl16-bf16` |" in md
+    assert "vision-only" in md
+    assert "n/a" in md

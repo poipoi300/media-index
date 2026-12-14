@@ -61,8 +61,10 @@ from PIL import Image
 from media_index.backend import EmbeddingBackend, StubImageBackend
 from media_index.protocol import DeviceUsed
 from media_index.transformers_backend import (
+    VISION_ONLY_PREPROCESS,
     TransformersLayoutBackend,
     _extract_feature_tensor,
+    _resolve_dtype,
 )
 
 IMAGENETTE_URL = "https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-320.tgz"
@@ -178,6 +180,59 @@ DEFAULT_CANDIDATES: tuple[CandidateSpec, ...] = (
         batch_size=8,
     ),
 )
+
+VISION_ONLY_CANDIDATES: tuple[CandidateSpec, ...] = (
+    CandidateSpec(
+        name="dinov2-large-bf16",
+        kind="transformers",
+        model_id="facebook/dinov2-with-registers-large",
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        batch_size=32,
+    ),
+    CandidateSpec(
+        name="dinov3-vitb16-bf16",
+        kind="transformers",
+        model_id="facebook/dinov3-vitb16-pretrain-lvd1689m",
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        batch_size=32,
+    ),
+    CandidateSpec(
+        name="dinov3-vitl16-bf16",
+        kind="transformers",
+        model_id="facebook/dinov3-vitl16-pretrain-lvd1689m",
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        batch_size=32,
+    ),
+    CandidateSpec(
+        name="dinov3-vith16plus-bf16",
+        kind="transformers",
+        model_id="facebook/dinov3-vith16plus-pretrain-lvd1689m",
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        batch_size=16,
+    ),
+    CandidateSpec(
+        name="dinov3-convnext-large-bf16",
+        kind="transformers",
+        model_id="facebook/dinov3-convnext-large-pretrain-lvd1689m",
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        batch_size=32,
+    ),
+    CandidateSpec(
+        name="wd-eva02-large-bf16",
+        kind="transformers",
+        model_id="SmilingWolf/wd-eva02-large-tagger-v3",
+        gpu_dtype="bfloat16",
+        cpu_dtype="bfloat16",
+        batch_size=32,
+    ),
+)
+
+ALL_CANDIDATES: tuple[CandidateSpec, ...] = (*DEFAULT_CANDIDATES, *VISION_ONLY_CANDIDATES)
 
 
 def ensure_imagenette2_320(
@@ -564,18 +619,25 @@ def evaluate_split_quality(
     split: DatasetSplit,
     vectors_by_key: dict[str, np.ndarray],
     errors_by_key: dict[str, str],
-    text_vectors: np.ndarray,
+    text_vectors: np.ndarray | None,
     n_folds: int = 5,
     k_neighbors: int = 5,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Compute leak-free 5-fold 3D PCA layout quality and zero-shot text retrieval."""
+    """Compute leak-free 5-fold 3D PCA layout quality and optional zero-shot text retrieval."""
     samples = split.samples
     n_total = len(samples)
     valid_flags = [(s.key in vectors_by_key and s.key not in errors_by_key) for s in samples]
     n_valid = sum(valid_flags)
     n_errors = n_total - n_valid
-    dim = int(text_vectors.shape[1])
+    if text_vectors is not None:
+        dim = int(text_vectors.shape[1])
+    else:
+        first_valid = next(
+            (vectors_by_key[s.key] for s, ok in zip(samples, valid_flags, strict=True) if ok),
+            None,
+        )
+        dim = int(first_valid.shape[0]) if first_valid is not None else 0
 
     all_vecs = np.zeros((n_total, dim), dtype=np.float32)
     all_labels = np.asarray([s.class_idx for s in samples], dtype=np.int64)
@@ -607,7 +669,8 @@ def evaluate_split_quality(
             pca3_knn_folds.append(0.0)
             pca3_sil_folds.append(0.0)
             full_knn_folds.append(0.0)
-            zs_top1_folds.append(0.0)
+            if text_vectors is not None:
+                zs_top1_folds.append(0.0)
             continue
 
         train_x = all_vecs[train_indices]
@@ -621,20 +684,21 @@ def evaluate_split_quality(
 
         pred_pca3 = _knn_predict_euclidean(train_pca3, train_y, val_pca3, k=k_neighbors)
         pred_full = _knn_predict_cosine(train_x, train_y, val_x, k=k_neighbors)
-        zs_logits = val_x @ text_vectors.T
-        pred_zs = np.argmax(zs_logits, axis=1)
 
         c_pca3 = int(np.sum(pred_pca3 == val_y))
         c_full = int(np.sum(pred_full == val_y))
-        c_zs = int(np.sum(pred_zs == val_y))
         pca3_correct_total += c_pca3
         full_correct_total += c_full
-        zs_correct_total += c_zs
 
         denom = len(val_indices)
         pca3_knn_folds.append(c_pca3 / denom)
         full_knn_folds.append(c_full / denom)
-        zs_top1_folds.append(c_zs / denom)
+        if text_vectors is not None:
+            zs_logits = val_x @ text_vectors.T
+            pred_zs = np.argmax(zs_logits, axis=1)
+            c_zs = int(np.sum(pred_zs == val_y))
+            zs_correct_total += c_zs
+            zs_top1_folds.append(c_zs / denom)
         raw_sil = _euclidean_silhouette(val_pca3, val_y)
         fold_sil = raw_sil * (len(valid_val) / denom)
         pca3_sil_folds.append(fold_sil)
@@ -652,42 +716,63 @@ def evaluate_split_quality(
         baseline_residual = 1.0
         pca3_rank = 0
 
-    t2i_h1: list[float] = []
-    t2i_h5: list[float] = []
-    t2i_p10: list[float] = []
-    t2i_r10: list[float] = []
-    t2i_mrr: list[float] = []
-    valid_arr = np.asarray(valid_indices, dtype=np.int64)
-    valid_vecs = all_vecs[valid_arr] if valid_arr.size > 0 else np.zeros((0, dim), dtype=np.float32)
-    valid_labels = all_labels[valid_arr] if valid_arr.size > 0 else np.zeros((0,), dtype=np.int64)
-    img_scores_by_prompt = text_vectors @ valid_vecs.T
+    zero_shot_summary: dict[str, Any] | None = None
+    t2i_summary: dict[str, Any] | None = None
+    if text_vectors is not None:
+        t2i_h1: list[float] = []
+        t2i_h5: list[float] = []
+        t2i_p10: list[float] = []
+        t2i_r10: list[float] = []
+        t2i_mrr: list[float] = []
+        valid_arr = np.asarray(valid_indices, dtype=np.int64)
+        valid_vecs = (
+            all_vecs[valid_arr] if valid_arr.size > 0 else np.zeros((0, dim), dtype=np.float32)
+        )
+        valid_labels = (
+            all_labels[valid_arr] if valid_arr.size > 0 else np.zeros((0,), dtype=np.int64)
+        )
+        img_scores_by_prompt = text_vectors @ valid_vecs.T
 
-    for cidx in range(len(split.class_names)):
-        total_class_positives = int(np.sum(all_labels == cidx))
-        if valid_arr.size == 0 or total_class_positives == 0:
-            t2i_h1.append(0.0)
-            t2i_h5.append(0.0)
-            t2i_p10.append(0.0)
-            t2i_r10.append(0.0)
-            t2i_mrr.append(0.0)
-            continue
-        ranking = np.argsort(-img_scores_by_prompt[cidx], kind="stable")
-        ranked_labels = valid_labels[ranking]
-        hits = np.flatnonzero(ranked_labels == cidx)
-        if hits.size == 0:
-            t2i_h1.append(0.0)
-            t2i_h5.append(0.0)
-            t2i_p10.append(0.0)
-            t2i_r10.append(0.0)
-            t2i_mrr.append(0.0)
-            continue
-        first_rank = int(hits[0]) + 1
-        top10_hits = int(np.sum(ranked_labels[:10] == cidx))
-        t2i_h1.append(1.0 if first_rank <= 1 else 0.0)
-        t2i_h5.append(1.0 if first_rank <= 5 else 0.0)
-        t2i_p10.append(top10_hits / 10.0)
-        t2i_r10.append(top10_hits / total_class_positives)
-        t2i_mrr.append(1.0 / first_rank)
+        for cidx in range(len(split.class_names)):
+            total_class_positives = int(np.sum(all_labels == cidx))
+            if valid_arr.size == 0 or total_class_positives == 0:
+                t2i_h1.append(0.0)
+                t2i_h5.append(0.0)
+                t2i_p10.append(0.0)
+                t2i_r10.append(0.0)
+                t2i_mrr.append(0.0)
+                continue
+            ranking = np.argsort(-img_scores_by_prompt[cidx], kind="stable")
+            ranked_labels = valid_labels[ranking]
+            hits = np.flatnonzero(ranked_labels == cidx)
+            if hits.size == 0:
+                t2i_h1.append(0.0)
+                t2i_h5.append(0.0)
+                t2i_p10.append(0.0)
+                t2i_r10.append(0.0)
+                t2i_mrr.append(0.0)
+                continue
+            first_rank = int(hits[0]) + 1
+            top10_hits = int(np.sum(ranked_labels[:10] == cidx))
+            t2i_h1.append(1.0 if first_rank <= 1 else 0.0)
+            t2i_h5.append(1.0 if first_rank <= 5 else 0.0)
+            t2i_p10.append(top10_hits / 10.0)
+            t2i_r10.append(top10_hits / total_class_positives)
+            t2i_mrr.append(1.0 / first_rank)
+
+        zero_shot_summary = _summarize_folds(
+            zs_top1_folds,
+            overall=zs_correct_total / denom_all,
+            correct_total=zs_correct_total,
+            n_total=evaluated_total,
+        )
+        t2i_summary = {
+            "hit_at_1": round(float(np.mean(t2i_h1)), 6),
+            "hit_at_5": round(float(np.mean(t2i_h5)), 6),
+            "precision_at_10": round(float(np.mean(t2i_p10)), 6),
+            "recall_at_10": round(float(np.mean(t2i_r10)), 6),
+            "mrr": round(float(np.mean(t2i_mrr)), 6),
+        }
 
     return {
         "split": split.name,
@@ -714,19 +799,8 @@ def evaluate_split_quality(
             correct_total=full_correct_total,
             n_total=evaluated_total,
         ),
-        "zero_shot_top1_acc": _summarize_folds(
-            zs_top1_folds,
-            overall=zs_correct_total / denom_all,
-            correct_total=zs_correct_total,
-            n_total=evaluated_total,
-        ),
-        "text_to_image": {
-            "hit_at_1": round(float(np.mean(t2i_h1)), 6),
-            "hit_at_5": round(float(np.mean(t2i_h5)), 6),
-            "precision_at_10": round(float(np.mean(t2i_p10)), 6),
-            "recall_at_10": round(float(np.mean(t2i_r10)), 6),
-            "mrr": round(float(np.mean(t2i_mrr)), 6),
-        },
+        "zero_shot_top1_acc": zero_shot_summary,
+        "text_to_image": t2i_summary,
         "pca3_explained_variance": explained_3d,
         "pca3_fit_baseline_residual": baseline_residual,
         "pca3_rank": pca3_rank,
@@ -921,7 +995,7 @@ def _profile_transformers_stages(
 
     sync_gpu = device == "gpu"
     t0 = time.perf_counter()
-    imgs = [backend.decode_image_rgb(raw) for _, raw in items]
+    imgs = [backend._decode_image_for_model(raw) for _, raw in items]
     decode_ms = (time.perf_counter() - t0) * 1000.0
 
     preprocess_ms = 0.0
@@ -930,11 +1004,14 @@ def _profile_transformers_stages(
     d2h_ms = 0.0
 
     processor = backend._get_processor()
+    target_dtype = _resolve_dtype(torch, backend.gpu_dtype if sync_gpu else backend.cpu_dtype)
     with backend._use_model("gpu" if sync_gpu else "cpu") as (model, target_device):
         for chunk in batched(imgs, backend.batch_size):
             t1 = time.perf_counter()
             if backend.family == "qwen3_vl":
-                raw_inputs = backend._prepare_qwen3_vl_inputs(processor, images=chunk)
+                raw_inputs = backend._prepare_qwen3_vl_inputs(
+                    processor, images=chunk, already_resized=True
+                )
             else:
                 raw_inputs = backend._prepare_pixel_images(processor, chunk)
             preprocess_ms += (time.perf_counter() - t1) * 1000.0
@@ -943,6 +1020,8 @@ def _profile_transformers_stages(
                 torch.cuda.synchronize()
             t2 = time.perf_counter()
             inputs = backend._move_inputs(raw_inputs, target_device)
+            if backend.family in VISION_ONLY_PREPROCESS:
+                inputs["pixel_values"] = inputs["pixel_values"].to(dtype=target_dtype)
             if sync_gpu:
                 torch.cuda.synchronize()
             h2d_ms += (time.perf_counter() - t2) * 1000.0
@@ -953,6 +1032,23 @@ def _profile_transformers_stages(
                     out = model(**inputs)
                     feats = backend._pool_last_token(
                         out.last_hidden_state, inputs["attention_mask"]
+                    )
+                elif backend.family == "wd_tagger":
+                    feats = model.forward_head(
+                        model.forward_features(inputs["pixel_values"]), pre_logits=True
+                    )
+                elif backend.family == "dinov3_convnext":
+                    out = model(pixel_values=inputs["pixel_values"])
+                    feats = getattr(out, "pooler_output", None)
+                    if feats is None:
+                        feats = out.last_hidden_state[:, 0, :]
+                elif backend.family in VISION_ONLY_PREPROCESS:
+                    hidden = model(pixel_values=inputs["pixel_values"]).last_hidden_state.to(
+                        dtype=torch.float32
+                    )
+                    first_patch = 1 + int(getattr(model.config, "num_register_tokens", 0))
+                    feats = torch.cat(
+                        [hidden[:, 0, :], hidden[:, first_patch:, :].mean(dim=1)], dim=1
                     )
                 else:
                     feats = _extract_feature_tensor(
@@ -1100,6 +1196,8 @@ def benchmark_candidate_hardware(
     strat_peak_res = torch.cuda.max_memory_reserved() / (1024 * 1024)
     nvml_snap_32 = _nvidia_smi_pid_vram_mib(pid, allow_absent=False)
 
+    supports_text = bool(getattr(backend, "supports_text", True))
+
     torch.cuda.reset_peak_memory_stats()
     stress_vecs, stress_errs = backend.encode_image_bytes(stress_items, device="gpu")
     torch.cuda.synchronize()
@@ -1109,19 +1207,24 @@ def benchmark_candidate_hardware(
     stress_peak_res = torch.cuda.max_memory_reserved() / (1024 * 1024)
     nvml_snap_stress = _nvidia_smi_pid_vram_mib(pid, allow_absent=False)
 
-    torch.cuda.reset_peak_memory_stats()
-    gpu_texts = backend.encode_texts(prompts, device="gpu")
-    torch.cuda.synchronize()
-    txt_peak_alloc = torch.cuda.max_memory_allocated() / (1024 * 1024)
-    txt_peak_res = torch.cuda.max_memory_reserved() / (1024 * 1024)
-    nvml_snap_txt = _nvidia_smi_pid_vram_mib(pid, allow_absent=False)
+    gpu_texts: np.ndarray | None = None
+    txt_peak_alloc = 0.0
+    txt_peak_res = 0.0
+    nvml_snap_txt: int | None = None
+    if supports_text:
+        torch.cuda.reset_peak_memory_stats()
+        gpu_texts = backend.encode_texts(prompts, device="gpu")
+        torch.cuda.synchronize()
+        txt_peak_alloc = torch.cuda.max_memory_allocated() / (1024 * 1024)
+        txt_peak_res = torch.cuda.max_memory_reserved() / (1024 * 1024)
+        nvml_snap_txt = _nvidia_smi_pid_vram_mib(pid, allow_absent=False)
 
     peak_alloc_mib = max(strat_peak_alloc, stress_peak_alloc, txt_peak_alloc)
     peak_reserved_mib = max(strat_peak_res, stress_peak_res, txt_peak_res)
     nvml_snaps = [v for v in (nvml_snap_32, nvml_snap_stress, nvml_snap_txt) if v is not None]
     nvml_post_encode = max(nvml_snaps) if nvml_snaps else None
 
-    per_workload_peaks = {
+    per_workload_peaks: dict[str, Any] = {
         "stratified_32": {
             "batch_size": len(items_32),
             "torch_peak_allocated_mib": round(strat_peak_alloc, 1),
@@ -1135,24 +1238,22 @@ def benchmark_candidate_hardware(
             "torch_peak_reserved_mib": round(stress_peak_res, 1),
             "nvml_snapshot_mib": nvml_snap_stress,
         },
-        "texts": {
+    }
+    if supports_text:
+        per_workload_peaks["texts"] = {
             "n_texts": len(prompts),
             "torch_peak_allocated_mib": round(txt_peak_alloc, 1),
             "torch_peak_reserved_mib": round(txt_peak_res, 1),
             "nvml_snapshot_mib": nvml_snap_txt,
-        },
-    }
+        }
 
-    # 2. Measure GPU vs CPU agreement on identical bytes and texts.
+    # 2. Measure GPU vs CPU agreement on identical bytes (and texts when supported).
     cpu_vecs_32, cpu_errs_32 = backend.encode_image_bytes(items_32, device="cpu")
     if cpu_errs_32 or len(cpu_vecs_32) != len(items_32):
         raise RuntimeError(f"CPU benchmark encode errors for {spec.name}: {cpu_errs_32}")
-    cpu_texts = backend.encode_texts(prompts, device="cpu")
 
     img_cosines = [float(np.dot(gpu_vecs_32[k], cpu_vecs_32[k])) for k, _ in items_32]
     img_diffs = [float(np.max(np.abs(gpu_vecs_32[k] - cpu_vecs_32[k]))) for k, _ in items_32]
-    txt_cosines = [float(np.dot(gpu_texts[i], cpu_texts[i])) for i in range(len(prompts))]
-    txt_diff_val = float(np.max(np.abs(gpu_texts - cpu_texts))) if len(prompts) > 0 else 0.0
 
     # Python min()/max() can silently ignore NaN when a finite value precedes it;
     # validate every element explicitly so any non-finite vector fails the gate.
@@ -1161,23 +1262,33 @@ def benchmark_candidate_hardware(
         and all(math.isfinite(x) for x in img_cosines)
         and all(math.isfinite(x) for x in img_diffs)
     )
-    txt_all_finite = (
-        bool(txt_cosines)
-        and all(math.isfinite(x) for x in txt_cosines)
-        and math.isfinite(txt_diff_val)
-    )
+    txt_cosines: list[float] = []
+    txt_diff_val = 0.0
+    txt_all_finite = True
+    if supports_text:
+        assert gpu_texts is not None
+        cpu_texts = backend.encode_texts(prompts, device="cpu")
+        txt_cosines = [float(np.dot(gpu_texts[i], cpu_texts[i])) for i in range(len(prompts))]
+        txt_diff_val = float(np.max(np.abs(gpu_texts - cpu_texts))) if len(prompts) > 0 else 0.0
+        txt_all_finite = (
+            bool(txt_cosines)
+            and all(math.isfinite(x) for x in txt_cosines)
+            and math.isfinite(txt_diff_val)
+        )
+
     agreement = {
         "layout_space_id": backend.layout_space_id("mean"),
+        "supports_text": supports_text,
         "n_images": len(items_32),
-        "n_texts": len(prompts),
+        "n_texts": len(prompts) if supports_text else 0,
         "all_finite": img_all_finite and txt_all_finite,
         # Keep unrounded floats so threshold comparisons never admit 0.9989997 as 0.999,
         # and emit None (JSON null) rather than NaN for strict RFC 8259 JSON validity.
         "image_min_cosine": float(min(img_cosines)) if img_all_finite else None,
         "image_median_cosine": float(np.median(img_cosines)) if img_all_finite else None,
         "image_max_abs_diff": float(max(img_diffs)) if img_all_finite else None,
-        "text_min_cosine": float(min(txt_cosines)) if txt_all_finite else None,
-        "text_max_abs_diff": float(txt_diff_val) if txt_all_finite else None,
+        "text_min_cosine": float(min(txt_cosines)) if (supports_text and txt_all_finite) else None,
+        "text_max_abs_diff": float(txt_diff_val) if (supports_text and txt_all_finite) else None,
     }
 
     # 3. GPU batch-32 throughput (discard warmup, timed_runs with CUDA sync).
@@ -1363,12 +1474,23 @@ def select_winner(
                         f"(alloc={post_alloc} MiB, reserved={post_res} MiB)"
                     )
 
+                agr_raw = hw.get("gpu_cpu_agreement")
+                supports_text = bool(
+                    rec.get(
+                        "supports_text",
+                        agr_raw.get("supports_text", True) if isinstance(agr_raw, dict) else True,
+                    )
+                )
                 nvml_before = vram.get("nvml_pid_before_snapshot_mib")
                 nvml_post_enc = vram.get("nvml_pid_post_encode_snapshot_mib")
                 nvml_post_un = vram.get("nvml_pid_post_unload_snapshot_mib")
                 nvml_reclaimed = vram.get("nvml_reclaimed_snapshot_mib")
                 per_wl = vram.get("per_workload_peaks")
-                required_workloads = ("stratified_32", "stress_max_tokens_2048sq", "texts")
+                required_workloads: tuple[str, ...] = (
+                    ("stratified_32", "stress_max_tokens_2048sq", "texts")
+                    if supports_text
+                    else ("stratified_32", "stress_max_tokens_2048sq")
+                )
                 workloads_have_nvml = isinstance(per_wl, dict) and all(
                     isinstance(per_wl.get(wl), dict)
                     and _is_finite_number(per_wl[wl].get("nvml_snapshot_mib"))
@@ -1405,7 +1527,7 @@ def select_winner(
                         "(aggregate or per-workload)"
                     )
 
-                agr = hw.get("gpu_cpu_agreement")
+                agr = agr_raw
                 if not isinstance(agr, dict):
                     reasons.append("missing GPU/CPU agreement check")
                 else:
@@ -1423,7 +1545,7 @@ def select_winner(
                         or float(img_cos) < MIN_GPU_CPU_COSINE
                     ):
                         reasons.append(f"GPU/CPU image min cosine {img_cos} < {MIN_GPU_CPU_COSINE}")
-                    if (
+                    if supports_text and (
                         not _is_finite_number(txt_cos)
                         or not _is_finite_number(txt_diff)
                         or float(txt_cos) < MIN_GPU_CPU_COSINE
@@ -1447,6 +1569,7 @@ def select_winner(
         return {
             "winner": None,
             "winner_model_id": None,
+            "winner_supports_text": None,
             "winner_gpu_dtype": None,
             "winner_cpu_dtype": None,
             "winner_recommended_peak_vram_mib": None,
@@ -1491,6 +1614,7 @@ def select_winner(
     return {
         "winner": chosen["candidate"]["name"],
         "winner_model_id": chosen["candidate"]["model_id"],
+        "winner_supports_text": bool(chosen.get("supports_text", True)),
         "winner_gpu_dtype": chosen.get("runtime", {}).get("gpu_dtype"),
         "winner_cpu_dtype": chosen.get("runtime", {}).get("cpu_dtype"),
         "winner_recommended_peak_vram_mib": chosen["hardware"]["vram"]["recommended_peak_vram_mib"],
@@ -1539,7 +1663,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"finite calibrated peak VRAM `<= {MAX_OPERATIONAL_VRAM_MIB} MiB`, verified "
             f"`unload_gpu()` reclamation (`<= {MAX_POST_UNLOAD_TORCH_MIB:.0f} MiB` Torch "
             f"post-unload and NVML gating `{sel.get('nvml_gating', 'required')}`), finite GPU vs "
-            f"CPU image & text min cosine `>= {MIN_GPU_CPU_COSINE}`, and finite warm in-memory "
+            f"CPU image min cosine `>= {MIN_GPU_CPU_COSINE}` (plus text min cosine "
+            f"`>= {MIN_GPU_CPU_COSINE}` for text-capable models), and finite warm in-memory "
             f"CPU batch-1 median latency `<= {MAX_CPU_BATCH1_MS:.0f} ms/image`."
         ),
         (
@@ -1562,6 +1687,11 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"calibrated `peak_vram_mib = {sel['winner_recommended_peak_vram_mib']} MiB`."
         ),
     ]
+    if sel.get("winner_supports_text") is False:
+        lines.append(
+            "- **Modality note:** Winner is vision-only (no text tower); text search and "
+            "text axes are unavailable in this space alone."
+        )
     if sel.get("provisional_heavier_default"):
         deltas = sel.get("paired_val_fold_deltas_pp")
         fastest = sel.get("fastest_passing_candidate")
@@ -1603,15 +1733,18 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         sil = v["pca3_silhouette"]
         kf = v["full_knn_acc"]
         zs = v["zero_shot_top1_acc"]
+        t2i = v["text_to_image"]
         k3_str = (
             f"{k3['mean'] * 100:.1f}% +/- {k3['std'] * 100:.1f}% "
             f"[{k3['min'] * 100:.1f}-{k3['max'] * 100:.1f}%]"
         )
+        zs_str = f"{zs['mean'] * 100:.1f}%" if isinstance(zs, dict) else "n/a"
+        mrr_str = f"{t2i['mrr']:.3f}" if isinstance(t2i, dict) else "n/a"
         lines.append(
             f"| `{c['name']}` | {dt_str} | {rec['dim']} | {k3_str} | "
             f"{sil['mean']:.3f} +/- {sil['std']:.3f} | "
-            f"{kf['mean'] * 100:.1f}% | {zs['mean'] * 100:.1f}% | "
-            f"{v['text_to_image']['mrr']:.3f} | {gate_str} |"
+            f"{kf['mean'] * 100:.1f}% | {zs_str} | "
+            f"{mrr_str} | {gate_str} |"
         )
 
     lines.extend(
@@ -1642,14 +1775,17 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"{k3['mean'] * 100:.1f}% +/- {k3['std'] * 100:.1f}% "
             f"[{k3['min'] * 100:.1f}-{k3['max'] * 100:.1f}%]"
         )
+        zs_str = f"{zs['mean'] * 100:.1f}%" if isinstance(zs, dict) else "n/a"
         t2i_str = (
             f"{t2i['hit_at_1']:.2f} / {t2i['hit_at_5']:.2f} / "
             f"{t2i['precision_at_10']:.2f} / {t2i['recall_at_10']:.2f} / {t2i['mrr']:.3f}"
+            if isinstance(t2i, dict)
+            else "n/a"
         )
         lines.append(
             f"| `{c['name']}` | {t['n_errors']}/{t['n_total']} | {k3_str} | "
             f"{sil['mean']:.3f} +/- {sil['std']:.3f} | "
-            f"{kf['mean'] * 100:.1f}% | {zs['mean'] * 100:.1f}% | "
+            f"{kf['mean'] * 100:.1f}% | {zs_str} | "
             f"{t2i_str} | {t['pca3_explained_variance'] * 100:.1f}% |"
         )
 
@@ -1810,7 +1946,7 @@ def run_evaluation(
     # Phase 1: Validation + hardware benchmarking + cleanup -> finalize selection BEFORE
     # reading or touching held-out test images so held-out failures can never affect selection.
     candidate_records: list[dict[str, Any]] = []
-    text_vecs_by_candidate: dict[str, np.ndarray] = {}
+    text_vecs_by_candidate: dict[str, np.ndarray | None] = {}
     for spec in candidates:
         print(
             f"\n=== Phase 1 (Validation + Hardware): {spec.name} ({spec.model_id}, "
@@ -1822,6 +1958,7 @@ def run_evaluation(
         stage = "init"
         try:
             backend = _make_candidate_backend(spec)
+            supports_text = bool(getattr(backend, "supports_text", True))
             eval_device: DeviceUsed = "gpu" if backend.supports_gpu else "cpu"
 
             stage = "encode_val"
@@ -1832,11 +1969,13 @@ def run_evaluation(
             _sync_cuda_if_needed(eval_device)
             val_encode_s = time.perf_counter() - t0
 
-            stage = "encode_texts"
-            text_vecs = backend.encode_texts(
-                val_split.class_prompts, pool="mean", device=eval_device
-            )
-            _sync_cuda_if_needed(eval_device)
+            text_vecs: np.ndarray | None = None
+            if supports_text:
+                stage = "encode_texts"
+                text_vecs = backend.encode_texts(
+                    val_split.class_prompts, pool="mean", device=eval_device
+                )
+                _sync_cuda_if_needed(eval_device)
 
             stage = "evaluate_val"
             val_metrics = evaluate_split_quality(
@@ -1879,6 +2018,7 @@ def run_evaluation(
             rec = {
                 "candidate": asdict(spec),
                 "runtime": runtime_meta,
+                "supports_text": supports_text,
                 "failed": False,
                 "failure_stage": None,
                 "error": None,
@@ -1907,6 +2047,9 @@ def run_evaluation(
                     "cpu_dtype": spec.cpu_dtype,
                     "batch_size": spec.batch_size,
                 },
+                "supports_text": (
+                    bool(getattr(backend, "supports_text", True)) if backend is not None else None
+                ),
                 "failed": True,
                 "failure_stage": stage,
                 "error": str(exc),
@@ -1980,10 +2123,12 @@ def run_evaluation(
                 text_vectors=text_vecs_by_candidate[spec.name],
                 seed=seed + 1,
             )
+            zs_test = rec["test"]["zero_shot_top1_acc"]
+            zs_label = f"{zs_test['mean'] * 100:.1f}%" if isinstance(zs_test, dict) else "n/a"
             print(
                 f"  [Phase 2 test] {spec.name}: "
                 f"pca3_knn={rec['test']['pca3_knn_acc']['mean'] * 100:.1f}% "
-                f"zs_top1={rec['test']['zero_shot_top1_acc']['mean'] * 100:.1f}%",
+                f"zs_top1={zs_label}",
                 flush=True,
             )
         except Exception as test_exc:
@@ -2079,13 +2224,13 @@ def main(argv: list[str] | None = None) -> int:
 
     selected_candidates = DEFAULT_CANDIDATES
     if args.candidates:
-        wanted = set(args.candidates)
-        selected_candidates = tuple(c for c in DEFAULT_CANDIDATES if c.name in wanted)
-        if not selected_candidates:
+        by_name = {c.name: c for c in ALL_CANDIDATES}
+        unknown = [name for name in args.candidates if name not in by_name]
+        if unknown:
             raise SystemExit(
-                f"No matching candidates for {args.candidates}. "
-                f"Available: {[c.name for c in DEFAULT_CANDIDATES]}"
+                f"Unknown candidate(s) {unknown}. Available: {[c.name for c in ALL_CANDIDATES]}"
             )
+        selected_candidates = tuple(dict.fromkeys(by_name[name] for name in args.candidates))
 
     report = run_evaluation(
         dataset_dir=args.dataset_dir,

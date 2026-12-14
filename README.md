@@ -22,9 +22,12 @@ them needs to run anything in the background.
   (`2048 MiB`) remain available via `--model` for a lighter image-only layout; their
   evaluation is in [evals/results/image_layout_eval_v1.md](evals/results/image_layout_eval_v1.md).
 - Vision-only layout encoders, also via `--model`: `facebook/dinov2-with-registers-large`
-  (`2304 MiB`) groups images by appearance, and `SmilingWolf/wd-eva02-large-tagger-v3`
-  (`3072 MiB`, needs the `tagger` extra) is tuned for anime-style art. They have no text
-  tower, so text queries fail with `unsupported_modality`.
+  (`2304 MiB`) and the gated DINOv3 checkpoints (`facebook/dinov3-vitb16-pretrain-lvd1689m`,
+  `facebook/dinov3-vitl16-pretrain-lvd1689m`, `facebook/dinov3-vith16plus-pretrain-lvd1689m`,
+  `facebook/dinov3-convnext-large-pretrain-lvd1689m`; request access on Hugging Face and run
+  `hf auth login` or set `HF_TOKEN`) group images by appearance, and
+  `SmilingWolf/wd-eva02-large-tagger-v3` (`3072 MiB`, needs the `tagger` extra) is tuned for
+  anime-style art. They have no text tower, so text queries fail with `unsupported_modality`.
 - Default audio models (`poipoi300/media-index#3`): the ParaSpeechCLAP voice captioner
   when torch and transformers are installed (the `gpu` extra), and Whisper `small`
   transcripts when faster-whisper imports (the `audio` extra). They run on the device the GPU

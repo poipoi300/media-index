@@ -5043,7 +5043,9 @@ class MediaIndexer:
         spaces = []
         for sid, dim, count in self.store.list_layout_spaces(roots):
             name = re.sub("[-_]", "", sid.casefold())
-            supports = not any(marker in name for marker in ("dinov2", "wdeva02", "wdtagger"))
+            supports = not any(
+                marker in name for marker in ("dinov2", "dinov3", "wdeva02", "wdtagger")
+            )
             if sid == active:
                 supports = getattr(self.backend, "supports_text", supports)
             spaces.append({"space_id": sid, "dim": dim, "count": count, "supports_text": supports})
