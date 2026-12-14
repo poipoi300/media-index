@@ -241,7 +241,12 @@ Response header (`"protocol_version": 2`):
 Per-item `status` values:
 - `"ok"`: Embedded successfully. Emits exactly one pooled file-level `float32` vector of
   length `dim` (at `stream_id` / `vector_offset` when `binary: true`, or inline `"vector"`
-  when `binary: false`). `unit_count` is the number of multimodal units extracted and pooled.
+  when `binary: false`). `unit_count` is the total number of extracted multimodal units
+  (for videos with decoded visual frames, the file-level vector pools visual `#vseg=` units
+  while `#vaudio=` units remain stored for unit-level `search` / `search_paths`; if no visual
+  frames decode, `#vaudio=` units are pooled as a fallback). Note that clients supplying
+  `known_digests` receive `"unchanged"` until they clear cached vectors for upgraded video
+  rows or re-sync via `vectors(since=...)` / `generation`.
 - `"unchanged"`: Streaming `sha256` matched `known_digests`; skipped with no vector emitted.
 - `"missing"`: File does not exist (`error` explains why).
 - `"unsupported"`: Unknown extension or sensitive/hidden file (`error` explains why).
@@ -390,3 +395,17 @@ Response (`"protocol_version": 2`):
 - When `"binary": true`, `vectors` returns a v2 binary response (`"protocol_version": 2`) with
   `items`, `binary_streams`, and `total_binary_bytes`, followed immediately by the raw
   little-endian `float32` streams using the exact same framing as `embed_paths`.
+
+### `project_manifold` and `exemplar_axis`
+
+- `project_manifold` accepts 3D methods (`tsne_3d`, `umap_3d`, `pacmap_3d`, `pca_3d`) and,
+  when capability `"manifold_2d"` is advertised, 2D methods (`tsne_2d`, `umap_2d`,
+  `pacmap_2d`, `pca_2d`) returning `(N, 2)` coordinates.
+- When capability `"modality_alignment"` is advertised, both commands accept optional boolean
+  `align_modalities`:
+  - `project_manifold` defaults to `align_modalities: true` so mixed-modality catalogs align
+    minority media cones (e.g. video vs. image) before fitting; single-kind catalogs are
+    unaffected and share the same cache key.
+  - `exemplar_axis` defaults to `align_modalities: false` so the returned `direction`,
+    `mean_projection`, and `scale_p98` match raw stored vectors unless the caller explicitly
+    opts in.

@@ -6,7 +6,13 @@ from typing import Any
 import numpy as np
 import pytest
 
-from media_index.manifold import compute_exemplar_axis, mix_space_vectors, project_manifold
+from media_index.manifold import (
+    align_modality_vectors,
+    compute_exemplar_axis,
+    manifold_dims,
+    mix_space_vectors,
+    project_manifold,
+)
 from media_index.protocol import DeviceRequest, ProtocolError
 
 
@@ -46,7 +52,9 @@ def test_pca_scale_and_small_catalog() -> None:
     np.testing.assert_array_equal(small, np.zeros((1, 3)))
 
 
-@pytest.mark.parametrize("method", ["umap_3d", "pacmap_3d", "tsne_3d"])
+@pytest.mark.parametrize(
+    "method", ["umap_3d", "pacmap_3d", "tsne_3d", "umap_2d", "pacmap_2d", "tsne_2d"]
+)
 def test_optional_engines_report_dependencies(method: str, monkeypatch: pytest.MonkeyPatch) -> None:
     def missing(module: str) -> None:
         raise ImportError(module)
@@ -152,3 +160,120 @@ def test_large_cpu_neighborhood_fails_before_allocation() -> None:
 
     with pytest.raises(ProtocolError, match="perplexity"):
         _sparse_neighbors(None, range(3000), 1000, 256)
+
+
+def test_2d_manifold_shapes_and_torch_cpu_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib
+
+    assert manifold_dims("tsne_2d") == 2 and manifold_dims("tsne_3d") == 3
+    with pytest.raises(ProtocolError):
+        manifold_dims("tsne_4d")
+
+    rng = np.random.default_rng(11)
+    x = rng.normal(scale=0.05, size=(24, 10)).astype(np.float32)
+    labels = np.arange(len(x)) // 8
+    x[np.arange(len(x)), labels] += 1
+    coords_pca, _, _ = project_manifold(x, method="pca_2d")
+    assert coords_pca.shape == (24, 2)
+    small, _, _ = project_manifold(np.ones((2, 4), dtype=np.float32), method="tsne_2d")
+    np.testing.assert_array_equal(small, np.zeros((2, 2)))
+
+    torch = pytest.importorskip("torch")
+
+    def torch_only(module: str) -> object:
+        if module != "torch":
+            raise ImportError(module)
+        return importlib.import_module(module)
+
+    monkeypatch.setattr("media_index.manifold.import_module", torch_only)
+    coords, _, device = project_manifold(x, method="tsne_2d", device="cpu")
+    assert coords.shape == (24, 2) and device == "cpu"
+    assert torch.isfinite(torch.from_numpy(coords)).all()
+    distances = np.linalg.norm(coords[:, None] - coords[None, :], axis=2)
+    np.fill_diagonal(distances, np.inf)
+    assert np.mean(labels[distances.argmin(axis=1)] == labels) > 0.8
+
+    # Tiled CPU gradient also matches dense exact forces in 2D.
+    from media_index.manifold import _affinities, _blocked_gradient, _sparse_neighbors
+
+    tx = torch.tensor(x[:20], dtype=torch.float64)
+    tx /= tx.norm(dim=1, keepdim=True)
+    ty = torch.tensor(rng.normal(size=(20, 2)), dtype=torch.float64)
+    p = _affinities(torch, tx, 7.0)
+    q = (1 + torch.cdist(ty, ty) ** 2).reciprocal().fill_diagonal_(0)
+    f = (p * 12 - q / q.sum()) * q
+    expected = 4 * (f.sum(1, keepdim=True) * ty - f @ ty)
+    neighbors, prob = _sparse_neighbors(torch, tx, 7.0, 6)
+    actual = _blocked_gradient(torch, ty, neighbors, prob, 6, 12.0)
+    torch.testing.assert_close(actual, expected)
+
+
+def test_align_modality_vectors_removes_cone_offset_and_clamps_spread() -> None:
+    rng = np.random.default_rng(9)
+    # Single-kind catalog is returned untouched.
+    single = rng.normal(size=(20, 8)).astype(np.float32)
+    single /= np.linalg.norm(single, axis=1, keepdims=True)
+    np.testing.assert_array_equal(align_modality_vectors(single, ["image"] * 20), single)
+
+    # Minority group of <= 2 items is left untouched (smooth floor).
+    kinds_tiny = ["image"] * 18 + ["video"] * 2
+    np.testing.assert_array_equal(align_modality_vectors(single, kinds_tiny), single)
+
+    # Smooth ramp: no jump between 7 and 8 minority items.
+    imgs = rng.normal(scale=0.15, size=(120, 16))
+    imgs[:, 0] += 1.0
+    imgs /= np.linalg.norm(imgs, axis=1, keepdims=True)
+
+    vids = rng.normal(scale=0.04, size=(40, 16))
+    vids[:, 1] += 1.0
+    vids /= np.linalg.norm(vids, axis=1, keepdims=True)
+
+    gap7 = float(
+        np.linalg.norm(
+            imgs.mean(0)
+            - align_modality_vectors(
+                np.vstack([imgs, vids[:7]]).astype(np.float32), ["image"] * 120 + ["video"] * 7
+            )[120:].mean(0)
+        )
+    )
+    gap8 = float(
+        np.linalg.norm(
+            imgs.mean(0)
+            - align_modality_vectors(
+                np.vstack([imgs, vids[:8]]).astype(np.float32), ["image"] * 120 + ["video"] * 8
+            )[120:].mean(0)
+        )
+    )
+    assert abs(gap7 - gap8) < 0.15
+
+    # Include a zero-norm video row to confirm safe handling.
+    vids[0] = 0.0
+    mixed = np.vstack([imgs, vids]).astype(np.float32)
+    kinds = ["image"] * len(imgs) + ["video"] * len(vids)
+    aligned = align_modality_vectors(mixed, kinds)
+
+    # Images (reference kind) stay identical; zero row stays zero.
+    np.testing.assert_allclose(aligned[: len(imgs)], imgs, atol=1e-6)
+    np.testing.assert_array_equal(aligned[len(imgs)], 0.0)
+
+    # Aligned videos are unit-normalized and much closer to the image cone.
+    v_aligned = aligned[len(imgs) + 1 :]
+    np.testing.assert_allclose(np.linalg.norm(v_aligned, axis=1), 1.0, atol=1e-5)
+    raw_gap = float(np.linalg.norm(imgs.mean(0) - vids[1:].mean(0)))
+    aligned_gap = float(np.linalg.norm(imgs.mean(0) - v_aligned.mean(0)))
+    assert aligned_gap < raw_gap * 0.5
+
+    # Near-duplicate burst in dominant kind must not collapse diverse minority videos.
+    burst = rng.normal(scale=0.005, size=(50, 16))
+    burst[:, 0] += 1.0
+    burst /= np.linalg.norm(burst, axis=1, keepdims=True)
+    diverse_vids = rng.normal(scale=0.45, size=(49, 16))
+    diverse_vids[:, 1] += 1.0
+    diverse_vids /= np.linalg.norm(diverse_vids, axis=1, keepdims=True)
+    aligned_burst = align_modality_vectors(
+        np.vstack([burst, diverse_vids]).astype(np.float32), ["image"] * 50 + ["video"] * 49
+    )
+    v_sub = aligned_burst[50:]
+    cos_mat = v_sub @ v_sub.T
+    off_diag = cos_mat[~np.eye(len(v_sub), dtype=bool)]
+    assert float(off_diag.mean()) < 0.85

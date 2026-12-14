@@ -623,6 +623,9 @@ class MediaIndexServer:
                     force_refit=validate_bool(
                         req.get("force_refit", MISSING), "force_refit", default=False
                     ),
+                    align_modalities=validate_bool(
+                        req.get("align_modalities", MISSING), "align_modalities", default=True
+                    ),
                 )
             return await self.indexer.exemplar_axis(
                 validate_str_list(req.get("positive_paths"), "positive_paths", allow_empty=False),
@@ -632,6 +635,9 @@ class MediaIndexServer:
                 space_weights=weights,
                 solver=req.get("solver", "ridge"),
                 ridge_lambda=req.get("ridge_lambda", 0.08),
+                align_modalities=validate_bool(
+                    req.get("align_modalities", MISSING), "align_modalities", default=False
+                ),
             )
 
         if cmd == "vectors":

@@ -3390,3 +3390,363 @@ async def test_selected_document_preserves_unit_count(tmp_path: Path) -> None:
     finally:
         store.close()
         sock_dir.cleanup()
+
+
+async def test_manifold_2d_and_modality_alignment_rpc(tmp_path: Path) -> None:
+    backend = StubImageBackend(dim=16)
+    store, _, server, sock_dir, sock_path = _make_server(tmp_path, backend)
+    space_id = backend.layout_space_id("mean")
+    rng = np.random.default_rng(7)
+    root = tmp_path / "mixed"
+    root.mkdir()
+    img_paths: list[str] = []
+    vid_paths: list[str] = []
+    for i in range(40):
+        p = root / f"img_{i:02d}.png"
+        p.write_bytes(b"img")
+        v = rng.normal(scale=0.1, size=16).astype(np.float32)
+        v[0] += 1.0
+        v[2] += 0.4 if i % 2 == 0 else -0.4
+        v /= np.linalg.norm(v)
+        store.upsert_indexed_file(
+            path=str(p),
+            root_path=str(root),
+            size=3,
+            mtime_ns=1,
+            digest=f"img{i}",
+            kind="image",
+            width=16,
+            height=16,
+            layout_space_id=space_id,
+            vector=v,
+        )
+        img_paths.append(str(p))
+    for i in range(16):
+        p = root / f"vid_{i:02d}.mp4"
+        p.write_bytes(b"vid")
+        v = rng.normal(scale=0.05, size=16).astype(np.float32)
+        v[1] += 1.0
+        v[2] += 0.2 if i % 2 == 0 else -0.2
+        v /= np.linalg.norm(v)
+        store.upsert_indexed_file(
+            path=str(p),
+            root_path=str(root),
+            size=3,
+            mtime_ns=1,
+            digest=f"vid{i}",
+            kind="video",
+            width=16,
+            height=16,
+            layout_space_id=space_id,
+            vector=v,
+        )
+        vid_paths.append(str(p))
+
+    await server.start()
+    try:
+        client = AsyncMediaIndexClient(sock_path)
+        hello = await client.hello()
+        assert "manifold_2d" in hello["capabilities"]
+        assert "modality_alignment" in hello["capabilities"]
+
+        # 2D manifold fits, caches, and retrieves exact (N, 2) coordinates.
+        first = await client.project_manifold(
+            roots=[str(root)], method="pca_2d", align_modalities=True
+        )
+        assert first["cache_hit"] is False
+        assert len(first["coords"]) == 56 and all(len(c) == 2 for c in first["coords"])
+        cached = await client.project_manifold(
+            roots=[str(root)], method="pca_2d", align_modalities=True
+        )
+        assert cached["cache_hit"] is True
+        assert cached["coords"] == first["coords"]
+
+        # Unaligned request uses a separate cache key and separates videos along PC1.
+        raw = await client.project_manifold(
+            roots=[str(root)], method="pca_2d", align_modalities=False
+        )
+        assert raw["cache_hit"] is False
+        assert raw["coords"] != first["coords"]
+        vid_set = set(vid_paths)
+        raw_coords = np.array(raw["coords"])
+        aln_coords = np.array(first["coords"])
+        is_vid = np.array([p in vid_set for p in raw["paths"]])
+        raw_sep = abs(raw_coords[is_vid, 0].mean() - raw_coords[~is_vid, 0].mean())
+        aln_sep = abs(aln_coords[is_vid, 0].mean() - aln_coords[~is_vid, 0].mean())
+        assert aln_sep < raw_sep * 0.5
+
+        # Single-kind catalogs share the cache key across align_modalities True/False.
+        imgs_first = await client.project_manifold(
+            paths=img_paths, method="pca_2d", align_modalities=False
+        )
+        assert imgs_first["cache_hit"] is False
+        imgs_second = await client.project_manifold(
+            paths=img_paths, method="pca_2d", align_modalities=True
+        )
+        assert imgs_second["cache_hit"] is True
+        assert imgs_second["coords"] == imgs_first["coords"]
+
+        # exemplar_axis defaults to unaligned so direction matches stored vectors exactly,
+        # and supports opting into align_modalities=True.
+        ex_default = await client.exemplar_axis(vid_paths[:2], img_paths[:2], roots=[str(root)])
+        ex_aligned = await client.exemplar_axis(
+            vid_paths[:2], img_paths[:2], roots=[str(root)], align_modalities=True
+        )
+        assert ex_default["direction"] != ex_aligned["direction"]
+        vecs = {
+            r.path: r.vector
+            for r in store.load_vectors(layout_space_id=space_id, roots=[str(root)])
+        }
+        w = np.asarray(ex_default["direction"], dtype=np.float64)
+        mu = float(ex_default["mean_projection"])
+        sc = float(ex_default["scale_p98"])
+        for path, score in zip(ex_default["paths"], ex_default["scores"], strict=True):
+            recomputed = float(np.clip((float(vecs[path] @ w) - mu) / sc * 12.0, -12.0, 12.0))
+            assert abs(recomputed - float(score)) < 1e-4
+
+        # Non-boolean align_modalities is rejected.
+        for bad_cmd in (
+            {"cmd": "project_manifold", "roots": [str(root)], "align_modalities": "yes"},
+            {
+                "cmd": "exemplar_axis",
+                "positive_paths": vid_paths[:1],
+                "negative_paths": img_paths[:1],
+                "roots": [str(root)],
+                "align_modalities": 1,
+            },
+        ):
+            with pytest.raises(Exception, match="align_modalities"):
+                await client.request(bad_cmd)
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_video_file_vector_pools_visual_segments_without_vaudio_pollution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from media_index import indexer as indexer_mod
+    from media_index.audio import (
+        AudioWindowUnit,
+        DeterministicAudioFeatures,
+        VideoVisualSegment,
+    )
+
+    class _VisualVsAudioStub(StubImageBackend):
+        def encode_image_bytes(
+            self,
+            items: Sequence[tuple[str, bytes]],
+            *,
+            pool: PoolMode = "mean",
+            device: DeviceUsed = "cpu",
+        ) -> tuple[dict[str, np.ndarray], dict[str, str]]:
+            _ = (pool, device)
+            v = np.zeros(self.dim, dtype=np.float32)
+            v[0] = 1.0
+            return {k: v.copy() for k, _ in items}, {}
+
+        def encode_texts(
+            self,
+            texts: Sequence[str],
+            *,
+            pool: PoolMode = "mean",
+            device: DeviceUsed = "cpu",
+            instruction: str | None = None,
+        ) -> np.ndarray:
+            _ = (pool, device, instruction)
+            mat = np.zeros((len(texts), self.dim), dtype=np.float32)
+            mat[:, 1] = 1.0
+            return mat
+
+    backend = _VisualVsAudioStub(dim=16)
+    store, indexer, _, sock_dir, _ = _make_server(tmp_path, backend)
+    try:
+        root = tmp_path / "vids"
+        root.mkdir()
+        vid = root / "clip.mp4"
+        vid.write_bytes(b"fake-video-bytes")
+        audio_only = root / "audio_only.mp4"
+        audio_only.write_bytes(b"fake-audio-only-video")
+
+        def _fake_extract(
+            target: object, **_kw: object
+        ) -> tuple[list[VideoVisualSegment], np.ndarray, int]:
+            # Anchored reads may pass /proc/self/fd/<fd>, so identify by size.
+            if Path(str(target)).stat().st_size == len(b"fake-audio-only-video"):
+                return ([], np.ones(16000, dtype=np.float32), 16000)
+            return (
+                [
+                    VideoVisualSegment(
+                        unit_index=0,
+                        start_sec=0.0,
+                        end_sec=4.0,
+                        frame_images=(b"frame0",),
+                        pil_frames=(),
+                    )
+                ],
+                np.ones(16000, dtype=np.float32),
+                16000,
+            )
+
+        monkeypatch.setattr(indexer_mod, "extract_video_media_cpu", _fake_extract)
+        monkeypatch.setattr(
+            indexer_mod,
+            "process_audio_samples",
+            lambda *_a, **_kw: [
+                AudioWindowUnit(
+                    unit_index=0,
+                    start_sec=0.0,
+                    end_sec=4.0,
+                    transcript="",
+                    language=None,
+                    features=DeterministicAudioFeatures(
+                        duration_sec=4.0,
+                        speech_seconds=0.0,
+                        speech_ratio=0.0,
+                        pauses_sec=(),
+                        speaking_rate_wpm=None,
+                        rms_dbfs=-120.0,
+                        peak_dbfs=-120.0,
+                        loudness_swing_db=0.0,
+                        loudness_label="silent",
+                        swing_label="steady",
+                        spectral_centroid_hz=0.0,
+                        zero_crossing_rate=0.0,
+                        estimated_speakers=0,
+                        speaker_turns=0,
+                    ),
+                    caption="silent room hum",
+                    document="Loudness silent. silent room hum",
+                )
+            ],
+        )
+
+        res = await indexer.index_folders([str(root)], device="cpu")
+        assert res["indexed"] == 2
+        space_id = backend.layout_space_id("mean")
+        vec_by_path = {
+            r.path: r.vector
+            for r in store.load_vectors(layout_space_id=space_id, roots=[str(root)])
+        }
+        # File vector matches the visual segment [1, 0, ...] rather than audio [0, 1, ...].
+        assert float(vec_by_path[str(vid)][0]) > 0.99
+        assert abs(float(vec_by_path[str(vid)][1])) < 1e-5
+        # Audio-only video falls back to pooling #vaudio [0, 1, ...].
+        assert float(vec_by_path[str(audio_only)][1]) > 0.99
+        # Audio unit is still stored for audio/transcript search.
+        unit_rows = store.load_unit_vectors(layout_space_id=space_id)
+        unit_ids = {u.unit_id for u in unit_rows}
+        assert any(uid == f"{vid}#vseg=0" for uid in unit_ids)
+        assert any(uid == f"{vid}#vaudio=0" for uid in unit_ids)
+    finally:
+        store.close()
+        sock_dir.cleanup()
+
+
+def test_legacy_video_file_vectors_migrate_to_visual_only_on_open(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "upgrade.db"
+    store = MediaIndexStore(db_path)
+    space_id = "stub-visual-v1:single_vector:v1:mean"
+    vid_path = str(tmp_path / "trip#vseg=fake" / "clip.mp4")
+    v_visual = np.zeros(16, dtype=np.float32)
+    v_visual[0] = 1.0
+    v_audio = np.zeros(16, dtype=np.float32)
+    v_audio[1] = 1.0
+    v_legacy = (v_visual + v_audio) / np.sqrt(2.0)
+
+    units = [
+        UnitRecord(
+            unit_id=f"{vid_path}#vseg=0",
+            kind="video",
+            unit_index=0,
+            start_sec=0.0,
+            end_sec=4.0,
+            text="",
+            vector=v_visual,
+        ),
+        UnitRecord(
+            unit_id=f"{vid_path}#vaudio=0",
+            kind="video",
+            unit_index=1,
+            start_sec=0.0,
+            end_sec=4.0,
+            text="audio caption",
+            vector=v_audio,
+        ),
+    ]
+    store.upsert_indexed_file(
+        path=vid_path,
+        root_path=str(tmp_path),
+        size=100,
+        mtime_ns=1,
+        digest="sha-clip",
+        kind="video",
+        width=64,
+        height=64,
+        layout_space_id=space_id,
+        vector=v_legacy,
+        units=units,
+    )
+    store.upsert_v2_variant(
+        sha256="sha-clip",
+        layout_space_id=space_id,
+        extraction_key="v2:mean",
+        vector=v_legacy,
+        units=units,
+        source_path=vid_path,
+    )
+    ephemeral_video_key = f"{space_id}|mod=video|ext=v1"
+    ephemeral_image_key = f"{space_id}|mod=image|ext=v1"
+    store.put_ephemeral_vector(
+        digest="sha-ephemeral-vid",
+        layout_space_id=ephemeral_video_key,
+        vector=v_legacy,
+        unit_count=2,
+    )
+    store.put_ephemeral_vector(
+        digest="sha-ephemeral-img",
+        layout_space_id=ephemeral_image_key,
+        vector=v_visual,
+        unit_count=1,
+    )
+    before_rows = store.load_vectors(layout_space_id=space_id)
+    before_ts = before_rows[0].updated_at
+    before_gen = store.vector_generation()
+    store.close()
+
+    # Clear migration marker to simulate opening an existing pre-upgrade DB.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DELETE FROM store_meta WHERE key = 'video_visual_file_vectors_v1'")
+    conn.close()
+
+    upgraded = MediaIndexStore(db_path)
+    try:
+        after_rows = upgraded.load_vectors(layout_space_id=space_id)
+        assert len(after_rows) == 1
+        assert float(after_rows[0].vector[0]) > 0.99
+        assert abs(float(after_rows[0].vector[1])) < 1e-5
+        assert after_rows[0].updated_at > before_ts
+        assert upgraded.vector_generation() > before_gen
+
+        variant = upgraded.load_v2_variant_units(
+            sha256="sha-clip", layout_space_id=space_id, extraction_key="v2:mean", path=vid_path
+        )
+        assert variant is not None
+        assert float(variant[0][0]) > 0.99
+        assert abs(float(variant[0][1])) < 1e-5
+
+        # Stale ephemeral video cache rows are evicted; image cache rows stay intact.
+        assert not upgraded.get_ephemeral_vectors(["sha-ephemeral-vid"], ephemeral_video_key)
+        assert "sha-ephemeral-img" in upgraded.get_ephemeral_vectors(
+            ["sha-ephemeral-img"], ephemeral_image_key
+        )
+
+        # Audio unit stays intact for search.
+        unit_ids = {u.unit_id for u in upgraded.load_unit_vectors(layout_space_id=space_id)}
+        assert f"{vid_path}#vseg=0" in unit_ids
+        assert f"{vid_path}#vaudio=0" in unit_ids
+    finally:
+        upgraded.close()

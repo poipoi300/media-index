@@ -56,6 +56,7 @@ from media_index.documents import (
 from media_index.gpu_manager import GpuResourceManager
 from media_index.manifold import (
     MAX_DENSE_GPU,
+    align_modality_vectors,
     compute_exemplar_axis,
     mix_id,
     mix_space_vectors,
@@ -3108,7 +3109,8 @@ class MediaIndexer:
                 else []
             )
             unit_records = []
-            pooled_inputs: list[np.ndarray] = []
+            visual_inputs: list[np.ndarray] = []
+            audio_inputs: list[np.ndarray] = []
             next_idx = 0
 
             # 1) Native 60 s visual frame segments.
@@ -3156,7 +3158,7 @@ class MediaIndexer:
                     if not seg_vecs:
                         continue
                     seg_vec = _pool_vectors(seg_vecs, use_pool)
-                pooled_inputs.append(seg_vec)
+                visual_inputs.append(seg_vec)
                 seg_mv: MultiVectorRecord | None = None
                 if callable(encode_video_mv_fn):
                     frames = (
@@ -3189,7 +3191,7 @@ class MediaIndexer:
                     self._encode_documents, docs, pool=use_pool, device=device_used
                 )
                 for idx, au in enumerate(audio_units):
-                    pooled_inputs.append(doc_vecs[idx])
+                    audio_inputs.append(doc_vecs[idx])
                     mv = None
                     if callable(encode_mv_fn):
                         mv = await _run_in_thread_shielded(
@@ -3212,6 +3214,10 @@ class MediaIndexer:
                     )
                     next_idx += 1
 
+            # Pool visual segments for the file-level layout vector so audio
+            # descriptions do not skew videos into the text cone; fall back to
+            # audio units only when no visual frames decoded.
+            pooled_inputs = visual_inputs or audio_inputs
             if not pooled_inputs:
                 if strict_decode:
                     raise ValueError(f"Failed to decode video file: {path.name}")
@@ -5052,16 +5058,19 @@ class MediaIndexer:
 
     def _catalog(
         self, paths: Sequence[str] | None, roots: Sequence[str] | None, weights: dict[str, float]
-    ) -> tuple[dict[str, float], np.ndarray]:
+    ) -> tuple[dict[str, float], np.ndarray, list[str]]:
         rows = self.store.load_vectors(layout_space_id=list(weights), paths=paths, roots=roots)
         _, vectors = mix_space_vectors(_components(rows), weights)
         if not vectors:
             raise ProtocolError("invalid_request", "No common indexed paths for these spaces")
         stamps = dict.fromkeys(vectors, 0.0)
+        kind_by_path: dict[str, str] = {}
         for row in rows:
             if row.path in stamps:
                 stamps[row.path] = max(stamps[row.path], row.updated_at)
-        return stamps, np.stack(list(vectors.values()))
+                kind_by_path.setdefault(row.path, row.kind)
+        kinds = [kind_by_path.get(path, "other") for path in stamps]
+        return stamps, np.stack(list(vectors.values())), kinds
 
     async def project_manifold(
         self,
@@ -5073,8 +5082,9 @@ class MediaIndexer:
         params: dict[str, Any] | None = None,
         device: DeviceRequest = "auto",
         force_refit: bool = False,
+        align_modalities: bool = True,
     ) -> dict[str, Any]:
-        """Fit or reuse a three-dimensional layout for the selected catalog."""
+        """Fit or reuse a 2D or 3D layout for the selected catalog."""
         options = projection_params(method, params)
         async with self._layout_lock:
             self._admit()
@@ -5083,16 +5093,22 @@ class MediaIndexer:
             weights_json = json.dumps(weights, sort_keys=True)
             base = {"method": method, "space_weights": weights}
 
-            def identity(stamps: dict[str, float]) -> tuple[str, str]:
+            def identity(stamps: dict[str, float], aligned: bool) -> tuple[str, str]:
                 # Include full weights, since display IDs round them to four places.
-                key = json.dumps([method, weights, options, list(stamps), device], sort_keys=True)
+                key_parts: list[Any] = [method, weights, options, list(stamps), device]
+                if aligned:
+                    key_parts.append("align_modalities:v2")
+                key = json.dumps(key_parts, sort_keys=True)
                 return hashlib.sha256(key.encode()).hexdigest(), hashlib.sha256(
                     json.dumps(stamps, sort_keys=True).encode()
                 ).hexdigest()
 
             if not force_refit:
-                stamps = self.store.layout_stamps(list(weights), paths, roots)
-                cached = self.store.get_layout(*identity(stamps))
+                stamps, stamp_kinds = self.store.layout_stamps_with_kinds(
+                    list(weights), paths, roots
+                )
+                effective_align = align_modalities and len(set(stamp_kinds)) > 1
+                cached = self.store.get_layout(*identity(stamps, effective_align))
                 if cached is not None:
                     coords, scale, seconds, source = cached
                     return {
@@ -5105,22 +5121,31 @@ class MediaIndexer:
                         "cache_hit": True,
                     }
             # Derive the stored identity from the same snapshot as the fitted vectors.
-            stamps, x = self._catalog(paths, roots, weights)
+            stamps, x, kinds = self._catalog(paths, roots, weights)
+            effective_align = align_modalities and len(set(kinds)) > 1
             names = list(stamps)
-            key, digest = identity(stamps)
+            key, digest = identity(stamps, effective_align)
             request: DeviceRequest = "cpu"
-            if method == "tsne_3d" and 3 <= len(x) <= MAX_DENSE_GPU and self.gpu.supports_gpu:
+            if (
+                method in ("tsne_3d", "tsne_2d")
+                and 3 <= len(x) <= MAX_DENSE_GPU
+                and self.gpu.supports_gpu
+            ):
                 request = device
-            async with self.gpu.inference_slot(request) as chosen:
-                start = time.perf_counter()
-                coords, scale, used = await _run_in_thread_shielded(
-                    project_manifold,
-                    x,
+
+            def _fit_sync(chosen_device: DeviceUsed) -> tuple[np.ndarray, float, DeviceUsed]:
+                mat = align_modality_vectors(x, kinds) if effective_align else x
+                return project_manifold(
+                    mat,
                     method,
                     options,
-                    chosen,
+                    chosen_device,
                     device_index=getattr(self.backend, "_device_index", 0),
                 )
+
+            async with self.gpu.inference_slot(request) as chosen:
+                start = time.perf_counter()
+                coords, scale, used = await _run_in_thread_shielded(_fit_sync, chosen)
                 seconds = time.perf_counter() - start
             self.store.put_layout(
                 key,
@@ -5154,11 +5179,12 @@ class MediaIndexer:
         space_weights: dict[str, float] | None = None,
         solver: str = "ridge",
         ridge_lambda: float = 0.08,
+        align_modalities: bool = False,
     ) -> dict[str, Any]:
         """Score a catalog along the direction defined by two sets of examples."""
         self._admit()
         weights = self._layout_weights(space_weights)
-        stamps, x = self._catalog(paths, roots, weights)
+        stamps, x, kinds = self._catalog(paths, roots, weights)
         names = list(stamps)
         indices = {p: i for i, p in enumerate(names)}
         try:
@@ -5166,9 +5192,12 @@ class MediaIndexer:
             neg = [indices[p] for p in negative_paths]
         except KeyError as exc:
             raise ProtocolError("invalid_request", "Exemplar outside the selected catalog") from exc
-        scores, direction, mean, scale = await _run_in_thread_shielded(
-            compute_exemplar_axis, x, pos, neg, solver, ridge_lambda
-        )
+
+        def _solve_sync() -> tuple[np.ndarray, np.ndarray, float, float]:
+            mat = align_modality_vectors(x, kinds) if align_modalities else x
+            return compute_exemplar_axis(mat, pos, neg, solver, ridge_lambda)
+
+        scores, direction, mean, scale = await _run_in_thread_shielded(_solve_sync)
         return {
             "solver": solver,
             "space_weights": weights,

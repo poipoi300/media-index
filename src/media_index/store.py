@@ -608,6 +608,7 @@ class MediaIndexStore:
                 self._migrate_file_vectors_provenance_columns()
                 self._migrate_units_provenance_columns()
                 self._migrate_ephemeral_unit_count_column()
+                self._migrate_video_visual_file_vectors()
                 self._conn.execute("CREATE INDEX IF NOT EXISTS idx_files_root ON files(root_path)")
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_files_name_cf ON files(filename_cf)"
@@ -720,6 +721,163 @@ class MediaIndexStore:
             self._conn.execute(
                 "ALTER TABLE ephemeral_vectors ADD COLUMN unit_count INTEGER NOT NULL DEFAULT 1"
             )
+
+    @staticmethod
+    def _pool_unit_blobs(
+        blobs: Sequence[bytes], layout_space_id: str, expected_dim: int
+    ) -> bytes | None:
+        vecs: list[np.ndarray] = []
+        for blob in blobs:
+            arr = np.frombuffer(blob, dtype="<f4")
+            if arr.size == expected_dim and np.isfinite(arr).all():
+                vecs.append(arr)
+        if not vecs:
+            return None
+        mat = np.stack(vecs, axis=0).astype(np.float32, copy=False)
+        pooled = mat.max(axis=0) if layout_space_id.endswith(":max") else mat.mean(axis=0)
+        norm = float(np.linalg.norm(pooled))
+        if norm > 1e-12:
+            pooled = (pooled / norm).astype(np.float32, copy=False)
+        return pooled.astype("<f4", copy=False).tobytes()
+
+    def _migrate_video_visual_file_vectors(self) -> None:
+        """Re-pool legacy video file vectors from visual ``#vseg=`` units alone.
+
+        Earlier versions pooled ``#vaudio=`` text-description units into video
+        file-level vectors alongside visual ``#vseg=`` units. Re-pooling from
+        stored visual unit vectors upgrades existing databases without
+        re-decoding videos or re-running ASR/captioning, and bumps
+        ``updated_at`` and ``vector_generation`` so incremental clients and
+        cached manifolds refresh cleanly.
+        """
+        done = self._conn.execute(
+            "SELECT value FROM store_meta WHERE key = 'video_visual_file_vectors_v1'"
+        ).fetchone()
+        if done is not None and str(done["value"]) == "1":
+            return
+
+        updated_any = False
+        now = self._monotonic_write_time()
+
+        # 1) Main file_vectors table.
+        candidates = self._conn.execute(
+            """
+            SELECT v.path, v.layout_space_id, v.dim
+            FROM file_vectors v
+            JOIN files f ON f.path = v.path
+            WHERE f.kind = 'video' AND v.decode_fallback = 0
+              AND EXISTS (
+                  SELECT 1 FROM unit_vectors uv
+                  WHERE uv.path = v.path
+                    AND uv.layout_space_id = v.layout_space_id
+                    AND SUBSTR(uv.unit_id, LENGTH(v.path) + 1) LIKE '#vseg=%'
+                    AND uv.vector_blob IS NOT NULL
+              )
+              AND EXISTS (
+                  SELECT 1 FROM unit_vectors uv
+                  WHERE uv.path = v.path
+                    AND uv.layout_space_id = v.layout_space_id
+                    AND SUBSTR(uv.unit_id, LENGTH(v.path) + 1) LIKE '#vaudio=%'
+              )
+            """
+        ).fetchall()
+        for row in candidates:
+            path = str(row["path"])
+            space_id = str(row["layout_space_id"])
+            dim = int(row["dim"])
+            vseg_rows = self._conn.execute(
+                """
+                SELECT uv.vector_blob
+                FROM unit_vectors uv
+                LEFT JOIN units u ON u.unit_id = uv.unit_id
+                WHERE uv.path = ? AND uv.layout_space_id = ?
+                  AND SUBSTR(uv.unit_id, LENGTH(?) + 1) LIKE '#vseg=%'
+                  AND uv.vector_blob IS NOT NULL
+                ORDER BY COALESCE(u.unit_index, 0), uv.unit_id
+                """,
+                (path, space_id, path),
+            ).fetchall()
+            pooled_blob = self._pool_unit_blobs(
+                [bytes(r["vector_blob"]) for r in vseg_rows], space_id, dim
+            )
+            if pooled_blob is not None:
+                self._conn.execute(
+                    """
+                    UPDATE file_vectors
+                    SET vector_blob = ?, updated_at = ?
+                    WHERE path = ? AND layout_space_id = ?
+                    """,
+                    (pooled_blob, now, path, space_id),
+                )
+                updated_any = True
+
+        # 2) Protocol v2 variant cache table.
+        variant_candidates = self._conn.execute(
+            """
+            SELECT DISTINCT vv.file_sha256, vv.layout_space_id, vv.extraction_key, vv.dim
+            FROM v2_variant_vectors vv
+            JOIN v2_variant_units vu
+              ON vu.file_sha256 = vv.file_sha256
+             AND vu.layout_space_id = vv.layout_space_id
+             AND vu.extraction_key = vv.extraction_key
+            WHERE vv.decode_fallback = 0
+              AND vu.unit_json LIKE '%#vaudio=%'
+            """
+        ).fetchall()
+        for vrow in variant_candidates:
+            sha = str(vrow["file_sha256"])
+            space_id = str(vrow["layout_space_id"])
+            ext_key = str(vrow["extraction_key"])
+            dim = int(vrow["dim"])
+            unit_rows = self._conn.execute(
+                """
+                SELECT unit_json, vector_blob
+                FROM v2_variant_units
+                WHERE file_sha256 = ? AND layout_space_id = ? AND extraction_key = ?
+                ORDER BY unit_index
+                """,
+                (sha, space_id, ext_key),
+            ).fetchall()
+            vseg_blobs: list[bytes] = []
+            has_vaudio = False
+            for urow in unit_rows:
+                meta = json.loads(str(urow["unit_json"]))
+                if str(meta.get("kind", "")) != "video":
+                    continue
+                suffix = str(meta.get("unit_suffix", ""))
+                if suffix.startswith("#vseg=") and urow["vector_blob"] is not None:
+                    vseg_blobs.append(bytes(urow["vector_blob"]))
+                elif suffix.startswith("#vaudio="):
+                    has_vaudio = True
+            if has_vaudio and vseg_blobs:
+                pooled_blob = self._pool_unit_blobs(vseg_blobs, space_id, dim)
+                if pooled_blob is not None:
+                    self._conn.execute(
+                        """
+                        UPDATE v2_variant_vectors
+                        SET vector_blob = ?, updated_at = ?
+                        WHERE file_sha256 = ? AND layout_space_id = ? AND extraction_key = ?
+                        """,
+                        (pooled_blob, now, sha, space_id, ext_key),
+                    )
+                    updated_any = True
+
+        # 3) Ephemeral video cache rows have no stored unit vectors to re-pool,
+        # so evict them and let on-demand embed_paths recompute clean visual vectors.
+        deleted_ephemeral = self._conn.execute(
+            "DELETE FROM ephemeral_vectors WHERE layout_space_id LIKE '%|mod=video|ext=%'"
+        ).rowcount
+        if deleted_ephemeral and deleted_ephemeral > 0:
+            updated_any = True
+
+        if updated_any:
+            self._bump_vector_generation_in_tx()
+        self._conn.execute(
+            """
+            INSERT OR REPLACE INTO store_meta(key, value)
+            VALUES ('video_visual_file_vectors_v1', '1')
+            """
+        )
 
     def _migrate_files_casefold_columns(self) -> None:
         """Add and backfill Unicode casefolded filename/stem columns on legacy databases."""
@@ -1444,7 +1602,7 @@ class MediaIndexStore:
     def get_layout(self, key: str, digest: str) -> tuple[np.ndarray, float, float, str] | None:
         row = self._conn.execute(
             """
-            SELECT coords_blob, path_count, scale_p98, fit_seconds, params_json
+            SELECT coords_blob, path_count, scale_p98, fit_seconds, params_json, method
             FROM manifold_layouts
             WHERE cache_key=? AND catalog_digest=?
         """,
@@ -1452,7 +1610,15 @@ class MediaIndexStore:
         ).fetchone()
         if row is None:
             return None
-        coords = np.frombuffer(row[0], dtype="<f4").reshape(row[1], 3)
+        count = int(row[1])
+        raw = np.frombuffer(row[0], dtype="<f4")
+        dims = 2 if str(row[5]).endswith("_2d") else 3
+        if count == 0:
+            coords = raw.reshape(0, dims)
+        else:
+            if raw.size != count * dims:
+                return None
+            coords = raw.reshape(count, dims)
         return coords, float(row[2]), float(row[3]), str(json.loads(row[4])["device_used"])
 
     def put_layout(
@@ -1520,16 +1686,29 @@ class MediaIndexStore:
         self, space_ids: Sequence[str], paths: Sequence[str] | None, roots: Sequence[str] | None
     ) -> dict[str, float]:
         """Latest component stamp per complete path, without fetching vector blobs."""
+        stamps, _ = self.layout_stamps_with_kinds(space_ids, paths, roots)
+        return stamps
+
+    def layout_stamps_with_kinds(
+        self, space_ids: Sequence[str], paths: Sequence[str] | None, roots: Sequence[str] | None
+    ) -> tuple[dict[str, float], list[str]]:
+        """Latest component stamp and file kind per complete path, without vector blobs."""
         clauses, params = self._layout_filters(space_ids, paths, roots)
         rows = self._conn.execute(
             f"""
-            SELECT v.path, MAX(v.updated_at) FROM file_vectors v JOIN files f ON f.path=v.path
+            SELECT v.path, MAX(v.updated_at), f.kind
+            FROM file_vectors v JOIN files f ON f.path=v.path
             WHERE {" AND ".join(clauses)}
             GROUP BY v.path HAVING COUNT(*)=? ORDER BY v.path
         """,
             [*params, len(space_ids)],
         )
-        return {str(row[0]): float(row[1]) for row in rows}
+        stamps: dict[str, float] = {}
+        kinds: list[str] = []
+        for row in rows:
+            stamps[str(row[0])] = float(row[1])
+            kinds.append(str(row[2]))
+        return stamps, kinds
 
     def load_vectors(
         self,

@@ -20,7 +20,86 @@ from media_index.protocol import (
 )
 
 MAX_DENSE_GPU = 25_000
+MODALITY_ALIGN_MEAN_FLOOR = 2
+MODALITY_ALIGN_MEAN_SHRINKAGE = 4.0
+MODALITY_ALIGN_SCALE_FLOOR = 4
+MODALITY_ALIGN_SCALE_SHRINKAGE = 12.0
+MODALITY_ALIGN_SCALE_MIN = 0.5
+MODALITY_ALIGN_SCALE_MAX = 2.0
 _SEED = 42
+
+
+def align_modality_vectors(
+    x: np.ndarray,
+    kinds: Sequence[str],
+    *,
+    mean_shrinkage: float = MODALITY_ALIGN_MEAN_SHRINKAGE,
+    scale_shrinkage: float = MODALITY_ALIGN_SCALE_SHRINKAGE,
+) -> np.ndarray:
+    """Align minority media kinds' mean and RMS spread to the dominant kind.
+
+    Removes cross-modal cone offsets (e.g. video vs. image in VL encoders) using
+    smooth shrinkage so small kinds ramp gently toward the dominant kind without
+    a count cliff, and clamps spread rescaling to ``[0.5, 2.0]`` so a tight burst
+    in the dominant kind cannot collapse a diverse minority kind. Returns ``x``
+    unchanged when only one kind is present.
+    """
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim != 2 or not arr.size:
+        return arr
+    if len(kinds) != len(arr):
+        raise ProtocolError("invalid_vectors", "Kinds length must match vector count")
+    by_kind: dict[str, list[int]] = {}
+    for idx, raw_kind in enumerate(kinds):
+        key = str(raw_kind or "other").strip().lower() or "other"
+        by_kind.setdefault(key, []).append(idx)
+    if len(by_kind) <= 1:
+        return arr
+    # Deterministic tie-break: largest count, then lexicographically smallest name.
+    ref_kind = min(by_kind, key=lambda k: (-len(by_kind[k]), k))
+    if not any(
+        len(indices) > MODALITY_ALIGN_MEAN_FLOOR for k, indices in by_kind.items() if k != ref_kind
+    ):
+        return arr
+
+    out = arr.astype(np.float64, copy=True)
+    norms = np.linalg.norm(out, axis=1)
+    ref_idx = np.asarray([i for i in by_kind[ref_kind] if norms[i] > 1e-12], dtype=np.intp)
+    if ref_idx.size == 0:
+        return arr
+    ref_vecs = out[ref_idx]
+    mu_ref = ref_vecs.mean(axis=0)
+    rms_ref = float(np.sqrt(np.mean(np.sum((ref_vecs - mu_ref) ** 2, axis=1))))
+
+    for kind, indices in by_kind.items():
+        if kind == ref_kind:
+            continue
+        nz_idx = np.asarray([i for i in indices if norms[i] > 1e-12], dtype=np.intp)
+        n_k = int(nz_idx.size)
+        if n_k <= MODALITY_ALIGN_MEAN_FLOOR:
+            continue
+        sub = out[nz_idx]
+        mean_shrink = (n_k - MODALITY_ALIGN_MEAN_FLOOR) / (n_k + mean_shrinkage)
+        scale_shrink = (
+            (n_k - MODALITY_ALIGN_SCALE_FLOOR) / (n_k + scale_shrinkage)
+            if n_k > MODALITY_ALIGN_SCALE_FLOOR
+            else 0.0
+        )
+        mu_k = sub.mean(axis=0)
+        centered = sub - mu_k
+        rms_k = float(np.sqrt(np.mean(np.sum(centered**2, axis=1))))
+        if scale_shrink > 0.0 and rms_k > 1e-6 and rms_ref > 1e-6:
+            ratio = min(max(rms_ref / rms_k, MODALITY_ALIGN_SCALE_MIN), MODALITY_ALIGN_SCALE_MAX)
+            scale = ratio**scale_shrink
+        else:
+            scale = 1.0
+        shifted = mu_ref + (1.0 - mean_shrink) * (mu_k - mu_ref) + centered * scale
+        new_norms = np.linalg.norm(shifted, axis=1, keepdims=True)
+        valid = new_norms > 1e-12
+        normalized = np.where(valid, shifted / np.where(valid, new_norms, 1.0), sub)
+        out[nz_idx] = normalized
+
+    return out.astype(np.float32)
 
 
 def validate_weights(weights: Any) -> dict[str, float]:
@@ -197,7 +276,7 @@ def _blocked_gradient(
         f = prob[rows] * q.gather(1, indices)
         delta = (y[rows, None, :] - y[indices]) * f[:, :, None]
         attraction[rows] += delta.sum(1)
-        attraction.index_add_(0, indices.flatten(), delta.reshape(-1, 3), alpha=-1)
+        attraction.index_add_(0, indices.flatten(), delta.reshape(-1, y.shape[1]), alpha=-1)
         q.square_()
         repulsion[rows] = q.sum(1, keepdim=True) * y[rows] - q @ y
     return 4 * (exaggeration * attraction - repulsion / z)
@@ -240,14 +319,18 @@ def _torch_tsne(
 
 
 def _tsne(
-    x: np.ndarray, perplexity: float, device: DeviceRequest, device_index: int
+    x: np.ndarray,
+    perplexity: float,
+    device: DeviceRequest,
+    device_index: int,
+    dims: int = 3,
 ) -> tuple[np.ndarray, DeviceUsed]:
     n = len(x)
     # A uniform distribution over all other samples erases locality on small catalogs.
     perplexity = min(perplexity, max(1.0, (n - 1) / 3))
-    _, vt = _svd(x - x.mean(0), 3)
+    _, vt = _svd(x - x.mean(0), dims)
     init = (x - x.mean(0)) @ vt.T
-    init = np.pad(init, ((0, 0), (0, 3 - init.shape[1])))
+    init = np.pad(init, ((0, 0), (0, dims - init.shape[1])))
     init *= 1e-4 / (float(init.std()) or 1.0)
     if device != "cpu" and n <= MAX_DENSE_GPU:
         try:
@@ -271,7 +354,7 @@ def _tsne(
         torch = _optional("torch", "scikit-learn or torch")
         return _torch_tsne(torch, x, init, perplexity, "cpu"), "cpu"
     model = tsne(
-        n_components=3,
+        n_components=dims,
         metric="cosine",
         method="barnes_hut",
         perplexity=perplexity,
@@ -285,10 +368,21 @@ def _tsne(
 
 _DEFAULTS: dict[str, dict[str, Any]] = {
     "tsne_3d": {"perplexity": 30.0},
+    "tsne_2d": {"perplexity": 30.0},
     "pca_3d": {},
+    "pca_2d": {},
     "umap_3d": {"n_neighbors": 40, "min_dist": 0.25},
+    "umap_2d": {"n_neighbors": 40, "min_dist": 0.25},
     "pacmap_3d": {"n_neighbors": 15, "MN_ratio": 0.5, "FP_ratio": 2.0},
+    "pacmap_2d": {"n_neighbors": 15, "MN_ratio": 0.5, "FP_ratio": 2.0},
 }
+
+
+def manifold_dims(method: str) -> int:
+    """Return the output dimensionality (2 or 3) for a manifold method."""
+    if method not in _DEFAULTS:
+        raise ProtocolError("invalid_request", "Unknown manifold method")
+    return 2 if method.endswith("_2d") else 3
 
 
 def projection_params(method: str, params: dict[str, Any] | None) -> dict[str, Any]:
@@ -323,39 +417,41 @@ def project_manifold(
     *,
     device_index: int = 0,
 ) -> tuple[np.ndarray, float, DeviceUsed]:
-    """Return centered, p98-scaled XYZ, original scale and actual fit device."""
+    """Return centered, p98-scaled 2D or 3D coordinates, original scale and fit device."""
     opts = projection_params(method, params)
+    dims = manifold_dims(method)
     validate_device(device)
     x = np.asarray(x, dtype=np.float32)
     if x.ndim != 2 or not x.size or not np.isfinite(x).all():
         raise ProtocolError("invalid_vectors", "Expected a nonempty finite matrix")
     used: DeviceUsed = "cpu"
-    if method in ("pca_3d", "tsne_3d") and np.all(x == x[0]):
-        return np.zeros((len(x), 3), dtype=np.float32), 1.0, "cpu"
-    if method == "pca_3d" or (method == "tsne_3d" and len(x) < 3):
+    family = method.rsplit("_", 1)[0]
+    if family in ("pca", "tsne") and np.all(x == x[0]):
+        return np.zeros((len(x), dims), dtype=np.float32), 1.0, "cpu"
+    if family == "pca" or (family == "tsne" and len(x) < 3):
         u, s, _ = np.linalg.svd(x - x.mean(0), full_matrices=False)
-        coords = u[:, :3] * s[:3]
-        coords = np.pad(coords, ((0, 0), (0, 3 - coords.shape[1])))
-    elif method == "tsne_3d":
-        coords, used = _tsne(_unit(x), opts["perplexity"], device, device_index)
+        coords = u[:, :dims] * s[:dims]
+        coords = np.pad(coords, ((0, 0), (0, dims - coords.shape[1])))
+    elif family == "tsne":
+        coords, used = _tsne(_unit(x), opts["perplexity"], device, device_index, dims=dims)
     else:
-        package = "umap-learn" if method == "umap_3d" else "pacmap"
-        module = _optional("umap" if method == "umap_3d" else "pacmap", package)
-        if min(x.shape) < 3 or len(x) < (4 if method == "umap_3d" else 8):
+        package = "umap-learn" if family == "umap" else "pacmap"
+        module = _optional("umap" if family == "umap" else "pacmap", package)
+        if min(x.shape) < dims or len(x) < (dims + 1 if family == "umap" else 8):
             raise ProtocolError("invalid_request", f"Too few samples or dimensions for {method}")
         opts["n_neighbors"] = min(opts["n_neighbors"], len(x) - 1)
         try:
-            if method == "umap_3d":
+            if family == "umap":
                 if "init_rescale" in inspect.signature(module.UMAP).parameters:
                     opts["init_rescale"] = "isotropic"
                     if "compatibility_layout" in inspect.signature(module.UMAP).parameters:
                         opts["compatibility_layout"] = False
                 model = module.UMAP(
-                    n_components=3, metric="cosine", random_state=_SEED, init="pca", **opts
+                    n_components=dims, metric="cosine", random_state=_SEED, init="pca", **opts
                 )
                 coords = model.fit_transform(x)
             else:
-                model = module.PaCMAP(n_components=3, random_state=_SEED, apply_pca=True, **opts)
+                model = module.PaCMAP(n_components=dims, random_state=_SEED, apply_pca=True, **opts)
                 coords = model.fit_transform(x.copy(), init="pca")
         except ImportError as exc:
             raise ProtocolError("missing_dependency", f"{package}: {exc}") from exc

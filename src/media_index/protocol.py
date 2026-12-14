@@ -31,6 +31,8 @@ V2_CAPABILITIES: tuple[str, ...] = (
     "search_paths",
     "sha256_change_detection",
     "manifold_project",
+    "manifold_2d",
+    "modality_alignment",
     "weighted_mix",
     "exemplar_axis",
     "list_spaces",

@@ -372,8 +372,9 @@ class MediaIndexClient:
         params: Mapping[str, Any] | None = None,
         device: DeviceRequest = "auto",
         force_refit: bool = False,
+        align_modalities: bool = True,
     ) -> dict[str, Any]:
-        """Fit or reuse a three-dimensional layout for the selected catalog."""
+        """Fit or reuse a 2D or 3D layout for the selected catalog."""
         return self.request(
             {
                 "cmd": "project_manifold",
@@ -382,6 +383,7 @@ class MediaIndexClient:
                 "params": dict(params) if params is not None else None,
                 "device": device,
                 "force_refit": force_refit,
+                "align_modalities": align_modalities,
             }
         )
 
@@ -395,6 +397,7 @@ class MediaIndexClient:
         space_weights: Mapping[str, float] | None = None,
         solver: str = "ridge",
         ridge_lambda: float = 0.08,
+        align_modalities: bool = False,
     ) -> dict[str, Any]:
         """Score a catalog along the direction defined by two sets of examples."""
         return self.request(
@@ -405,6 +408,7 @@ class MediaIndexClient:
                 "negative_paths": list(negative_paths),
                 "solver": solver,
                 "ridge_lambda": ridge_lambda,
+                "align_modalities": align_modalities,
             }
         )
 
@@ -848,8 +852,9 @@ class AsyncMediaIndexClient:
         params: Mapping[str, Any] | None = None,
         device: DeviceRequest = "auto",
         force_refit: bool = False,
+        align_modalities: bool = True,
     ) -> dict[str, Any]:
-        """Fit or reuse a three-dimensional layout for the selected catalog."""
+        """Fit or reuse a 2D or 3D layout for the selected catalog."""
         return await self.request(
             {
                 "cmd": "project_manifold",
@@ -858,6 +863,7 @@ class AsyncMediaIndexClient:
                 "params": dict(params) if params is not None else None,
                 "device": device,
                 "force_refit": force_refit,
+                "align_modalities": align_modalities,
             }
         )
 
@@ -871,6 +877,7 @@ class AsyncMediaIndexClient:
         space_weights: Mapping[str, float] | None = None,
         solver: str = "ridge",
         ridge_lambda: float = 0.08,
+        align_modalities: bool = False,
     ) -> dict[str, Any]:
         """Score a catalog along the direction defined by two sets of examples."""
         return await self.request(
@@ -881,6 +888,7 @@ class AsyncMediaIndexClient:
                 "negative_paths": list(negative_paths),
                 "solver": solver,
                 "ridge_lambda": ridge_lambda,
+                "align_modalities": align_modalities,
             }
         )
 
