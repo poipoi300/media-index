@@ -470,6 +470,132 @@ validation CSV, `zenodo.org/records/4783391`); captioners never see the captions
 - Clotho MRR embeds each window document with OmniEVIE-4B, as pre-registered, although
   `#2` selected Qwen3-VL-Embedding-2B.
 
+## `media-index#17` Whisper Repetition Loops (pre-registered 2026-12-16)
+
+In `#3`, large-v3 on the GPU transcribed most utterances correctly and then decoded the
+trailing audio again, with its own text as the prompt, repeating the last clause or sentence
+(or, once, "in the name of Jesus Christ the Father and the Son and the Holy Spirit…").
+[`asr_loops.py`](asr_loops.py) tries the issue's three remedies on the same 200 LibriSpeech
+utterances and references, through the production `FasterWhisperAsrBackend.transcribe` (word
+timestamps, VAD filter). A `DecodeProbe` stands in for the loaded model to add the condition's
+options to that call and to record each segment's decoding temperature; production code is
+unchanged.
+
+```sh
+# gpu-eval venv; one GPU job at a time
+HF_HUB_OFFLINE=1 python evals/asr_loops.py run-all
+python evals/asr_loops.py report --out evals/results/asr_loops_v1
+```
+
+**Conditions**, all CUDA float16: {`large-v3`, `large-v3-turbo`} × `condition_on_previous_text`
+{True (production), False} × `hallucination_silence_threshold` {None (production), 2.0 s},
+each with seeds 0, 1 and 2 (`ctranslate2.set_random_seed` before the model loads; faster-whisper
+samples only when a window's output compresses above 2.4 or scores below −1 and it re-decodes at
+a higher temperature). Weights: `Systran/faster-whisper-large-v3` @ `edaa852` and
+`mobiuslabsgmbh/faster-whisper-large-v3-turbo` @ `0a363e9` (MIT, the CTranslate2 conversion of
+`openai/whisper-large-v3-turbo` that faster-whisper 1.2.1 maps `large-v3-turbo` to; `model.bin`
+SHA-256 `e76620f8…c018da`). Each run is one process. Its rows are written per utterance and the
+file is renamed when the run completes. An interrupted run restarts instead of resuming, because
+the sampler state carries from one utterance to the next.
+
+**Loop**, on words from the `#3` normalizer with quote marks stripped from their ends (so a
+stray `'` is not a word), fixed before the runs:
+
+- `repeat`: a word 4-gram occurs at least twice in the hypothesis and more often than in the
+  reference;
+- `runaway`: the hypothesis is at least max(5, ⌈25%⌉ of the reference) words longer;
+- `appended`: at least 3 words follow the end of the reference in a minimum-edit alignment.
+
+On the cached `#3` runs this flags 14 of 200 large-v3 hypotheses (13 repeating/runaway plus 1
+`appended`-only ending "…what it should be To be continued...", vs the issue's informal "10" under
+an unstated rule), 1 for small on CPU int8 (the repeat the `#3` result mentions) and 0 for small
+on CUDA. Every utterance without a
+loop in those runs ends with 0 or 1 inserted words. The report lists every flagged utterance and
+every unflagged one above 20% WER, so the count can be audited. 1 or 2 words after the end of
+the reference are counted separately as *short appends*, a diagnostic outside the bar: large-v3
+has 31 in `#3`, 25 of them a lone "you", against 2 and 1 for small (misheard last words).
+
+**Decision rule** (the issue's bar, made exact): a configuration meets it if, in each of its
+three seeds, all 200 utterances are transcribed without an exception, the corpus has at most 139
+word errors (small on CPU int8 in `#3`, WER 3.40%), no utterance loops, and every word timestamp
+is monotonic and in range. Every configuration that meets it is recorded, and the one with the
+lowest mean WER is named best on this set. Paired bootstrap CIs against small are descriptive:
+they are not adjusted for picking the best of eight, so no configuration is called better than
+small. If no configuration meets the bar but one would with the quote-aware normalizer (small on
+CPU int8 scores the same 139 either way), the report says so and names the miss a normalizer
+artifact. This is one selected set of 200 read-speech utterances, so nothing here changes a
+production default.
+
+**Harness checks**, also fixed before the runs: the production decode (large-v3, True, None)
+must loop on at least 5 utterances in every seed, and its hypotheses should equal the `#3` run's
+wherever no segment was sampled. Hypotheses should differ across seeds only where a segment
+was sampled. The report also counts how many hypotheses the 2.0 s threshold changed. With production
+`vad_filter=True` (`min_silence_duration_ms=2000`, `speech_pad_ms=400`, chunks joined before
+decoding), no pause of 2 s or more reaches the decoder on any input (short clips or long
+recordings): silences of 2 s or more shrink to ~0.8 s, so a 2.0 s threshold acts only through
+its window-edge clauses on anomalous segments. Testing its pause clauses requires a threshold
+under ~0.8 s or `vad_filter=False`.
+
+**Reported beside the bar:** ΔWER against small on CPU int8 and against small on CUDA fp16 (what
+production runs: 3.15% WER, RTF 0.017 in `#3`), loops per seed, sampled utterances, WER with
+quote marks stripped from word ends (the `#3` normalizer keeps them, so large-v3's nested quotes,
+`"'So it is,' said Anders.`, cost 2 errors on a correct 5-word transcript), WER without looping
+utterances, short appends, hypotheses with digits (references spell numbers out), RTF without
+the first utterance (one pass per seed, descriptive), and peak process VRAM. CIs resample
+utterances; the 200 come from 40 speakers, so they are somewhat narrower than a speaker-level
+bootstrap would give.
+
+### Result (2026-12-16)
+
+Report: [`results/asr_loops_v1.md`](results/asr_loops_v1.md). 24 runs at harness commit
+`ecacaea`, one process each, 20 minutes on the RTX 5090 with sibling jobs sharing the card at
+times (flagged next to RTF).
+
+| Configuration (CUDA fp16) | WER % mean [min, max] | Loops per seed | Short appends | ΔWER pp vs small CPU int8 | ΔWER pp vs small CUDA | Peak VRAM MiB | Bar |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| turbo, `condition_on_previous_text=False`, threshold 2.0 | **2.09** [2.08, 2.10] | 0 / 0 / 0 | 2 / 2 / 1 | −1.30 [−2.05, −0.66] | −1.06 [−1.56, −0.57] | 2720 | yes |
+| turbo, production decode | **2.10** [2.10, 2.10] | 0 / 0 / 0 | 2 / 2 / 2 | −1.30 [−2.04, −0.65] | −1.05 [−1.56, −0.56] | 2720 | yes |
+| turbo, threshold 2.0 | **2.10** [2.10, 2.10] | 0 / 0 / 0 | 2 / 2 / 2 | −1.30 [−2.04, −0.65] | −1.05 [−1.56, −0.56] | 2720 | yes |
+| turbo, `condition_on_previous_text=False` | **2.14** [2.10, 2.22] | 0 / 0 / 1 | 2 / 2 / 1 | −1.26 [−2.01, −0.60] | −1.01 [−1.54, −0.51] | 2720 | no |
+| large-v3, `condition_on_previous_text=False` (± threshold) | **4.06** [4.06, 4.06] | 10 / 10 / 10 | 27 | +0.66 [−0.29, +1.53] | +0.90 [+0.19, +1.63] | 4576 | no |
+| large-v3, production decode (± threshold) | **9.89** [9.36, 10.51] | 13 / 14 / 15 | 30–31 | +6.50 [+3.18, +10.22] | +6.74 [+3.49, +10.38] | 5664 | no |
+
+For reference, `#3` scored small at 3.40% on CPU int8 (1 loop) and 3.15% on CUDA fp16 (0 loops,
+1312 MiB). CIs are unadjusted paired bootstraps (see above).
+
+- **The bar is met by large-v3-turbo, and the model swap is what does it.** Turbo with the
+  production decode options meets it (86 of 4090 words wrong in every seed, against small's
+  139), as do two of its three decode variants. Turbo with `condition_on_previous_text=False` alone
+  misses it by one loop in one seed. The lowest mean WER, turbo with both options, is within one
+  word error of turbo with production decoding, which is no difference on this set. RTF was about
+  0.015 for every turbo run against 0.017 for small on CUDA in `#3`, but that is one pass per
+  seed on a busy host and is not a speed claim.
+- **No loop in three seeds is not "never loops".** In every turbo configuration the tail of one
+  utterance (`2961-960-0000`) fails faster-whisper's log-probability check at temperature 0 and is
+  re-decoded by sampling. Most draws append a lone "you" or "Yes." (a short append). One, with
+  `condition_on_previous_text=False` and seed 2, appended "We'll see you next time. Thanks."
+  The 2.0 s threshold removed that segment in the same seed.
+- **`condition_on_previous_text=False` does not fix large-v3.** Without its own text as the
+  prompt, large-v3 stops repeating itself and instead ends 10 utterances with "Thank you for
+  watching.", "Thanks for watching!" or "We'll be right back.", every seed alike, at temperature
+  0. WER falls from 9.89% to 4.06%, still above small.
+- **`hallucination_silence_threshold=2.0` changed no large-v3 hypothesis** in any seed, and
+  one turbo hypothesis (above). With production VAD (`min_silence_duration_ms=2000`,
+  `speech_pad_ms=400`, chunks joined before decoding), no pause of 2 s or more reaches the decoder
+  on any input, so a 2.0 s threshold can act only at window edges (which is how it dropped the one
+  turbo tail). That null result carries over to long recordings under production VAD; testing the
+  pause clauses in `#35` requires a threshold under ~0.8 s or `vad_filter=False`.
+- **Harness checks passed.** The production decode looped on 13, 14 and 15 utterances (at least
+  5 required) and matched the `#3` hypothesis on 190 of 191, 190 of 191 and 190 of 190
+  utterances decoded at temperature 0. The one mismatch, `4970-29093-0004` (`#3` appended "To be
+  continued..."), re-decodes its tail by sampling on every run (log probability −1.19 at
+  temperature 0, per faster-whisper's debug log); the sampled text was dropped in these runs, so
+  the probe saw no sampled segment. Every hypothesis that differs across seeds has a sampled
+  segment.
+- **What this does not show.** This is the 200-utterance set the configurations were picked
+  on, read speech only, with large-v3's loop failure as the selection criterion. Production keeps
+  small; switching the GPU default to turbo needs held-out audio first (`#35`).
+
 ## Extending for `media-index#2` (Full 4-Modality Bakeoff)
 
 `#2` plugs multi-vector and 4-modality encoders (`tencent/OmniEVIE-4B` in 64D

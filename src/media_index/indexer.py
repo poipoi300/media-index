@@ -22,6 +22,7 @@ from collections.abc import Awaitable, Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -101,6 +102,7 @@ from media_index.store import (
     is_skipped_dir,
     is_supported_image,
 )
+from media_index.transformers_backend import composite_to_rgb
 
 logger = logging.getLogger(__name__)
 
@@ -148,10 +150,13 @@ _VISUAL_VIDEO_UNIT = re.compile(r"#vseg=\d+$")
 
 
 def _decode_rgb(raw: bytes) -> Image.Image | None:
-    """Decode image bytes for multi-vector encoding; ``None`` if PIL cannot read them."""
+    """Decode image bytes for multi-vector encoding; ``None`` if PIL cannot read them.
+
+    Transparency is composited over ``NEUTRAL_FILL``, the default layout background.
+    """
     try:
         with Image.open(io.BytesIO(raw)) as img:
-            return img.convert("RGB")
+            return composite_to_rgb(img)
     except (OSError, ValueError, Image.DecompressionBombError):
         return None
 
@@ -1228,6 +1233,120 @@ def _pool_vectors(vectors: Sequence[np.ndarray], pool: PoolMode) -> np.ndarray:
     return l2_normalize_rows(pooled)
 
 
+#: How a walk opens each folder below its root: never through a link.
+_WALK_DIR_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+
+#: The errors of a lookup that show its path gone, or reached through a link a walk does not
+#: follow (``O_NOFOLLOW`` on a folder's link fails with ``ENOTDIR`` on Linux, ``ELOOP`` elsewhere).
+_GONE_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP})
+
+
+def _exclude_paths(resolved_root: Path, excludes: Sequence[str]) -> frozenset[Path]:
+    """The folders ``excludes`` names, relative to ``resolved_root`` or absolute, resolved as far
+    as they resolve. One through a symlink loop is kept as it is, as Python 3.13's
+    ``Path.resolve`` does, rather than raised on, as 3.12's does: a walk enters no folder there,
+    and the walk and the lookups after it resolve it at different times."""
+    return frozenset(Path(os.path.realpath(resolved_root / ex)) for ex in excludes)
+
+
+def _walks_into(abs_dir: Path, exclude_paths: frozenset[Path]) -> bool:
+    """Whether a walk goes into ``abs_dir``, a folder below its root."""
+    return not is_skipped_dir(abs_dir) and abs_dir not in exclude_paths
+
+
+def _walked_kind(abs_path: Path, st: os.stat_result, *, include_code: bool) -> str | None:
+    """The kind a walk indexes ``abs_path`` as, from its ``lstat`` ``st``; ``None`` for one it
+    passes over: a link, a folder or other file that is not regular, or a kind it skips."""
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return classify_file_kind(abs_path, include_code=include_code)
+
+
+def _same_directory(resolved_root: Path, root_fd: int) -> bool:
+    """Whether ``resolved_root`` still names the folder ``root_fd`` was opened on."""
+    try:
+        live_fd = open_directory_fd(resolved_root)
+    except OSError:
+        return False
+    try:
+        live, anchored = os.fstat(live_fd), os.fstat(root_fd)
+    finally:
+        os.close(live_fd)
+    return (live.st_dev, live.st_ino) == (anchored.st_dev, anchored.st_ino)
+
+
+def _would_walk(
+    resolved_root: Path,
+    root_fd: int,
+    path: str,
+    exclude_paths: frozenset[Path],
+    *,
+    include_code: bool,
+) -> bool:
+    """Whether a walk of ``root_fd``, the folder ``resolved_root``, would find ``path`` now.
+
+    It is looked up as the walk reaches it: each folder opened without following links, and
+    skipped as the walk skips it. The file is only ``stat``-ed, as the walk does: one it lists
+    but cannot open, as a failed file can be, is found. An error that shows the path gone or
+    behind a link answers ``False``; any other ``True``, as a walk that cannot read part of its
+    folder prunes nothing.
+    """
+    abs_path = Path(path)
+    try:
+        parts = abs_path.relative_to(resolved_root).parts
+    except ValueError:
+        return False
+    # The walk names each file ``str(resolved_root / rel)``; a path spelled otherwise is not one.
+    if not parts or ".." in parts or str(resolved_root.joinpath(*parts)) != path:
+        return False
+    cur_fd = root_fd
+    try:
+        abs_dir = resolved_root
+        for part in parts[:-1]:
+            abs_dir = abs_dir / part
+            if not _walks_into(abs_dir, exclude_paths):
+                return False
+            next_fd = os.open(part, _WALK_DIR_FLAGS, dir_fd=cur_fd)
+            if cur_fd != root_fd:
+                os.close(cur_fd)
+            cur_fd = next_fd
+        st = os.stat(parts[-1], dir_fd=cur_fd, follow_symlinks=False)
+    except OSError as exc:
+        return exc.errno not in _GONE_ERRNOS
+    finally:
+        if cur_fd != root_fd:
+            os.close(cur_fd)
+    return _walked_kind(abs_path, st, include_code=include_code) is not None
+
+
+def _still_missing(
+    resolved_root: Path,
+    root_fd: int,
+    excludes: Sequence[str],
+    paths: Sequence[str],
+    *,
+    include_code: bool,
+) -> list[str] | None:
+    """Those of ``paths`` that a walk of ``root_fd``, the folder ``resolved_root``, would still
+    not find, each looked up again now (:func:`_would_walk`), with ``excludes`` as they resolve
+    now. ``None`` once ``resolved_root`` names another folder than ``root_fd``: the folder
+    walked can no longer tell what is gone.
+    """
+    if not _same_directory(resolved_root, root_fd):
+        return None
+    exclude_paths = _exclude_paths(resolved_root, excludes)
+    return [
+        path
+        for path in paths
+        if not _would_walk(resolved_root, root_fd, path, exclude_paths, include_code=include_code)
+    ]
+
+
 def _discover_files_anchored(
     resolved_root: Path,
     root_fd: int,
@@ -1241,16 +1360,7 @@ def _discover_files_anchored(
     Every subdirectory is opened via ``O_NOFOLLOW | O_DIRECTORY`` relative to its
     parent descriptor so concurrent pathname swaps cannot escape ``root_fd``.
     """
-    exclude_paths = {
-        (resolved_root / ex).resolve() if not Path(ex).is_absolute() else Path(ex).resolve()
-        for ex in excludes
-    }
-    dir_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
+    exclude_paths = _exclude_paths(resolved_root, excludes)
     found: list[tuple[Path, Path, str, int, int]] = []
     scan_error = False
 
@@ -1276,20 +1386,17 @@ def _discover_files_anchored(
             if stat.S_ISLNK(st.st_mode):
                 continue
             if stat.S_ISDIR(st.st_mode):
-                if is_skipped_dir(abs_path) or abs_path in exclude_paths:
-                    continue
-                subdirs.append((name, rel_path))
+                if _walks_into(abs_path, exclude_paths):
+                    subdirs.append((name, rel_path))
                 continue
-            if not stat.S_ISREG(st.st_mode):
-                continue
-            kind = classify_file_kind(abs_path, include_code=include_code)
+            kind = _walked_kind(abs_path, st, include_code=include_code)
             if kind is None:
                 continue
             found.append((abs_path, rel_path, kind, st.st_size, st.st_mtime_ns))
 
         for name, sub_rel in subdirs:
             try:
-                sub_fd = os.open(name, dir_flags, dir_fd=cur_fd)
+                sub_fd = os.open(name, _WALK_DIR_FLAGS, dir_fd=cur_fd)
             except OSError:
                 scan_error = True
                 continue
@@ -2618,10 +2725,9 @@ class MediaIndexer:
             return ()
         nearest = max(around, key=lambda cfg: len(Path(cfg.root_path).parts))
         base = Path(nearest.root_path)
-        inherited = tuple(str(base / ex) for ex in nearest.excludes)
-        if any(root.is_relative_to(Path(ex).resolve()) for ex in inherited):
+        if any(root.is_relative_to(ex) for ex in _exclude_paths(base, nearest.excludes)):
             return None
-        return inherited
+        return tuple(str(base / ex) for ex in nearest.excludes)
 
     def _indexing_state(self) -> str:
         """``status``'s indexing state: ``paused`` while paused, ``running`` while a request
@@ -3521,7 +3627,14 @@ class MediaIndexer:
                     include_code=eff_code,
                 )
                 if scan_complete:
-                    pruned += await self._prune_stale(root_str, live_set, walk_began)
+                    still_missing = partial(
+                        _still_missing,
+                        resolved_root,
+                        root_fds[root_str],
+                        eff_excludes,
+                        include_code=eff_code,
+                    )
+                    pruned += await self._prune_stale(root_str, live_set, walk_began, still_missing)
                 for n, (file_path, rel_path, kind, st_size, st_mtime_ns) in enumerate(
                     discovered, start=1
                 ):
@@ -4638,18 +4751,32 @@ class MediaIndexer:
             if executing is not None:
                 self._executing.discard(executing)
 
-    async def _prune_stale(self, root_str: str, live: set[str], before: float) -> int:
+    async def _prune_stale(
+        self,
+        root_str: str,
+        live: set[str],
+        before: float,
+        still_missing: Callable[[list[str]], list[str] | None],
+    ) -> int:
         """Forget the files indexed and failures recorded under ``root_str`` that the walk did
-        not find and that were last written before ``before``, read a page at a time between
-        which searches answer. Returns the files forgotten."""
+        not find, that ``still_missing`` finds missing still, and that were last written before
+        ``before``. They are read a page at a time, between which searches answer, and each
+        page's are looked up again off the loop: the folder may have changed since its walk.
+        Once ``still_missing`` answers ``None``, the folder walked is no longer at ``root_str``,
+        and nothing more is forgotten. Returns the files forgotten."""
         pruned = 0
         for table in ("files", "file_failures"):
             after = 0
             while page := self.store.paths_page(table, root_str, after, _PRUNE_BATCH):
                 after = page[-1][0]
-                gone = [path for _, path in page if path not in live]
-                forgotten = self.store.prune_older(table, root_str, gone, before)
-                pruned += forgotten if table == "files" else 0
+                missed = [path for _, path in page if path not in live]
+                if missed:
+                    gone = await _run_in_thread_shielded(still_missing, missed)
+                    if gone is None:
+                        logger.info("Not pruning %s: it names another folder than walked", root_str)
+                        return pruned
+                    forgotten = self.store.prune_older(table, root_str, gone, before)
+                    pruned += forgotten if table == "files" else 0
                 await asyncio.sleep(0)
         return pruned
 
@@ -4743,16 +4870,7 @@ class MediaIndexer:
 
         def _validate_snapshot() -> bool:
             if root_fd is not None:
-                try:
-                    live_root_fd = open_directory_fd(Path(root_path))
-                except OSError:
-                    return False
-                try:
-                    live_st = os.fstat(live_root_fd)
-                    anchored_st = os.fstat(root_fd)
-                finally:
-                    os.close(live_root_fd)
-                if (live_st.st_dev, live_st.st_ino) != (anchored_st.st_dev, anchored_st.st_ino):
+                if not _same_directory(Path(root_path), root_fd):
                     return False
                 if file_stat_sig is not None and size > _REHASH_VALIDATE_MAX_BYTES:
                     try:

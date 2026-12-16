@@ -469,7 +469,8 @@ def word_errors(ref: list[str], hyp: list[str]) -> int:
 
 class _ProcessVramPeak:
     """Peak GPU memory of this process (nvidia-smi, CUDA context included), sampled every
-    ``interval`` seconds on a background thread."""
+    ``interval`` seconds on a background thread, and the peak total of every other process on
+    the card (``foreign_peak_mib``), so a run that shared the GPU can be flagged."""
 
     def __init__(self, interval: float = 0.05) -> None:
         import os
@@ -477,6 +478,7 @@ class _ProcessVramPeak:
         import threading
 
         self.peak_mib = 0
+        self.foreign_peak_mib = 0
         self.interval = interval
         self._stop = threading.Event()
         pid = str(os.getpid())
@@ -493,10 +495,16 @@ class _ProcessVramPeak:
                     text=True,
                     check=False,
                 ).stdout
+                foreign = 0
                 for line in out.splitlines():
                     p, _, mib = line.partition(", ")
+                    if not mib.strip().isdigit():
+                        continue
                     if p.strip() == pid:
                         self.peak_mib = max(self.peak_mib, int(mib))
+                    else:
+                        foreign += int(mib)
+                self.foreign_peak_mib = max(self.foreign_peak_mib, foreign)
 
         self._thread = threading.Thread(target=sample, daemon=True)
         self._thread.start()
