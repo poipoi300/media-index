@@ -290,6 +290,63 @@ Known limitations:
   therefore understates document-level uncertainty.
 - **Fixed calibrators.** CIs are conditional on the fitted calibrators; fit uncertainty is not
   resampled.
+- **Qwen3-VL query prompt.** To reproduce `#2` and reuse v1's frozen corpus vectors, Qwen3-VL
+  runs with v1's shared-instruction encoder (`SentenceTransformerEncoder`) rather than the
+  later retrieval query instruction measured separately in
+  [`results/query_instruction_v1.md`](results/query_instruction_v1.md).
+
+### Result (2026-12-16)
+
+Reports: [`results/bakeoff_calibrated_v1.md`](results/bakeoff_calibrated_v1.md),
+[`results/bakeoff_calibrated_v1.json`](results/bakeoff_calibrated_v1.json),
+[`results/bakeoff_calibrated_v1_selection.json`](results/bakeoff_calibrated_v1_selection.json).
+
+| Model | Calibration | Macro MRR | Macro R@10 | Image | Page | Video | Text | Within-kind |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| OmniEVIE-4B | `kind-softmax` (selected) | **0.857** | **0.956** | 0.960 | 0.847 | 0.791 | 0.831 | 0.867 |
+| OmniEVIE-4B | `none` (production score) | 0.670 | 0.736 | 0.970 | 0.856 | 0.023 | 0.831 | 0.867 |
+| Qwen3-VL-Embedding-2B | `kind-softmax` (selected) | 0.773 | 0.926 | 0.917 | 0.675 | 0.712 | 0.787 | 0.785 |
+| Qwen3-VL-Embedding-2B | `none` (production score) | 0.721 | 0.911 | 0.760 | 0.598 | 0.740 | 0.787 | 0.785 |
+
+- **Reproduction gate and selection (fit split only).** Both models passed the v1 reproduction
+  gate against the frozen corpus vectors with `0.0000` per-kind MRR delta, `1.000` mean top-10
+  overlap, and `100.0%` identical first relevant ranks (OmniEVIE revision `5a23e3fe`, Qwen3-VL
+  revision `9f2f7e71`). On 5-fold CV over the 400 fit queries, both selected `kind-softmax`:
+  OmniEVIE `0.688` (`none`) → `0.852` (`kind-zscore`) → `0.864` (`kind-softmax`); Qwen3-VL
+  `0.781` → `0.781` → `0.821`. The selection file was committed before `evaluate` ran.
+- **Decision comparison (rule 2): OmniEVIE-4B (`kind-softmax`) wins retrieval on this stand-in.**
+  Calibrated OmniEVIE minus calibrated Qwen3-VL is **+0.084 [+0.062, +0.107]** macro MRR
+  (macro R@10 **+0.030 [+0.014, +0.048]**). Both models reach within `0.012` of their
+  within-kind ceilings (`0.867` and `0.785`), and calibrated OmniEVIE leads on all four kinds
+  (photos `+0.043`, pages `+0.171`, video `+0.079`, text `+0.043`).
+- **Why calibration mattered (secondary comparisons).**
+  - Under production's normalized `gated_noise_floor_maxsim` (`none`), OmniEVIE's video MRR
+    falls to `0.023` (vs `0.245` under v1's unnormalized sum) because dividing by the
+    video-target query's longer instruction-prefix weight sum pushes video scores even further
+    below general-query scores (`76%` photos and `1%` videos in video queries' top-10; OmniEVIE
+    `none` minus Qwen3-VL `none` is `−0.051 [−0.077, −0.025]`).
+  - `kind-softmax` lifts OmniEVIE by `+0.187 [+0.174, +0.200]` macro MRR (video MRR `0.023` →
+    `0.791`, video share of video queries' top-10 `0.01` → `0.78`; calibrated OmniEVIE vs
+    uncalibrated Qwen3-VL is `+0.136 [+0.112, +0.161]`). One trade-off: OmniEVIE's image
+    queries pull videos into `49%` of top-10 slots (mostly ranks 2–10 behind the rank-1 photo,
+    nudging image MRR from `0.970` to `0.960`).
+  - `kind-softmax` also improves Qwen3-VL by `+0.052 [+0.039, +0.065]` (`0.721` → `0.773`),
+    reducing videos in image queries' top-10 from `69%` to `28%` and raising image MRR (`0.760`
+    → `0.917`) and page MRR (`0.598` → `0.675`) at a small video cost (`0.740` → `0.712`).
+  - Unsupervised `kind-zscore` recovers most of OmniEVIE's loss (`0.841` macro MRR, video
+    `0.706`), whereas exploratory `query-zscore` degrades both models (`0.607` and `0.408`) by
+    promoting low-variance irrelevant kinds.
+- **Backend decision (rule 3): production default stays `Qwen/Qwen3-VL-Embedding-2B`.**
+  Calibration reverses `#2`'s retrieval ranking on this stand-in, showing OmniEVIE-4B's loss was
+  miscalibration rather than retrieval quality, but the production default does not switch yet.
+  Switching production search to OmniEVIE-4B requires all three prerequisites from rule 3:
+  1. Production search applies per-kind score calibration (`kind-softmax` needs labelled queries
+     and depends on the corpus/query mix; `kind-zscore` reaches `0.841` from unlabelled score
+     statistics alone but still depends on the corpus mix).
+  2. OmniEVIE's peak indexing VRAM fits the 16 GiB coexistence budget (`17.5 GiB` on mixed page
+     sizes in `#2`, tracked in `#15`).
+  3. OmniEVIE supports GPU yield leases and hybrid storage keys (it failed `#2`'s PCA layout
+     gate on `imagenette-test` and would need a separate layout pass).
 
 ## `media-index#3` Live GPU Audio Bakeoff (pre-registered 2026-12-04)
 
