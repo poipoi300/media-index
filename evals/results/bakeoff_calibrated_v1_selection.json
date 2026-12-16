@@ -1,0 +1,167 @@
+{
+ "dataset_sha256": "7997f29f6ed835d432b675dc9e35618101fd114b6b9207569933daf960f81b45",
+ "models": {
+  "omnievie-4b": {
+   "scores_sha256": "b066655ca4e4f737925ebf780ac25c6f6c569987c763e4cf5439d690c364d3e8",
+   "revision": "5a23e3fef7af4c5938bb181eb5c6fbc7bf17e7b2",
+   "gate": {
+    "passed": true,
+    "per_kind": {
+     "image": {
+      "mrr": 0.9623333333333334,
+      "v1_mrr": 0.9623333333333334,
+      "delta": 0.0
+     },
+     "page": {
+      "mrr": 0.8792758751902587,
+      "v1_mrr": 0.8792758751902587,
+      "delta": 0.0
+     },
+     "video": {
+      "mrr": 0.25067373153034694,
+      "v1_mrr": 0.25067373153034694,
+      "delta": 0.0
+     },
+     "text": {
+      "mrr": 0.87443938201931,
+      "v1_mrr": 0.87443938201931,
+      "delta": 0.0
+     }
+    },
+    "mean_top10_overlap": 1.0,
+    "exact_first_rank_share": 1.0,
+    "max_kind_mrr_delta": 0.002,
+    "min_top10_overlap": 0.95
+   },
+   "cv_macro_mrr": {
+    "none": 0.6881873594169169,
+    "kind-zscore": 0.8517884951699481,
+    "kind-softmax": 0.8635365159488445
+   },
+   "selected": "kind-softmax",
+   "calibrations": {
+    "none": {
+     "method": "none",
+     "slope": {},
+     "intercept": {}
+    },
+    "kind-zscore": {
+     "method": "kind-zscore",
+     "slope": {
+      "image": 23.107238425287438,
+      "page": 20.095656354538214,
+      "video": 53.56175475935551,
+      "text": 16.913311556495117
+     },
+     "intercept": {
+      "image": -2.761168703118441,
+      "page": -2.414780425446735,
+      "video": -1.8150657785477358,
+      "text": -2.5753290641887694
+     }
+    },
+    "kind-softmax": {
+     "method": "kind-softmax",
+     "slope": {
+      "image": 39.47609542287919,
+      "page": 22.881160608447846,
+      "video": 72.75883633912932,
+      "text": 37.04776183554662
+     },
+     "intercept": {
+      "image": 0.0,
+      "page": 6.316397361922293,
+      "video": 8.200425673784919,
+      "text": 2.399189936456839
+     }
+    },
+    "query-zscore": {
+     "method": "query-zscore",
+     "slope": {},
+     "intercept": {}
+    }
+   }
+  },
+  "qwen3-vl-2b": {
+   "scores_sha256": "bc680c9f2bb18afe8621ea113e84b5fcc0eddab8dcf280565fa452f7fa2322aa",
+   "revision": "9f2f7e710d6d81056aa5c0a4f04764fec6bb7bda",
+   "gate": {
+    "passed": true,
+    "per_kind": {
+     "image": {
+      "mrr": 0.8208534377239961,
+      "v1_mrr": 0.8208534377239961,
+      "delta": 0.0
+     },
+     "page": {
+      "mrr": 0.7001501384246008,
+      "v1_mrr": 0.7001501384246008,
+      "delta": 0.0
+     },
+     "video": {
+      "mrr": 0.773278391509858,
+      "v1_mrr": 0.773278391509858,
+      "delta": 0.0
+     },
+     "text": {
+      "mrr": 0.830648544337292,
+      "v1_mrr": 0.830648544337292,
+      "delta": 0.0
+     }
+    },
+    "mean_top10_overlap": 1.0,
+    "exact_first_rank_share": 1.0,
+    "max_kind_mrr_delta": 0.002,
+    "min_top10_overlap": 0.95
+   },
+   "cv_macro_mrr": {
+    "none": 0.7812326279989368,
+    "kind-zscore": 0.7808992771370596,
+    "kind-softmax": 0.8207100877954523
+   },
+   "selected": "kind-softmax",
+   "calibrations": {
+    "none": {
+     "method": "none",
+     "slope": {},
+     "intercept": {}
+    },
+    "kind-zscore": {
+     "method": "kind-zscore",
+     "slope": {
+      "image": 14.783525522088922,
+      "page": 13.61032304563657,
+      "video": 14.258644230550948,
+      "text": 12.373226343144209
+     },
+     "intercept": {
+      "image": -1.2117239098145416,
+      "page": -1.3011210155806332,
+      "video": -4.001756642079,
+      "text": -3.1871087665658258
+     }
+    },
+    "kind-softmax": {
+     "method": "kind-softmax",
+     "slope": {
+      "image": 45.31503283616154,
+      "page": 32.779105621352834,
+      "video": 41.21256471114826,
+      "text": 38.807562047681515
+     },
+     "intercept": {
+      "image": 0.0,
+      "page": 3.6824715087833235,
+      "video": -2.729334307358558,
+      "text": -3.1242070063553227
+     }
+    },
+    "query-zscore": {
+     "method": "query-zscore",
+     "slope": {},
+     "intercept": {}
+    }
+   }
+  }
+ }
+}
