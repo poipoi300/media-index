@@ -61,6 +61,9 @@ packages = ["src/media_index"]
 
 [dependency-groups]
 dev = [
+    # PyAV: the in-process video/audio decode path that tests and mypy exercise (the `audio`
+    # extra pulls it in through faster-whisper).
+    "av>=19.0",
     "mypy>=1.14",
     "pytest>=8.3",
     "pytest-asyncio>=0.25",
