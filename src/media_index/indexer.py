@@ -102,6 +102,7 @@ from media_index.store import (
     is_skipped_dir,
     is_supported_image,
 )
+from media_index.transformers_backend import composite_to_rgb
 
 logger = logging.getLogger(__name__)
 
@@ -149,10 +150,13 @@ _VISUAL_VIDEO_UNIT = re.compile(r"#vseg=\d+$")
 
 
 def _decode_rgb(raw: bytes) -> Image.Image | None:
-    """Decode image bytes for multi-vector encoding; ``None`` if PIL cannot read them."""
+    """Decode image bytes for multi-vector encoding; ``None`` if PIL cannot read them.
+
+    Transparency is composited over ``NEUTRAL_FILL``, the default layout background.
+    """
     try:
         with Image.open(io.BytesIO(raw)) as img:
-            return img.convert("RGB")
+            return composite_to_rgb(img)
     except (OSError, ValueError, Image.DecompressionBombError):
         return None
 
