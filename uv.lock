@@ -1074,6 +1074,7 @@ tagger = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "av" },
     { name = "mypy" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -1104,6 +1105,7 @@ provides-extras = ["gpu", "tagger", "audio", "eval", "omnievie"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "av", specifier = ">=19.0" },
     { name = "mypy", specifier = ">=1.14" },
     { name = "pytest", specifier = ">=8.3" },
     { name = "pytest-asyncio", specifier = ">=0.25" },
