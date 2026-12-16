@@ -905,6 +905,279 @@ async def test_a_prune_keeps_a_row_another_connection_was_writing_as_its_walk_be
         store.close()
 
 
+def _store_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str) -> MediaIndexStore:
+    """A store on ``index.db`` keeping SQLite's ``journal`` (``wal`` or the rollback ``delete``)."""
+    if journal == "delete":
+        # Where WAL is unavailable, the store keeps the rollback journal.
+        monkeypatch.setattr(MediaIndexStore, "_enable_wal_with_retry", lambda self: None)
+    store = MediaIndexStore(tmp_path / "index.db")
+    assert store._conn.execute("PRAGMA journal_mode").fetchone()[0] == journal
+    return store
+
+
+def _record_failure(store: MediaIndexStore, layout: str, root: Path, path: Path) -> None:
+    """Record that ``path``, under ``root``, failed to index, as of its current stamp."""
+    st = path.stat()
+    store.record_file_failure(
+        path=str(path.resolve()),
+        root_path=str(root.resolve()),
+        size=st.st_size,
+        mtime_ns=st.st_mtime_ns,
+        layout_space_id=layout,
+        error="unreadable",
+    )
+
+
+async def _missed_by_the_walk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    journal: str,
+    row: str,
+    meanwhile: Callable[[Path, Path, Path], None],
+) -> tuple[bool, int]:
+    """Index a folder, then index it again while a file indexed in it (``row`` ``file``), or
+    one whose indexing failed (``failure``), is away, so the walk misses it.
+    ``meanwhile(root, file, away)`` runs once the walk is over, before the prune. Whether the
+    file's row is still there after, and how many files the second run pruned."""
+    root = tmp_path / "notes"
+    _notes(root, [10, 20])
+    deep = root / "a" / "b"
+    deep.mkdir(parents=True)
+    (deep / "beside.md").write_text("# Beside\n", encoding="utf-8")
+    target = deep / "deep.md"
+    target.write_text("# Deep\n", encoding="utf-8")
+    away = tmp_path / "away.md"
+    store = _store_in(tmp_path, monkeypatch, journal)
+    held = _HeldWalk(monkeypatch)
+    held.release.set()
+    try:
+        indexer = _indexer(store)
+        layout = indexer.backend.layout_space_id(indexer.default_pool)
+        await indexer.index_folders([str(root)])
+        if row == "failure":
+            target = deep / "unreadable.md"
+            target.write_text("# Unreadable\n", encoding="utf-8")
+            _record_failure(store, layout, root, target)
+        path = str(target.resolve())
+        target.rename(away)
+        held.then = lambda: meanwhile(root, target, away)
+        res = await indexer.index_folders([str(root)])
+        assert held.calls == 2 and not held.timed_out
+        if row == "file":
+            return store.get_file_meta(path, layout) is not None, res["pruned"]
+        return store.get_file_failure(path, layout) is not None, res["pruned"]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("row", ["file", "failure"])
+@pytest.mark.parametrize("journal", ["wal", "delete"])
+async def test_a_prune_keeps_the_rows_of_a_file_recreated_while_its_folder_was_walked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str, row: str
+) -> None:
+    def recreate(root: Path, target: Path, away: Path) -> None:
+        # Deleted as the walk read its folder, the file is back as the prune starts.
+        away.rename(target)
+
+    kept = await _missed_by_the_walk(tmp_path, monkeypatch, journal, row, recreate)
+    assert kept == (True, 0)
+
+
+@pytest.mark.parametrize("row", ["file", "failure"])
+@pytest.mark.parametrize("journal", ["wal", "delete"])
+async def test_a_prune_keeps_the_rows_of_a_folder_replaced_while_it_was_walked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str, row: str
+) -> None:
+    def replace_folder(root: Path, target: Path, away: Path) -> None:
+        # The walk read the old folder, which lacks the file; the folder swapped in at its path
+        # as the walk ended holds it.
+        root.rename(root.with_name("old"))
+        target.parent.mkdir(parents=True)
+        away.rename(target)
+
+    kept = await _missed_by_the_walk(tmp_path, monkeypatch, journal, row, replace_folder)
+    assert kept == (True, 0)
+
+
+@pytest.mark.parametrize("change", ["deleted", "excluded-folder", "code-off"])
+@pytest.mark.parametrize("journal", ["wal", "delete"])
+async def test_a_prune_forgets_the_rows_of_files_gone_or_no_longer_walked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str, change: str
+) -> None:
+    root = tmp_path / "notes"
+    _notes(root, [10])
+    sub = root / "sub"
+    sub.mkdir()
+    suffix = ".py" if change == "code-off" else ".md"
+    indexed = sub / f"indexed{suffix}"
+    indexed.write_text("x = 1\n" if change == "code-off" else "# Indexed\n", encoding="utf-8")
+    store = _store_in(tmp_path, monkeypatch, journal)
+    try:
+        indexer = _indexer(store)
+        layout = indexer.backend.layout_space_id(indexer.default_pool)
+        await indexer.index_folders([str(root)], excludes=[], include_code=True)
+        failed = sub / f"failed{suffix}"
+        failed.write_text("x = 2\n" if change == "code-off" else "# Failed\n", encoding="utf-8")
+        _record_failure(store, layout, root, failed)
+        indexed_path, failed_path = str(indexed.resolve()), str(failed.resolve())
+        assert store.get_file_meta(indexed_path, layout) is not None
+        excludes: list[str] = []
+        include_code = True
+        if change == "deleted":
+            indexed.unlink()
+            failed.unlink()
+        elif change == "excluded-folder":
+            excludes = ["sub"]
+        else:
+            include_code = False
+        res = await indexer.index_folders([str(root)], excludes=excludes, include_code=include_code)
+        assert res["pruned"] == 1
+        assert store.get_file_meta(indexed_path, layout) is None
+        assert store.get_file_failure(failed_path, layout) is None
+    finally:
+        store.close()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="a folder without permissions still opens for root")
+@pytest.mark.parametrize("include_code", [False, True])
+def test_a_prune_looks_a_file_up_again_by_the_rules_of_the_walk(
+    tmp_path: Path, include_code: bool
+) -> None:
+    root = tmp_path / "root"
+    (root / "deep" / "er").mkdir(parents=True)
+    for rel in [
+        "a.md",
+        "deep/er/b.md",
+        "tool.py",
+        ".hidden.md",
+        "excluded/c.md",
+        ".dotted/d.md",
+        "node_modules/e.md",
+        "locked/f.md",
+        "unreadable.md",
+        "notes.unknown",
+    ]:
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text("# Note\n", encoding="utf-8")
+    (root / "link.md").symlink_to(root / "a.md")
+    (root / "linked").symlink_to(root / "deep", target_is_directory=True)
+    (root / "folder.md").mkdir()
+    os.mkfifo(root / "fifo.md")
+    outside = tmp_path / "outside.md"
+    outside.write_text("# Outside\n", encoding="utf-8")
+    resolved = root.resolve()
+    paths = [
+        str(p)
+        for p in [
+            *(resolved / rel for rel in ["a.md", "deep/er/b.md", "tool.py", ".hidden.md"]),
+            *(resolved / rel for rel in ["excluded/c.md", ".dotted/d.md", "node_modules/e.md"]),
+            *(resolved / rel for rel in ["unreadable.md", "notes.unknown", "gone.md"]),
+            *(resolved / rel for rel in ["link.md", "linked/er/b.md", "folder.md", "fifo.md"]),
+        ]
+    ]
+    # Paths the walk never names a file by: the folder, one outside it, and others spelled oddly.
+    paths += [str(resolved), str(outside), f"{resolved}/deep/../a.md", f"{resolved}/./a.md"]
+    (root / "unreadable.md").chmod(0)
+    locked_file = str(resolved / "locked" / "f.md")
+    (root / "locked").chmod(0)
+    root_fd = os.open(resolved, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        found, _, complete = indexer_module._walk_anchored(
+            resolved, root_fd, ["excluded"], include_code=include_code
+        )
+        missing = indexer_module._still_missing(
+            resolved, root_fd, ["excluded"], [*paths, locked_file], include_code=include_code
+        )
+    finally:
+        os.close(root_fd)
+        (root / "locked").chmod(0o700)
+    walked = {str(abs_path) for abs_path, *_ in found}
+    assert {str(resolved / "a.md"), str(resolved / "unreadable.md")} <= walked
+    assert (str(resolved / "tool.py") in walked) == include_code
+    # Each file the walk finds is found again, and each it passes over is missing. A file the
+    # walk could not look at counts as found: such a walk is incomplete and prunes nothing.
+    assert not complete
+    assert missing is not None
+    assert set(paths) - set(missing) == walked
+    assert locked_file not in missing
+
+
+@pytest.mark.parametrize("journal", ["wal", "delete"])
+async def test_a_prune_stops_once_the_folder_it_walked_is_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str
+) -> None:
+    monkeypatch.setattr(indexer_module, "_PRUNE_BATCH", 1)
+    root = tmp_path / "notes"
+    paths = _notes(root, [10, 20, 30])
+    store = _store_in(tmp_path, monkeypatch, journal)
+    try:
+        indexer = _indexer(store)
+        layout = indexer.backend.layout_space_id(indexer.default_pool)
+        await indexer.index_folders([str(root)])
+        failed = root / "failed.md"
+        failed.write_text("# Failed\n", encoding="utf-8")
+        _record_failure(store, layout, root, failed)
+        resolved = [str(path.resolve()) for path in [*paths, failed]]
+        for path in [*paths, failed]:
+            path.unlink()
+        real_sleep = asyncio.sleep
+        replaced: list[bool] = []
+
+        async def sleep(delay: float, result: Any = None) -> Any:
+            # The request's first turn comes after its first prune page: the folder is
+            # replaced there, before the next page is looked up.
+            if asyncio.current_task() is task and not replaced:
+                root.rename(tmp_path / "old")
+                root.mkdir()
+                replaced.append(True)
+            return await real_sleep(delay, result)
+
+        monkeypatch.setattr(asyncio, "sleep", sleep)
+        task = asyncio.ensure_future(indexer.index_folders([str(root)]))
+        assert (await task)["pruned"] == 1
+        assert replaced
+        assert [store.get_file_meta(path, layout) is not None for path in resolved[:3]] == [
+            False,
+            True,
+            True,
+        ]
+        assert store.get_file_failure(resolved[3], layout) is not None
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("journal", ["wal", "delete"])
+async def test_a_prune_keeps_a_row_written_during_its_walk_for_a_file_gone_since(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str
+) -> None:
+    root = tmp_path / "notes"
+    _notes(root, [10])
+    late = root / "late.png"
+    store = _store_in(tmp_path, monkeypatch, journal)
+    held = _HeldWalk(monkeypatch)
+    try:
+        indexer = _indexer(store)
+        layout = indexer.backend.layout_space_id(indexer.default_pool)
+        held.release.set()
+        await indexer.index_folders([str(root)])
+        held.release.clear()
+        held.walked.clear()
+        task = asyncio.ensure_future(indexer.index_folders([str(root)]))
+        await held.walking()
+        # After the walk began, a persisting embed indexes a file it missed, gone again before
+        # the prune: the walk cannot tell its row is stale, so it stays.
+        Image.new("RGB", (16, 16), color=(200, 10, 10)).save(late)
+        await indexer.embed_images([str(late)], persist=True)
+        late.unlink()
+        held.release.set()
+        assert (await task)["pruned"] == 0
+        assert not held.timed_out
+        assert store.get_file_meta(str(late.resolve()), layout) is not None
+    finally:
+        held.release.set()
+        store.close()
+
+
 async def test_a_walk_and_the_indexing_after_it_leave_a_checkpoint_free(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
