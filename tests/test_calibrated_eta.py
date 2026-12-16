@@ -1251,13 +1251,15 @@ async def test_dataloader_all_read_error_window_does_not_leak_into_next_batch(
         from media_index import indexer as indexer_mod
 
         orig_read = indexer_mod._read_and_prepare_window
-        window_calls = [0]
+        # Fail the first window by content, not call order: the IO pool reads windows
+        # concurrently, so a later window's read can start first and its clock jump would land
+        # inside the good batch's measured interval.
+        first_name = paths[0].name
 
         def _fail_first_window(*args: Any, **kwargs: Any) -> Any:
-            window_calls[0] += 1
-            if window_calls[0] == 1:
+            chunk = args[0]
+            if any(Path(item[1]).name == first_name for item in chunk):
                 fake_now[0] += 100.0
-                chunk = args[0]
                 return indexer_mod._ReadWindow(
                     read_images=[],
                     read_others=[],
