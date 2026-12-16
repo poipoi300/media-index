@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import io
+import sys
 from collections.abc import Callable, Sequence
 from types import SimpleNamespace
 from typing import Any
@@ -13,8 +14,11 @@ import pytest
 from PIL import Image
 
 from media_index.backend import DOCUMENT_TEXT_INSTRUCTION, StubImageBackend
+from media_index.indexer import _image_multi_vectors
 from media_index.multimodal_backends import HybridLayoutRetrievalBackend
-from media_index.protocol import ProtocolError
+from media_index.multivector import MultiVectorRecord, record_from_unit_vectors
+from media_index.omnievie_backend import OmniEVIE4BBackend
+from media_index.protocol import DeviceUsed, ProtocolError
 from media_index.transformers_backend import (
     KNOWN_LAYOUT_MODELS,
     NEUTRAL_FILL,
@@ -905,6 +909,99 @@ def test_compositing_blends_partial_alpha_and_keeps_opaque_pixels_exact() -> Non
     rgb = Image.fromarray(rng.integers(0, 256, (16, 16, 3), dtype=np.uint8))
     for image in (rgb, rgb.convert("RGBA")):
         assert composite_to_rgb(image).tobytes() == rgb.tobytes()
+
+
+class _CapturingMultiVectorBackend:
+    """Backend-agnostic multi-vector stub; records the images the indexer hands it."""
+
+    def __init__(self) -> None:
+        self.seen: list[Image.Image] = []
+
+    def encode_images_multi_vector(
+        self, images: Sequence[Image.Image], *, device: str = "cpu"
+    ) -> list[MultiVectorRecord]:
+        _ = device
+        self.seen.extend(images)
+        return [record_from_unit_vectors(np.eye(2, 4, dtype=np.float32)) for _ in images]
+
+
+class _CapturingOmniEVIE(OmniEVIE4BBackend):
+    """OmniEVIE backend that records the images reaching the model instead of loading it."""
+
+    def __init__(self) -> None:
+        super().__init__(allow_gpu=False)
+        self.seen: list[Image.Image] = []
+
+    def _image_token_batches(
+        self, images: Sequence[Image.Image], *, device: DeviceUsed
+    ) -> list[tuple[Any, list[int]]]:
+        _ = device
+        self.seen.extend(img.copy() for img in images)
+        return [(None, [1, 2, 2]) for _ in images]
+
+
+@pytest.fixture
+def _stub_omnievie_pooling(monkeypatch: pytest.MonkeyPatch) -> None:
+    pooled = SimpleNamespace(numpy=lambda: np.eye(2, 4, dtype=np.float32))
+    pooling = SimpleNamespace(image=lambda tokens, grid: pooled)
+    monkeypatch.setitem(sys.modules, "omnievie", SimpleNamespace(pooling=pooling))
+    monkeypatch.setitem(sys.modules, "omnievie.pooling", pooling)
+
+
+def _via_indexer(raw: bytes) -> Image.Image:
+    backend = _CapturingMultiVectorBackend()
+    records = _image_multi_vectors(backend, [raw], "cpu")
+    assert records[0] is not None
+    (img,) = backend.seen
+    return img
+
+
+def _via_omnievie_bytes(raw: bytes) -> Image.Image:
+    backend = _CapturingOmniEVIE()
+    vectors, errors = backend.encode_image_bytes([("k", raw)], device="cpu")
+    assert not errors
+    assert set(vectors) == {"k"}
+    (img,) = backend.seen
+    return img
+
+
+def _via_omnievie_images(raw: bytes) -> Image.Image:
+    backend = _CapturingOmniEVIE()
+    with Image.open(io.BytesIO(raw)) as opened:
+        backend.encode_images_multi_vector([opened], device="cpu")
+    (img,) = backend.seen
+    return img
+
+
+_MULTI_VECTOR_DECODERS = pytest.mark.parametrize(
+    "decode",
+    [_via_indexer, _via_omnievie_bytes, _via_omnievie_images],
+    ids=["indexer", "omnievie-bytes", "omnievie-images"],
+)
+
+
+@_MULTI_VECTOR_DECODERS
+@pytest.mark.parametrize("mode", ["RGBA", "LA", "P", "RGB+tRNS"])
+@pytest.mark.usefixtures("_stub_omnievie_pooling")
+def test_multi_vector_decoders_composite_hidden_color_over_neutral_fill(
+    decode: Callable[[bytes], Image.Image], mode: str
+) -> None:
+    img = decode(_transparent_red(mode))
+    assert img.mode == "RGB"
+    assert img.getpixel((1, 1)) == NEUTRAL_FILL
+    # Same pixels as the single-vector Qwen3-VL layout decode of the same bytes.
+    single = _backend(QWEN, SimpleNamespace()).decode_image_rgb(_transparent_red(mode))
+    assert img.tobytes() == single.tobytes()
+
+
+@_MULTI_VECTOR_DECODERS
+@pytest.mark.usefixtures("_stub_omnievie_pooling")
+def test_multi_vector_decoders_blend_partial_alpha(
+    decode: Callable[[bytes], Image.Image],
+) -> None:
+    img = decode(_png(Image.new("RGBA", (2, 2), (255, 0, 0, 128))))
+    # Red at alpha 128 over NEUTRAL_FILL (124, 116, 104).
+    assert img.getpixel((0, 0)) == (190, 58, 52)
 
 
 def test_decode_composites_after_exif_rotation() -> None:
