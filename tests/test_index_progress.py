@@ -321,7 +321,7 @@ async def test_indexing_keeps_a_folders_exclusions_and_a_subfolder_inherits_them
     child = parent / "child"
     (child / "skip").mkdir(parents=True)
     (parent / "private").mkdir()
-    for path in (child / "kept.md", child / "skip" / "hidden.md", parent / "private" / "secret.md"):
+    for path in (child / "kept.md", child / "skip" / "hidden.md", parent / "private" / "note.md"):
         path.write_text("# Note\n\nlorem ipsum", encoding="utf-8")
     store = MediaIndexStore(tmp_path / "index.db")
     try:
@@ -338,7 +338,7 @@ async def test_indexing_keeps_a_folders_exclusions_and_a_subfolder_inherits_them
         assert cfg is not None and cfg.excludes == ("child/skip", "private")
         assert indexed(child / "kept.md")
         assert not indexed(child / "skip" / "hidden.md")
-        assert not indexed(parent / "private" / "secret.md")
+        assert not indexed(parent / "private" / "note.md")
 
         # A folder inside it inherits them; one inside an exclusion is not indexed at all.
         assert (await indexer.estimate([str(child)]))["total_files"] == 1
@@ -346,7 +346,7 @@ async def test_indexing_keeps_a_folders_exclusions_and_a_subfolder_inherits_them
         assert not indexed(child / "skip" / "hidden.md")
         assert (await indexer.estimate([str(parent / "private")]))["total_files"] == 0
         await indexer.index_folders([str(parent / "private")])
-        assert not indexed(parent / "private" / "secret.md")
+        assert not indexed(parent / "private" / "note.md")
         assert store.get_folder_config(str((parent / "private").resolve())) is None
     finally:
         store.close()
