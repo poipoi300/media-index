@@ -20,7 +20,7 @@ from PIL import Image
 
 from media_index import cli
 from media_index import indexer as indexer_module
-from media_index.backend import StubImageBackend
+from media_index.backend import StubImageBackend, open_directory_fd
 from media_index.client import MediaIndexClient
 from media_index.gpu_manager import GpuResourceManager
 from media_index.indexer import MediaIndexer
@@ -908,6 +908,53 @@ async def test_a_prune_keeps_a_row_another_connection_was_writing_as_its_walk_be
             await asyncio.gather(writer, return_exceptions=True)
         if held is not None:
             held.release.set()
+        other.close()
+        store.close()
+
+
+@pytest.mark.parametrize("journal", ["wal", "delete"])
+async def test_a_prune_keeps_a_row_another_connection_committed_as_its_folder_was_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str
+) -> None:
+    root = tmp_path / "notes"
+    note = _notes(root, [10, 20])[0]
+    store = _store_in(tmp_path, monkeypatch, journal)
+    # Another process's store, on a connection of its own.
+    other = MediaIndexStore(tmp_path / "index.db")
+    try:
+        indexer = _indexer(store)
+        layout = indexer.backend.layout_space_id(indexer.default_pool)
+        await indexer.index_folders([str(root)])
+        path, root_str = str(note.resolve()), str(root.resolve())
+        st = note.stat()
+        note.unlink()
+        committed: list[bool] = []
+
+        def open_as_another_commits(folder: Path) -> int:
+            # As the request opens the folder it walks, the other connection commits a row for a
+            # file the walk misses and the prune finds gone. The cutoff is taken before the
+            # folder is opened, so the row is stamped after it, and only that keeps the row.
+            if not committed:
+                committed.append(True)
+                other.upsert_indexed_file(
+                    path=path,
+                    root_path=root_str,
+                    size=st.st_size,
+                    mtime_ns=st.st_mtime_ns,
+                    digest="rewritten",
+                    kind="document",
+                    width=None,
+                    height=None,
+                    layout_space_id=layout,
+                    vector=np.zeros(indexer.backend.dim, dtype=np.float32),
+                )
+            return open_directory_fd(folder)
+
+        monkeypatch.setattr(indexer_module, "open_directory_fd", open_as_another_commits)
+        res = await indexer.index_folders([str(root)])
+        assert committed and res["pruned"] == 0
+        assert store.get_file_meta(path, layout) is not None
+    finally:
         other.close()
         store.close()
 
