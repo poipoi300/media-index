@@ -19,12 +19,14 @@ from media_index.protocol import (
     PoolMode,
     SearchMode,
 )
-from media_index.server import default_socket_path
+from media_index.server import MAX_REQUEST_BYTES, default_socket_path
 
 # Allow large catalog vector/score JSON responses without clipping at the 16 MiB request cap.
 # Binary v2 vector payloads bypass this ceiling completely via chunked raw float32 streaming.
 MAX_RESPONSE_BYTES = MAX_JSON_RESPONSE_BYTES
 _FLOAT32_LE = np.dtype("<f4")
+#: Known digests by path, or one digest (or ``None``) per requested path, in path order.
+KnownDigestsArg = Mapping[str, str] | Sequence[str | None]
 
 
 class MediaIndexClientError(RuntimeError):
@@ -141,6 +143,41 @@ def _prepare_binary_buffers(
     return buffers, raw_total
 
 
+def _known_digests_payload(known_digests: KnownDigestsArg) -> dict[str, str] | list[str | None]:
+    """A mapping goes out as a JSON object; a sequence as a list aligned with ``paths``."""
+    if isinstance(known_digests, Mapping):
+        return dict(known_digests)
+    if not isinstance(known_digests, Sequence) or isinstance(
+        known_digests, (str, bytes, bytearray, memoryview)
+    ):
+        raise TypeError(
+            "known_digests must be a mapping or an ordered sequence of digest strings or None"
+        )
+    return list(known_digests)
+
+
+def _encode_request(payload: Mapping[str, Any]) -> bytes:
+    """Encode one request line, refusing it locally if the daemon would refuse its size.
+
+    The daemon answers an over-cap line with ``frame_too_large`` and hangs up while the client
+    may still be sending, which surfaces as a broken pipe or reset instead of that reply.
+    """
+    encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(encoded) > MAX_REQUEST_BYTES:
+        hint = (
+            "Send known_digests as a list aligned with paths, or split the paths over several "
+            "requests."
+            if isinstance(payload.get("known_digests"), Mapping)
+            else "Split large path or item sets over several requests."
+        )
+        raise MediaIndexClientError(
+            "frame_too_large",
+            f"Request is {len(encoded)} bytes; the daemon accepts at most {MAX_REQUEST_BYTES} "
+            f"bytes per request line. {hint}",
+        )
+    return encoded
+
+
 def _catalog_payload(
     paths: Sequence[str] | None, roots: Sequence[str] | None, weights: Mapping[str, float] | None
 ) -> dict[str, Any]:
@@ -166,7 +203,7 @@ def _build_embed_paths_payload(
     persist: bool,
     device: DeviceRequest,
     pool: PoolMode | None,
-    known_digests: Mapping[str, str] | None,
+    known_digests: KnownDigestsArg | None,
     binary: bool,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
@@ -179,7 +216,7 @@ def _build_embed_paths_payload(
     if pool is not None:
         payload["pool"] = pool
     if known_digests is not None:
-        payload["known_digests"] = dict(known_digests)
+        payload["known_digests"] = _known_digests_payload(known_digests)
     return payload
 
 
@@ -190,7 +227,7 @@ def _build_score_paths_payload(
     instruction: str | None,
     device: DeviceRequest,
     pool: PoolMode | None,
-    known_digests: Mapping[str, str] | None,
+    known_digests: KnownDigestsArg | None,
     persist: bool,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
@@ -208,7 +245,7 @@ def _build_score_paths_payload(
     if pool is not None:
         payload["pool"] = pool
     if known_digests is not None:
-        payload["known_digests"] = dict(known_digests)
+        payload["known_digests"] = _known_digests_payload(known_digests)
     return payload
 
 
@@ -251,7 +288,7 @@ class MediaIndexClient:
 
     def request(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Send one v1 JSON request and return the decoded response dictionary."""
-        encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        encoded = _encode_request(payload)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(self.timeout_s)
             sock.connect(str(self.socket_path))
@@ -285,7 +322,7 @@ class MediaIndexClient:
 
     def request_binary(self, payload: dict[str, Any]) -> BinaryVectorResponse:
         """Send one v2 binary-vector request and stream-read all raw little-endian float32 data."""
-        encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        encoded = _encode_request(payload)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(self.timeout_s)
             sock.connect(str(self.socket_path))
@@ -437,7 +474,7 @@ class MediaIndexClient:
         persist: bool = False,
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
-        known_digests: Mapping[str, str] | None = None,
+        known_digests: KnownDigestsArg | None = None,
         layout_space_id: str | None = None,
         space_weights: Mapping[str, float] | None = None,
         binary: Literal[True],
@@ -451,7 +488,7 @@ class MediaIndexClient:
         persist: bool = False,
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
-        known_digests: Mapping[str, str] | None = None,
+        known_digests: KnownDigestsArg | None = None,
         layout_space_id: str | None = None,
         space_weights: Mapping[str, float] | None = None,
         binary: Literal[False] = False,
@@ -464,7 +501,7 @@ class MediaIndexClient:
         persist: bool = False,
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
-        known_digests: Mapping[str, str] | None = None,
+        known_digests: KnownDigestsArg | None = None,
         layout_space_id: str | None = None,
         space_weights: Mapping[str, float] | None = None,
         binary: bool = False,
@@ -509,7 +546,7 @@ class MediaIndexClient:
         instruction: str | None = None,
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
-        known_digests: Mapping[str, str] | None = None,
+        known_digests: KnownDigestsArg | None = None,
         persist: bool = False,
     ) -> dict[str, Any]:
         """Score mixed-modality paths against one or more text queries."""
@@ -772,11 +809,11 @@ class AsyncMediaIndexClient:
         self.socket_path = socket_path or default_socket_path()
 
     async def request(self, payload: dict[str, Any]) -> dict[str, Any]:
+        encoded = _encode_request(payload)
         reader, writer = await asyncio.open_unix_connection(
             str(self.socket_path), limit=MAX_RESPONSE_BYTES
         )
         try:
-            encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
             writer.write(encoded)
             await writer.drain()
             raw = await reader.readline()
@@ -796,11 +833,11 @@ class AsyncMediaIndexClient:
 
     async def request_binary(self, payload: dict[str, Any]) -> BinaryVectorResponse:
         """Send one v2 binary-vector request and stream-read raw little-endian float32 data."""
+        encoded = _encode_request(payload)
         reader, writer = await asyncio.open_unix_connection(
             str(self.socket_path), limit=MAX_RESPONSE_BYTES
         )
         try:
-            encoded = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
             writer.write(encoded)
             await writer.drain()
             raw_header = await reader.readline()
@@ -953,7 +990,7 @@ class AsyncMediaIndexClient:
         persist: bool = False,
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
-        known_digests: Mapping[str, str] | None = None,
+        known_digests: KnownDigestsArg | None = None,
         layout_space_id: str | None = None,
         space_weights: Mapping[str, float] | None = None,
         binary: Literal[True],
@@ -967,7 +1004,7 @@ class AsyncMediaIndexClient:
         persist: bool = False,
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
-        known_digests: Mapping[str, str] | None = None,
+        known_digests: KnownDigestsArg | None = None,
         layout_space_id: str | None = None,
         space_weights: Mapping[str, float] | None = None,
         binary: Literal[False] = False,
@@ -980,7 +1017,7 @@ class AsyncMediaIndexClient:
         persist: bool = False,
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
-        known_digests: Mapping[str, str] | None = None,
+        known_digests: KnownDigestsArg | None = None,
         layout_space_id: str | None = None,
         space_weights: Mapping[str, float] | None = None,
         binary: bool = False,
@@ -1025,7 +1062,7 @@ class AsyncMediaIndexClient:
         instruction: str | None = None,
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
-        known_digests: Mapping[str, str] | None = None,
+        known_digests: KnownDigestsArg | None = None,
         persist: bool = False,
     ) -> dict[str, Any]:
         """Score mixed-modality paths against one or more text queries."""

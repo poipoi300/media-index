@@ -30,6 +30,7 @@ V2_CAPABILITIES: tuple[str, ...] = (
     "score_paths",
     "search_paths",
     "sha256_change_detection",
+    "known_digests_list",
     "manifold_project",
     "manifold_2d",
     "modality_alignment",
@@ -222,12 +223,36 @@ def validate_non_negative_int(value: Any, field: str) -> int:
     return value
 
 
-def validate_known_digests(value: Any, field: str = "known_digests") -> dict[str, str]:
-    """Validate an optional JSON mapping of ``path -> sha256_hex`` strings."""
+#: Digests a caller already holds: by path, or one entry (or ``None``) per requested path.
+KnownDigests = dict[str, str] | list[str | None]
+
+
+def validate_known_digests(
+    value: Any, *, path_count: int, field: str = "known_digests"
+) -> KnownDigests:
+    """Validate optional known digests: a ``path -> sha256_hex`` object, or a list aligned
+    with ``paths`` holding a digest string or ``null`` per path.
+
+    The list form names each path once, so a request with many paths stays well under the
+    request frame cap.
+    """
     if value is MISSING or value is None:
         return {}
+    if isinstance(value, list):
+        if len(value) != path_count:
+            raise ProtocolError(
+                "invalid_request",
+                f"Field {field!r} as a list needs one entry per path: "
+                f"got {len(value)} for {path_count} paths",
+            )
+        if not all(digest is None or isinstance(digest, str) for digest in value):
+            raise ProtocolError(
+                "invalid_request",
+                f"Field {field!r} list entries must be sha256 digest strings or null",
+            )
+        return list(value)
     if not isinstance(value, dict):
-        raise ProtocolError("invalid_request", f"Field {field!r} must be a JSON object")
+        raise ProtocolError("invalid_request", f"Field {field!r} must be a JSON object or a list")
     out: dict[str, str] = {}
     for key, digest in value.items():
         if not isinstance(key, str) or not isinstance(digest, str):

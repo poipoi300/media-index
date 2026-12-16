@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import gc
 import hashlib
@@ -657,6 +658,127 @@ async def test_sha256_change_detection_unchanged_and_replaced_file(tmp_path: Pat
         assert vec3 is not None
         assert not np.allclose(vec1, vec3)
         assert backend.image_encode_calls == calls_after_first + 1
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_known_digests_list_aligned_with_paths(tmp_path: Path) -> None:
+    # A list entry applies to the path at the same index, so 50k digests need not repeat
+    # every path; null means "no digest known" and duplicates are judged one by one.
+    kept = tmp_path / "kept.png"
+    replaced = tmp_path / "replaced.png"
+    fresh = tmp_path / "fresh.png"
+    _write_png(kept, (200, 10, 10))
+    _write_png(replaced, (10, 200, 10))
+    _write_png(fresh, (10, 10, 200))
+    kept_sha = hashlib.sha256(kept.read_bytes()).hexdigest()
+    old_replaced_sha = hashlib.sha256(replaced.read_bytes()).hexdigest()
+    _write_png(replaced, (10, 120, 10))
+
+    backend = MultiSpaceStubBackend(visual_dim=32, distinct_audio=False)
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    await server.start()
+    try:
+        aclient = AsyncMediaIndexClient(sock_path)
+        paths = [str(kept), str(replaced), str(fresh), str(kept)]
+        digests = [kept_sha, old_replaced_sha, None, "0" * 64]
+        resp = await aclient.embed_paths(paths, known_digests=digests, binary=True)
+        assert [i["status"] for i in resp.header["items"]] == ["unchanged", "ok", "ok", "ok"]
+        assert resp.header["items"][1]["sha256"] != old_replaced_sha
+        assert resp.header["total_binary_bytes"] == 3 * 32 * 4
+
+        sclient = MediaIndexClient(sock_path)
+        sync_resp = await asyncio.to_thread(
+            sclient.embed_paths, paths, known_digests=tuple(digests), binary=False
+        )
+        assert [i["status"] for i in sync_resp["items"]] == ["unchanged", "ok", "ok", "ok"]
+
+        scored = await aclient.score_paths(paths, ["red"], known_digests=digests)
+        assert [i["status"] for i in scored["items"]] == ["unchanged", "ok", "ok", "ok"]
+
+        for bad in ([kept_sha], [kept_sha, None, None, None, None], [kept_sha, 7, None, None]):
+            with pytest.raises(MediaIndexClientError) as exc_info:
+                await aclient.request({"cmd": "embed_paths", "paths": paths, "known_digests": bad})
+            assert exc_info.value.code == "invalid_request"
+
+        for bad_type in (kept_sha, {kept_sha}, memoryview(b"abc")):
+            with pytest.raises(TypeError, match="known_digests"):
+                await aclient.embed_paths([str(kept)], known_digests=bad_type)  # type: ignore[arg-type]
+    finally:
+        await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_oversized_request_reports_frame_too_large_not_broken_pipe(tmp_path: Path) -> None:
+    # The daemon answers an over-cap request line with frame_too_large and hangs up while the
+    # client is still sending, which reaches the caller as a broken pipe or a reset. Clients
+    # refuse such a request themselves with the same code and a hint.
+    from media_index.server import MAX_REQUEST_BYTES
+
+    backend = StubImageBackend(dim=16)
+    store, _indexer, server, sock_dir, sock_path = _make_server(tmp_path / "db", backend)
+    await server.start()
+    try:
+        long_paths = ["/" + "p" * 200] * 100_000  # ~20 MB of JSON, past the 16 MiB cap
+        sclient = MediaIndexClient(sock_path)
+        with pytest.raises(MediaIndexClientError) as sync_inline_exc:
+            await asyncio.to_thread(lambda: sclient.embed_paths(long_paths, binary=False))
+        assert sync_inline_exc.value.code == "frame_too_large"
+        assert "Split large" in sync_inline_exc.value.message
+
+        with pytest.raises(MediaIndexClientError) as sync_map_exc:
+            await asyncio.to_thread(
+                lambda: sclient.embed_paths(
+                    long_paths[:40_000],
+                    known_digests={f"/{'p' * 200}/{i}": "0" * 64 for i in range(40_000)},
+                    binary=True,
+                )
+            )
+        assert sync_map_exc.value.code == "frame_too_large"
+        assert "known_digests as a list" in sync_map_exc.value.message
+
+        aclient = AsyncMediaIndexClient(sock_path)
+        with pytest.raises(MediaIndexClientError) as async_inline_exc:
+            await aclient.embed_paths(long_paths, binary=False)
+        assert async_inline_exc.value.code == "frame_too_large"
+
+        with pytest.raises(MediaIndexClientError) as async_bin_exc:
+            await aclient.embed_paths(long_paths, binary=True)
+        assert async_bin_exc.value.code == "frame_too_large"
+
+        # Exercise the daemon's own MAX_REQUEST_BYTES wire boundary directly over the socket:
+        # exact MAX_REQUEST_BYTES line is accepted; MAX_REQUEST_BYTES + 1 returns frame_too_large.
+        prefix = b'{"cmd":"status","pad":"'
+        suffix = b'"}\n'
+        exact_pad = MAX_REQUEST_BYTES - len(prefix) - len(suffix)
+        reader, writer = await asyncio.open_unix_connection(str(sock_path))
+        try:
+            writer.write(prefix + b"x" * exact_pad + suffix)
+            await writer.drain()
+            exact_reply = json.loads(await reader.readline())
+            assert exact_reply["ok"] is True
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+        reader, writer = await asyncio.open_unix_connection(str(sock_path))
+        try:
+            writer.write(prefix + b"x" * (exact_pad + 1) + suffix)
+            with contextlib.suppress(ConnectionError):
+                await writer.drain()
+            over_reply = json.loads(await reader.readline())
+            assert over_reply["ok"] is False
+            assert over_reply["error"]["code"] == "frame_too_large"
+        finally:
+            writer.close()
+            with contextlib.suppress(ConnectionError):
+                await writer.wait_closed()
+
+        # The daemon keeps serving afterwards.
+        assert (await aclient.request({"cmd": "status"}))["ok"] is True
     finally:
         await server.stop()
         store.close()
