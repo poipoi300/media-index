@@ -339,9 +339,10 @@ stray `'` is not a word), fixed before the runs:
 - `runaway`: the hypothesis is at least max(5, ⌈25%⌉ of the reference) words longer;
 - `appended`: at least 3 words follow the end of the reference in a minimum-edit alignment.
 
-On the cached `#3` runs this flags 14 of 200 large-v3 hypotheses (the issue's "10" used an
-unstated rule; the extra one ends "…what it should be To be continued..."), 1 for small on CPU
-int8 (the repeat the `#3` result mentions) and 0 for small on CUDA. Every utterance without a
+On the cached `#3` runs this flags 14 of 200 large-v3 hypotheses (13 repeating/runaway plus 1
+`appended`-only ending "…what it should be To be continued...", vs the issue's informal "10" under
+an unstated rule), 1 for small on CPU int8 (the repeat the `#3` result mentions) and 0 for small
+on CUDA. Every utterance without a
 loop in those runs ends with 0 or 1 inserted words. The report lists every flagged utterance and
 every unflagged one above 20% WER, so the count can be audited. 1 or 2 words after the end of
 the reference are counted separately as *short appends*, a diagnostic outside the bar: large-v3
@@ -361,10 +362,12 @@ production default.
 **Harness checks**, also fixed before the runs: the production decode (large-v3, True, None)
 must loop on at least 5 utterances in every seed, and its hypotheses should equal the `#3` run's
 wherever no segment was sampled. Hypotheses should differ across seeds only where a segment
-was sampled. The report also counts how many hypotheses the 2.0 s threshold changed. With
-`vad_filter=True` it can hardly act here: VAD leaves every one of these clips as a single speech
-chunk under 27 s with no 2 s pause, so the threshold's silence tests rarely hold and "no effect"
-on this set says nothing about long recordings with real silences.
+was sampled. The report also counts how many hypotheses the 2.0 s threshold changed. With production
+`vad_filter=True` (`min_silence_duration_ms=2000`, `speech_pad_ms=400`, chunks joined before
+decoding), no pause of 2 s or more reaches the decoder on any input (short clips or long
+recordings): silences of 2 s or more shrink to ~0.8 s, so a 2.0 s threshold acts only through
+its window-edge clauses on anomalous segments. Testing its pause clauses requires a threshold
+under ~0.8 s or `vad_filter=False`.
 
 **Reported beside the bar:** ΔWER against small on CPU int8 and against small on CUDA fp16 (what
 production runs: 3.15% WER, RTF 0.017 in `#3`), loops per seed, sampled utterances, WER with
@@ -374,6 +377,57 @@ utterances, short appends, hypotheses with digits (references spell numbers out)
 the first utterance (one pass per seed, descriptive), and peak process VRAM. CIs resample
 utterances; the 200 come from 40 speakers, so they are somewhat narrower than a speaker-level
 bootstrap would give.
+
+### Result (2026-12-16)
+
+Report: [`results/asr_loops_v1.md`](results/asr_loops_v1.md). 24 runs at harness commit
+`ecacaea`, one process each, 20 minutes on the RTX 5090 with sibling jobs sharing the card at
+times (flagged next to RTF).
+
+| Configuration (CUDA fp16) | WER % mean [min, max] | Loops per seed | Short appends | ΔWER pp vs small CPU int8 | ΔWER pp vs small CUDA | Peak VRAM MiB | Bar |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| turbo, `condition_on_previous_text=False`, threshold 2.0 | **2.09** [2.08, 2.10] | 0 / 0 / 0 | 2 / 2 / 1 | −1.30 [−2.05, −0.66] | −1.06 [−1.56, −0.57] | 2720 | yes |
+| turbo, production decode | **2.10** [2.10, 2.10] | 0 / 0 / 0 | 2 / 2 / 2 | −1.30 [−2.04, −0.65] | −1.05 [−1.56, −0.56] | 2720 | yes |
+| turbo, threshold 2.0 | **2.10** [2.10, 2.10] | 0 / 0 / 0 | 2 / 2 / 2 | −1.30 [−2.04, −0.65] | −1.05 [−1.56, −0.56] | 2720 | yes |
+| turbo, `condition_on_previous_text=False` | **2.14** [2.10, 2.22] | 0 / 0 / 1 | 2 / 2 / 1 | −1.26 [−2.01, −0.60] | −1.01 [−1.54, −0.51] | 2720 | no |
+| large-v3, `condition_on_previous_text=False` (± threshold) | **4.06** [4.06, 4.06] | 10 / 10 / 10 | 27 | +0.66 [−0.29, +1.53] | +0.90 [+0.19, +1.63] | 4576 | no |
+| large-v3, production decode (± threshold) | **9.89** [9.36, 10.51] | 13 / 14 / 15 | 30–31 | +6.50 [+3.18, +10.22] | +6.74 [+3.49, +10.38] | 5664 | no |
+
+For reference, `#3` scored small at 3.40% on CPU int8 (1 loop) and 3.15% on CUDA fp16 (0 loops,
+1312 MiB). CIs are unadjusted paired bootstraps (see above).
+
+- **The bar is met by large-v3-turbo, and the model swap is what does it.** Turbo with the
+  production decode options meets it (86 of 4090 words wrong in every seed, against small's
+  139), as do two of its three decode variants. Turbo with `condition_on_previous_text=False` alone
+  misses it by one loop in one seed. The lowest mean WER, turbo with both options, is within one
+  word error of turbo with production decoding, which is no difference on this set. RTF was about
+  0.015 for every turbo run against 0.017 for small on CUDA in `#3`, but that is one pass per
+  seed on a busy host and is not a speed claim.
+- **No loop in three seeds is not "never loops".** In every turbo configuration the tail of one
+  utterance (`2961-960-0000`) fails faster-whisper's log-probability check at temperature 0 and is
+  re-decoded by sampling. Most draws append a lone "you" or "Yes." (a short append). One, with
+  `condition_on_previous_text=False` and seed 2, appended "We'll see you next time. Thanks."
+  The 2.0 s threshold removed that segment in the same seed.
+- **`condition_on_previous_text=False` does not fix large-v3.** Without its own text as the
+  prompt, large-v3 stops repeating itself and instead ends 10 utterances with "Thank you for
+  watching.", "Thanks for watching!" or "We'll be right back.", every seed alike, at temperature
+  0. WER falls from 9.89% to 4.06%, still above small.
+- **`hallucination_silence_threshold=2.0` changed no large-v3 hypothesis** in any seed, and
+  one turbo hypothesis (above). With production VAD (`min_silence_duration_ms=2000`,
+  `speech_pad_ms=400`, chunks joined before decoding), no pause of 2 s or more reaches the decoder
+  on any input, so a 2.0 s threshold can act only at window edges (which is how it dropped the one
+  turbo tail). That null result carries over to long recordings under production VAD; testing the
+  pause clauses in `#35` requires a threshold under ~0.8 s or `vad_filter=False`.
+- **Harness checks passed.** The production decode looped on 13, 14 and 15 utterances (at least
+  5 required) and matched the `#3` hypothesis on 190 of 191, 190 of 191 and 190 of 190
+  utterances decoded at temperature 0. The one mismatch, `4970-29093-0004` (`#3` appended "To be
+  continued..."), re-decodes its tail by sampling on every run (log probability −1.19 at
+  temperature 0, per faster-whisper's debug log); the sampled text was dropped in these runs, so
+  the probe saw no sampled segment. Every hypothesis that differs across seeds has a sampled
+  segment.
+- **What this does not show.** This is the 200-utterance set the configurations were picked
+  on, read speech only, with large-v3's loop failure as the selection criterion. Production keeps
+  small; switching the GPU default to turbo needs held-out audio first (`#35`).
 
 ## Extending for `media-index#2` (Full 4-Modality Bakeoff)
 

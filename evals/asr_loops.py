@@ -72,6 +72,8 @@ APPENDED_WORDS = 3
 MIN_REPRODUCED_LOOPS = 5
 # Unflagged utterances above this WER are listed, so loops the detector misses can be audited.
 AUDIT_UTTERANCE_WER = 0.2
+# Another process holding more than this during a run is flagged next to its RTF.
+FOREIGN_GPU_MIB = 1024
 
 
 @dataclass(frozen=True)
@@ -172,7 +174,10 @@ def loop_reasons(ref: Sequence[str], hyp: Sequence[str]) -> list[str]:
 
 
 def run_problems(
-    rows: Sequence[dict[str, Any]], ids: Sequence[str], meta: dict[str, Any], expected: dict
+    rows: Sequence[dict[str, Any]],
+    ids: Sequence[str],
+    meta: dict[str, Any],
+    expected: dict[str, Any],
 ) -> list[str]:
     """Why a run cannot be scored as complete (empty when it can).
 
@@ -379,7 +384,7 @@ def run_condition(cond: Condition, seed: int) -> None:
     meta = {
         "condition": cond.name,
         "decode_options": cond.decode_options,
-        "transcribe_kwargs_seen": sorted(json.loads(k) for k in kwargs_seen),
+        "transcribe_kwargs_seen": [json.loads(k) for k in sorted(kwargs_seen)],
         "seed": seed,
         "dataset_sha256": dataset_sha256(),
         "model_snapshot": _model_snapshot(cond.model),
@@ -431,8 +436,10 @@ def report(out: Path) -> dict[str, Any]:
     n = len(ids)
     v1 = {name: _load_rows(V1_RUNS / f"{name}.jsonl") for name in V1_REFERENCE_RUNS}
     for name, rows in v1.items():  # stored v1 errors must equal a rescore with this code
+        if problems := run_problems(rows, ids, {}, {}):
+            raise SystemExit(f"{name}: {'; '.join(problems)}")
         stored, rescored = sum(r["errors"] for r in rows), score_run(rows, refs)["errors"]
-        if stored != rescored or run_problems(rows, ids, {}, {}):
+        if stored != rescored:
             raise SystemExit(f"{name}: stored errors {stored}, rescored {rescored}")
     base = score_run(v1[BASELINE], refs)
     sha = dataset_sha256()
@@ -462,6 +469,9 @@ def report(out: Path) -> dict[str, Any]:
         for seed in SEEDS:
             path = RUNS / f"{cond.name}-seed{seed}.jsonl"
             if not path.exists():
+                partial = path.with_name(f"{cond.name}-seed{seed}.partial.jsonl")
+                problem = "interrupted" if partial.exists() else "not run"
+                incomplete.append({"seed": seed, "problems": [problem]})
                 continue
             rows = _load_rows(path)
             meta_path = RUNS / f"{cond.name}-seed{seed}.meta.json"
@@ -478,8 +488,6 @@ def report(out: Path) -> dict[str, Any]:
                 s[key] = meta.get(key)
             s["git_sha"], s["model_snapshot"] = meta.get("git_sha"), meta.get("model_snapshot")
             seeds.append(s)
-        if not seeds and not incomplete:
-            continue
         c: dict[str, Any] = {
             "model": cond.model,
             **cond.decode_options,
@@ -569,7 +577,7 @@ def _checks(
                 )
     return {
         "production_decode_reproduces_v1": reproduced,
-        "production_decode_ok": bool(reproduced)
+        "production_decode_ok": len(reproduced) == len(SEEDS)
         and all(r["loops"] >= MIN_REPRODUCED_LOOPS for r in reproduced),
         "hallucination_threshold_effect": effects,
     }
@@ -579,6 +587,39 @@ def _fmt_ci(d: dict[str, float] | None) -> str:
     if not d:
         return "—"
     return f"{100 * d['diff']:+.2f} [{100 * d['ci_low']:+.2f}, {100 * d['ci_high']:+.2f}]"
+
+
+def _shared_mark(per_seed: Sequence[dict[str, Any]]) -> str:
+    shared = sum((s.get("foreign_gpu_peak_mib") or 0) > FOREIGN_GPU_MIB for s in per_seed)
+    return f" ({shared}/{len(per_seed)}*)" if shared else ""
+
+
+def _by_utterance(
+    per_seed: Sequence[dict[str, Any]],
+    runs: dict[tuple[str, int], dict[str, dict[str, Any]]],
+    name: str,
+    key: str,
+) -> list[tuple[str, str, Any, str]]:
+    """``(utterance, seeds, value, first seed's hypothesis)`` per utterance and value of a
+    per-seed dict, so seeds that disagree on the value get rows of their own."""
+    out: dict[tuple[str, str], tuple[str, str, Any, str]] = {}
+    for s in per_seed:
+        for uid, value in s[key].items():
+            k = (uid, json.dumps(value))
+            if k in out:
+                _, seeds, _, hyp = out[k]
+                out[k] = (uid, f"{seeds}, {s['seed']}", value, hyp)
+            else:
+                out[k] = (uid, str(s["seed"]), value, runs[(name, s["seed"])][uid]["hyp"])
+    return list(out.values())
+
+
+def _fmt_mean(values: Sequence[float | None], scale: float, digits: int) -> str:
+    """Mean of ``values`` times ``scale``, or a dash when any is missing."""
+    nums = [v for v in values if v is not None]
+    if not values or len(nums) != len(values):
+        return "—"
+    return f"{scale * float(np.mean(nums)):.{digits}f}"
 
 
 def _tail(text: str, words: int = 12) -> str:
@@ -625,8 +666,8 @@ def render_markdown(
             f"{' / '.join(map(str, c['short_appends_per_seed']))} | "
             f"{' / '.join(str(s['fallback_utterances']) for s in per)} | "
             f"{100 * np.mean([s['wer_quote_aware'] for s in per]):.2f} | "
-            f"{100 * np.mean([s['wer_without_loops'] for s in per]):.2f} | "
-            f"{np.mean([s['rtf_after_first'] for s in per]):.4f} | {vram} | "
+            f"{_fmt_mean([s['wer_without_loops'] for s in per], 100, 2)} | "
+            f"{_fmt_mean([s['rtf_after_first'] for s in per], 1, 4)}{_shared_mark(per)} | {vram} | "
             f"{'yes' if c['meets_bar'] else 'no'} |"
         )
     for name, c in rep["conditions"].items():
@@ -641,7 +682,10 @@ def render_markdown(
         "resamples) of per-utterance errors averaged over seeds, against one unseeded `#3` "
         "run; they are descriptive, not adjusted for eight configurations, and ignore that "
         "utterances share speakers. RTF excludes the first utterance (CUDA warm-up) and is one "
-        "pass per seed, descriptive only.",
+        "pass per seed, descriptive only. Sampled utterances have a kept segment decoded at "
+        "temperature > 0; a sampled window whose text faster-whisper drops is not seen. "
+        "(k/n*) marks how many seeds ran while another process held "
+        f"over {FOREIGN_GPU_MIB} MiB of the GPU.",
         "",
         "`#3` runs rescored with the same rules (one unseeded run each):",
         "",
@@ -651,23 +695,56 @@ def render_markdown(
     for name, s in rep["v1"].items():
         lines.append(
             f"| `{name}` | {100 * s['wer']:.2f} | {len(s['loops'])} | {len(s['short_appends'])} | "
-            f"{100 * s['wer_quote_aware']:.2f} | {100 * s['wer_without_loops']:.2f} | "
-            f"{s['rtf_after_first']:.4f} |"
+            f"{100 * s['wer_quote_aware']:.2f} | {_fmt_mean([s['wer_without_loops']], 100, 2)} | "
+            f"{_fmt_mean([s['rtf_after_first']], 1, 4)} |"
         )
     checks = rep["checks"]
     passing = [k for k, c in rep["conditions"].items() if c["meets_bar"]]
     lines += ["", "## Outcome", ""]
-    if not checks["production_decode_ok"]:
+    if len(checks["production_decode_reproduces_v1"]) < len(SEEDS):
+        lines.append(
+            f"The production decode (`{PRODUCTION_DECODE.name}`) is missing seeds, so the "
+            "harness check could not run."
+        )
+    elif not checks["production_decode_ok"]:
         lines.append(
             f"The production decode (`{PRODUCTION_DECODE.name}`) did not reproduce the `#3` "
             f"loops (at least {MIN_REPRODUCED_LOOPS} per seed), so the harness is in question."
         )
+    if unfinished := [k for k, c in rep["conditions"].items() if c["incomplete_seeds"]]:
+        lines.append(
+            f"{len(unfinished)} of {len(rep['conditions'])} configurations have incomplete "
+            "seeds (listed in the table), so they cannot meet the bar."
+        )
     if passing:
-        best = min(passing, key=lambda k: rep["conditions"][k]["wer_mean"])
+        by_wer = sorted(passing, key=lambda k: rep["conditions"][k]["wer_mean"])
+        best = by_wer[0]
+        best_errs = float(np.mean([s["errors"] for s in rep["conditions"][best]["per_seed"]]))
+        gap = f"mean {best_errs:.2f} errors"
+        if len(by_wer) > 1:
+            next_errs = float(
+                np.mean([s["errors"] for s in rep["conditions"][by_wer[1]]["per_seed"]])
+            )
+            gap += f" vs {next_errs:.2f} for the next passing configuration"
         lines.append(
             f"Meets the bar: {', '.join(f'`{k}`' for k in passing)}. Lowest mean WER on this "
-            f"set: `{best}`."
+            f"set: `{best}` ({gap})."
         )
+        sampled = sorted(
+            {
+                uid
+                for k in passing
+                for seed in SEEDS
+                for uid, r in runs[(k, seed)].items()
+                if _fell_back(r)
+            }
+        )
+        if sampled:
+            lines.append(
+                f"These configurations still re-decode {len(sampled)} utterance(s) by sampling "
+                f"({', '.join(sampled)}), so no loop in {len(SEEDS)} seeds does not rule one out "
+                "under other seeds."
+            )
     else:
         lines.append(f"None of the {len(rep['conditions'])} configurations meets the bar.")
         # Pre-registered split verdict: a miss caused only by quote marks is named as such.
@@ -701,40 +778,36 @@ def render_markdown(
         "",
         "## Looping utterances",
         "",
-        "| Run | Utterance | Rule | Hypothesis tail |",
-        "|---|---|---|---|",
+        "One row per configuration, utterance and rule; the hypothesis is from the first listed "
+        "seed.",
+        "",
+        "| Run | Seeds | Utterance | Rule | Hypothesis tail |",
+        "|---|---|---|---|---|",
     ]
     for name, c in done.items():
-        for s in c["per_seed"]:
-            rows = runs[(name, s["seed"])]
-            for uid, reasons in s["loops"].items():
-                lines.append(
-                    f"| `{name}` seed {s['seed']} | {uid} | {', '.join(reasons)} | "
-                    f"…{_tail(rows[uid]['hyp'])} |"
-                )
+        for uid, seeds, reasons, hyp in _by_utterance(c["per_seed"], runs, name, "loops"):
+            lines.append(f"| `{name}` | {seeds} | {uid} | {', '.join(reasons)} | …{_tail(hyp)} |")
     for name, s in rep["v1"].items():
         hyps = {r["id"]: r["hyp"] for r in v1[name]}
         for uid, reasons in s["loops"].items():
-            lines.append(f"| `{name}` (#3) | {uid} | {', '.join(reasons)} | …{_tail(hyps[uid])} |")
+            lines.append(
+                f"| `{name}` (#3) | — | {uid} | {', '.join(reasons)} | …{_tail(hyps[uid])} |"
+            )
     lines += [
         "",
         f"## Unflagged utterances above {100 * AUDIT_UTTERANCE_WER:.0f}% WER (possible misses)",
         "",
-        "| Run | Utterance | WER | Hypothesis |",
-        "|---|---|---:|---|",
+        "| Run | Seeds | Utterance | WER | Hypothesis |",
+        "|---|---|---|---:|---|",
     ]
     for name, c in done.items():
-        for s in c["per_seed"]:
-            rows = runs[(name, s["seed"])]
-            for uid, wer in s["high_wer_unflagged"].items():
-                lines.append(
-                    f"| `{name}` seed {s['seed']} | {uid} | {wer:.2f} | "
-                    f"{_tail(rows[uid]['hyp'], 30)} |"
-                )
+        audit = _by_utterance(c["per_seed"], runs, name, "high_wer_unflagged")
+        for uid, seeds, wer, hyp in audit:
+            lines.append(f"| `{name}` | {seeds} | {uid} | {wer:.2f} | {_tail(hyp, 30)} |")
     for name, s in rep["v1"].items():
         hyps = {r["id"]: r["hyp"] for r in v1[name]}
         for uid, wer in s["high_wer_unflagged"].items():
-            lines.append(f"| `{name}` (#3) | {uid} | {wer:.2f} | {_tail(hyps[uid], 30)} |")
+            lines.append(f"| `{name}` (#3) | — | {uid} | {wer:.2f} | {_tail(hyps[uid], 30)} |")
     return "\n".join(lines) + "\n"
 
 

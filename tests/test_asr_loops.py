@@ -118,6 +118,7 @@ def _row(uid: str, hyp: str, **kw: Any) -> dict[str, Any]:
         "audio_seconds": 10.0,
         "timestamps_monotonic": True,
         "timestamps_in_range": True,
+        "segments": [{"temperature": 0.0, "compression_ratio": 1.5, "avg_logprob": -0.3}],
         **kw,
     }
 
@@ -203,7 +204,7 @@ class _FakeWhisper:
         self.calls.append(kwargs)
         if audio.size == 7:
             raise RuntimeError("boom")
-        word = SimpleNamespace(word="hello", start=0.1, end=0.4)
+        word = SimpleNamespace(word="hello", start=0.1, end=0.9)
         seg = SimpleNamespace(
             text=" hello",
             words=[word],
@@ -256,7 +257,7 @@ def fake_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setitem(sys.modules, "faster_whisper", fw)
     monkeypatch.setitem(sys.modules, "faster_whisper.utils", utils)
     monkeypatch.setattr(audio, "_load_cuda12_cublas", lambda: None)
-    sizes = {"u1": 1600, "u2": 7, "u3": 1600}
+    sizes = {"u1": 16000, "u2": 7, "u3": 1600}
     data = {"name": "t", "asr": [{"id": k, "path": k, "text": "hello"} for k in sizes]}
     monkeypatch.setattr(asr_loops.audio_bakeoff, "load_dataset", lambda: data)
     monkeypatch.setattr(asr_loops, "decode", lambda p: np.zeros(sizes[p], dtype=np.float32))
@@ -286,6 +287,9 @@ def test_a_seeded_run_seeds_before_loading_and_restarts_instead_of_resuming(
     rows = asr_loops._load_rows(fake_runtime / f"{cond.name}-seed2.jsonl")
     assert [r["id"] for r in rows] == ["u1", "u2", "u3"]
     assert rows[0]["hyp"] == "hello" and rows[0]["segments"][0]["temperature"] == 0.2
+    assert rows[0]["timestamps_in_range"] is True
+    assert rows[2]["timestamps_in_range"] is False  # word ends at 0.9 s past 0.1 s clip
+    assert len(rows[2]["segments"]) == 1  # segments are per call, not carried over
     assert rows[1] == {"id": "u2", "audio_seconds": 7 / 16000, "error": "RuntimeError('boom')"}
     meta = json.loads((fake_runtime / f"{cond.name}-seed2.meta.json").read_text())
     assert meta["seed"] == 2 and meta["model_snapshot"] == "large-v3-sha"
@@ -338,6 +342,9 @@ def test_report_scores_complete_seeds_and_sets_aside_incomplete_ones(
     _write_rows(tmp_path / "v1/asr-large-v3-cuda-float16.jsonl", v1_rows({**refs, "b": looped}))
     prod, fixed = PRODUCTION_DECODE.name, CONDITIONS[2].name  # cpt False, no threshold
     quoted = CONDITIONS[4].name  # turbo; nested quotes cost 2 errors with the #3 normalizer
+    hst = CONDITIONS[3].name  # fixed with the 2.0 s threshold
+    # The threshold run loops on "c" in seed 0, matches in seed 1 and has no metadata in seed 2.
+    hst_c = {0: "time rolled on and on and on", 1: refs["c"], 2: refs["c"]}
     for seed in asr_loops.SEEDS:
         meta = {"seed": seed, "dataset_sha256": "sha", "peak_process_vram_mib": 4000}
         sampled = [{"temperature": 0.2, "compression_ratio": 2.6, "avg_logprob": -1.2}]
@@ -362,6 +369,31 @@ def test_report_scores_complete_seeds_and_sets_aside_incomplete_ones(
         (tmp_path / f"runs/{quoted}-seed{seed}.meta.json").write_text(
             json.dumps({**meta, "condition": quoted})
         )
+        _write_rows(
+            tmp_path / f"runs/{hst}-seed{seed}.jsonl",
+            [_row("a", refs["a"]), _row("b", refs["b"]), _row("c", hst_c[seed])],
+        )
+        if seed != 2:
+            (tmp_path / f"runs/{hst}-seed{seed}.meta.json").write_text(
+                json.dumps({**meta, "condition": hst})
+            )
+    interrupted = CONDITIONS[5].name
+    _write_rows(tmp_path / f"runs/{interrupted}-seed0.partial.jsonl", [_row("a", refs["a"])])
+    stale_sha = CONDITIONS[6].name
+    _write_rows(
+        tmp_path / f"runs/{stale_sha}-seed0.jsonl",
+        [_row(k, v) for k, v in refs.items()],
+    )
+    (tmp_path / f"runs/{stale_sha}-seed0.meta.json").write_text(
+        json.dumps(
+            {
+                "condition": stale_sha,
+                "seed": 0,
+                "dataset_sha256": "stale-sha",
+                "peak_process_vram_mib": 4000,
+            }
+        )
+    )
 
     rep = asr_loops.report(tmp_path / "out/asr_loops")
 
@@ -379,6 +411,7 @@ def test_report_scores_complete_seeds_and_sets_aside_incomplete_ones(
     assert not c1["meets_bar"]
     assert [s["fallback_utterances"] for s in c1["per_seed"]] == [1, 1, 1]
     assert c1["wer_vs_incumbent"]["diff"] == pytest.approx(8 / 21)
+    assert c1["wer_vs_baseline"]["diff"] == pytest.approx(7 / 21)
     fx = rep["conditions"][fixed]
     assert fx["complete_seeds"] == [0, 2]
     assert fx["incomplete_seeds"] == [{"seed": 1, "problems": ["1 utterances missing"]}]
@@ -387,12 +420,35 @@ def test_report_scores_complete_seeds_and_sets_aside_incomplete_ones(
     assert [s["errors"] for s in q["per_seed"]] == [2, 2, 2]
     assert not q["meets_bar"] and q["meets_bar_quote_aware"]
     assert q["loops_per_seed"] == [0, 0, 0] and q["short_appends_per_seed"] == [0, 0, 0]
+    h = rep["conditions"][hst]
+    assert h["complete_seeds"] == [0, 1] and h["loops_per_seed"] == [1, 0]
+    assert h["incomplete_seeds"][0]["seed"] == 2
+    assert h["incomplete_seeds"][0]["problems"][0] == f"metadata condition=None, expected {hst!r}"
+    assert rep["conditions"][CONDITIONS[1].name]["incomplete_seeds"] == [
+        {"seed": seed, "problems": ["not run"]} for seed in asr_loops.SEEDS
+    ]
+    assert rep["conditions"][interrupted]["incomplete_seeds"][0] == {
+        "seed": 0,
+        "problems": ["interrupted"],
+    }
+    assert rep["conditions"][stale_sha]["incomplete_seeds"][0] == {
+        "seed": 0,
+        "problems": ["metadata dataset_sha256='stale-sha', expected 'sha'"],
+    }
     checks = rep["checks"]
-    assert [r["temperature_0_identical_to_v1"] for r in checks["production_decode_reproduces_v1"]]
+    reproduced = checks["production_decode_reproduces_v1"]
+    assert [r["temperature_0_identical_to_v1"] for r in reproduced] == [2, 2, 2]
+    assert [r["temperature_0_utterances"] for r in reproduced] == [2, 2, 2]
     assert not checks["production_decode_ok"]  # 1 loop per seed is under the minimum of 5
+    # Seed 0 is the only seed where both the threshold run and its counterpart are complete.
+    assert checks["hallucination_threshold_effect"] == [
+        {"condition": hst, "vs": fixed, "seed": 0, "differ": ["c"]}
+    ]
     md = (tmp_path / "out/asr_loops.md").read_text()
     assert f"`{fixed}` seed 1: incomplete (1 utterances missing)" in md
-    assert "None of the 3 configurations meets the bar." in md
+    assert f"`{interrupted}` seed 0: incomplete (interrupted)" in md
+    assert "6 of 8 configurations have incomplete seeds" in md
+    assert "None of the 8 configurations meets the bar." in md
     assert f"With quote marks stripped from word ends, `{quoted}` would meet it" in md
 
 
@@ -404,3 +460,91 @@ def test_short_appends_are_reported_apart_from_loops_and_ignore_quote_marks() ->
     ]
     s = score_run(rows, refs)
     assert not s["loops"] and s["short_appends"] == {"a": "you"}
+
+
+def test_render_markdown_shows_passing_gap_and_shared_gpu_fraction() -> None:
+    per = [
+        {
+            "seed": 0,
+            "errors": 1,
+            "wer_quote_aware": 0.01,
+            "wer_without_loops": 0.01,
+            "rtf_after_first": 0.02,
+            "fallback_utterances": 0,
+            "hypotheses_with_digits": 0,
+            "peak_process_vram_mib": 2700,
+            "foreign_gpu_peak_mib": 2048,
+            "loops": {},
+            "high_wer_unflagged": {},
+        },
+        {
+            "seed": 1,
+            "errors": 2,
+            "wer_quote_aware": 0.02,
+            "wer_without_loops": 0.02,
+            "rtf_after_first": 0.02,
+            "fallback_utterances": 0,
+            "hypotheses_with_digits": 0,
+            "peak_process_vram_mib": 2700,
+            "foreign_gpu_peak_mib": 200,
+            "loops": {},
+            "high_wer_unflagged": {},
+        },
+        {
+            "seed": 2,
+            "errors": 2,
+            "wer_quote_aware": 0.02,
+            "wer_without_loops": 0.02,
+            "rtf_after_first": 0.02,
+            "fallback_utterances": 0,
+            "hypotheses_with_digits": 0,
+            "peak_process_vram_mib": 2700,
+            "foreign_gpu_peak_mib": 200,
+            "loops": {},
+            "high_wer_unflagged": {},
+        },
+    ]
+    per_next = [{**s, "errors": 2, "foreign_gpu_peak_mib": 0} for s in per]
+
+    def cond(per_seed: list[dict[str, Any]], wer: float) -> dict[str, Any]:
+        return {
+            "complete_seeds": [0, 1, 2],
+            "incomplete_seeds": [],
+            "per_seed": per_seed,
+            "wer_mean": wer,
+            "wer_min": wer,
+            "wer_max": wer,
+            "wer_vs_baseline": None,
+            "wer_vs_incumbent": None,
+            "loops_per_seed": [0, 0, 0],
+            "short_appends_per_seed": [0, 0, 0],
+            "hypotheses_varying_across_seeds": [],
+            "varying_without_fallback": [],
+            "meets_bar": True,
+            "meets_bar_quote_aware": True,
+        }
+
+    rep: dict[str, Any] = {
+        "utterances": 3,
+        "ref_words": 100,
+        "seeds": [0, 1, 2],
+        "bar": {
+            "baseline": "asr-small-cpu-int8",
+            "max_errors": 5,
+            "wer": 0.05,
+            "max_errors_quote_aware": 5,
+        },
+        "v1": {},
+        "conditions": {"cond-a": cond(per, 0.0167), "cond-b": cond(per_next, 0.02)},
+        "checks": {
+            "production_decode_reproduces_v1": [],
+            "production_decode_ok": True,
+            "hallucination_threshold_effect": [],
+        },
+    }
+    runs = {
+        (k, seed): {"a": _row("a", "ok")} for k in ("cond-a", "cond-b") for seed in asr_loops.SEEDS
+    }
+    md = asr_loops.render_markdown(rep, runs, {})
+    assert "0.0200 (1/3*)" in md
+    assert "Lowest mean WER on this set: `cond-a` (mean 1.67 errors vs 2.00 for the next" in md

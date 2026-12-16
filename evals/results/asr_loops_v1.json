@@ -1,0 +1,2364 @@
+{
+ "dataset": "audio-bakeoff-v1",
+ "dataset_sha256": "a99d2c18f46e916d47622fdec6bbc142b9a1f3084a1bd28625fb722c006ec37f",
+ "utterances": 200,
+ "ref_words": 4090,
+ "bar": {
+  "baseline": "asr-small-cpu-int8",
+  "max_errors": 139,
+  "wer": 0.03398533007334963,
+  "max_errors_quote_aware": 139
+ },
+ "seeds": [
+  0,
+  1,
+  2
+ ],
+ "v1": {
+  "asr-small-cpu-int8": {
+   "utterances": 200,
+   "errors": 139,
+   "ref_words": 4090,
+   "wer": 0.03398533007334963,
+   "errors_quote_aware": 139,
+   "wer_quote_aware": 0.03398533007334963,
+   "wer_without_loops": 0.0315136476426799,
+   "loops": {
+    "librispeech:4077-13754-0015": [
+     "repeat",
+     "appended"
+    ]
+   },
+   "short_appends": {
+    "librispeech:61-70968-0054": "fichet",
+    "librispeech:7176-88083-0026": "hauling"
+   },
+   "high_wer_unflagged": {
+    "librispeech:5142-33396-0027": 0.222,
+    "librispeech:1580-141084-0005": 0.333,
+    "librispeech:2094-142345-0028": 0.25,
+    "librispeech:237-134493-0010": 0.286
+   },
+   "hypotheses_with_digits": 3,
+   "timestamps_ok": true,
+   "rtf_after_first": 0.15773125983572267
+  },
+  "asr-small-cuda-float16": {
+   "utterances": 200,
+   "errors": 129,
+   "ref_words": 4090,
+   "wer": 0.03154034229828851,
+   "errors_quote_aware": 129,
+   "wer_quote_aware": 0.03154034229828851,
+   "wer_without_loops": 0.03154034229828851,
+   "loops": {},
+   "short_appends": {
+    "librispeech:61-70968-0054": "fichet"
+   },
+   "high_wer_unflagged": {
+    "librispeech:8463-294825-0018": 0.333,
+    "librispeech:5142-33396-0027": 0.222,
+    "librispeech:1580-141084-0005": 0.333,
+    "librispeech:2094-142345-0028": 0.25,
+    "librispeech:237-134493-0010": 0.286
+   },
+   "hypotheses_with_digits": 3,
+   "timestamps_ok": true,
+   "rtf_after_first": 0.017306091009900465
+  },
+  "asr-large-v3-cuda-float16": {
+   "utterances": 200,
+   "errors": 394,
+   "ref_words": 4090,
+   "wer": 0.09633251833740832,
+   "errors_quote_aware": 376,
+   "wer_quote_aware": 0.09193154034229829,
+   "wer_without_loops": 0.03490008443568815,
+   "loops": {
+    "librispeech:61-70970-0038": [
+     "repeat",
+     "runaway",
+     "appended"
+    ],
+    "librispeech:3729-6852-0045": [
+     "repeat",
+     "runaway",
+     "appended"
+    ],
+    "librispeech:2961-960-0000": [
+     "repeat",
+     "runaway",
+     "appended"
+    ],
+    "librispeech:4970-29095-0026": [
+     "repeat",
+     "runaway",
+     "appended"
+    ],
+    "librispeech:4077-13751-0006": [
+     "repeat",
+     "runaway",
+     "appended"
+    ],
+    "librispeech:7021-85628-0013": [
+     "repeat",
+     "runaway",
+     "appended"
+    ],
+    "librispeech:2961-960-0013": [
+     "repeat",
+     "runaway",
+     "appended"
+    ],
+    "librispeech:5639-40744-0022": [
+     "repeat",
+     "runaway",
+     "appended"
+    ],
+    "librispeech:2961-960-0005": [
+     "repeat",
+     "runaway",
+     "appended"
+    ],
+    "librispeech:1188-133604-0016": [
+     "repeat",
+     "runaway",
+     "appended"
+    ],
+    "librispeech:4970-29093-0004": [
+     "appended"
+    ],
+    "librispeech:5683-32865-0012": [
+     "repeat",
+     "runaway",
+     "appended"
+    ],
+    "librispeech:6829-68771-0029": [
+     "repeat",
+     "runaway",
+     "appended"
+    ],
+    "librispeech:121-127105-0024": [
+     "repeat",
+     "runaway",
+     "appended"
+    ]
+   },
+   "short_appends": {
+    "librispeech:5639-40744-0004": "you",
+    "librispeech:3729-6852-0001": "you",
+    "librispeech:260-123288-0013": "man",
+    "librispeech:6829-68771-0011": "you",
+    "librispeech:6829-68771-0009": "you",
+    "librispeech:8463-294825-0006": "you",
+    "librispeech:2961-960-0017": "you",
+    "librispeech:8230-279154-0037": "you",
+    "librispeech:1284-134647-0001": "and",
+    "librispeech:2961-960-0011": "you",
+    "librispeech:7021-79740-0002": "you",
+    "librispeech:8463-294825-0003": "you",
+    "librispeech:8555-292519-0000": "you",
+    "librispeech:908-31957-0004": "you",
+    "librispeech:1221-135766-0010": "you",
+    "librispeech:6829-68771-0030": "you",
+    "librispeech:1320-122617-0028": "you",
+    "librispeech:2300-131720-0026": "incident",
+    "librispeech:4507-16021-0021": "you",
+    "librispeech:2961-961-0010": "you",
+    "librispeech:1089-134686-0023": "you",
+    "librispeech:4970-29095-0018": "you",
+    "librispeech:1089-134691-0008": "peace",
+    "librispeech:1089-134686-0011": "responses",
+    "librispeech:5105-28240-0021": "you",
+    "librispeech:7127-75946-0002": "you",
+    "librispeech:3575-170457-0043": "you",
+    "librispeech:2300-131720-0001": "you",
+    "librispeech:4992-23283-0004": "example",
+    "librispeech:5639-40744-0041": "you",
+    "librispeech:8455-210777-0008": "you"
+   },
+   "high_wer_unflagged": {
+    "librispeech:121-121726-0005": 0.667,
+    "librispeech:7021-85628-0017": 0.4,
+    "librispeech:1089-134686-0001": 0.375,
+    "librispeech:8555-284449-0009": 0.333,
+    "librispeech:1580-141084-0005": 0.333,
+    "librispeech:5683-32865-0014": 0.286,
+    "librispeech:5142-33396-0035": 0.333,
+    "librispeech:5683-32865-0001": 0.4
+   },
+   "hypotheses_with_digits": 1,
+   "timestamps_ok": true,
+   "rtf_after_first": 0.03893319344749965
+  }
+ },
+ "conditions": {
+  "large-v3-cuda-float16-cpt1-hstnone": {
+   "model": "large-v3",
+   "condition_on_previous_text": true,
+   "hallucination_silence_threshold": null,
+   "complete_seeds": [
+    0,
+    1,
+    2
+   ],
+   "incomplete_seeds": [],
+   "meets_bar": false,
+   "meets_bar_quote_aware": false,
+   "wer_mean": 0.09894050529747352,
+   "wer_min": 0.09364303178484108,
+   "wer_max": 0.10513447432762836,
+   "loops_per_seed": [
+    13,
+    14,
+    15
+   ],
+   "looping_utterances": [
+    "librispeech:1188-133604-0016",
+    "librispeech:121-127105-0024",
+    "librispeech:2961-960-0000",
+    "librispeech:2961-960-0005",
+    "librispeech:2961-960-0013",
+    "librispeech:3729-6852-0045",
+    "librispeech:4077-13751-0006",
+    "librispeech:4970-29093-0004",
+    "librispeech:4970-29095-0026",
+    "librispeech:4992-23283-0004",
+    "librispeech:5639-40744-0022",
+    "librispeech:5683-32865-0012",
+    "librispeech:61-70970-0038",
+    "librispeech:6829-68771-0029",
+    "librispeech:7021-85628-0013",
+    "librispeech:908-31957-0004"
+   ],
+   "short_appends_per_seed": [
+    31,
+    30,
+    30
+   ],
+   "hypotheses_varying_across_seeds": [
+    "librispeech:908-31957-0004",
+    "librispeech:2961-960-0013",
+    "librispeech:4970-29093-0004",
+    "librispeech:4992-23283-0004"
+   ],
+   "varying_without_fallback": [],
+   "wer_vs_baseline": {
+    "diff": 0.06495517522412388,
+    "ci_low": 0.03178439513774342,
+    "ci_high": 0.10216439546432901
+   },
+   "wer_vs_incumbent": {
+    "diff": 0.067400162999185,
+    "ci_low": 0.03491445830512384,
+    "ci_high": 0.10379994179022083
+   },
+   "per_seed": [
+    {
+     "utterances": 200,
+     "errors": 401,
+     "ref_words": 4090,
+     "wer": 0.0980440097799511,
+     "errors_quote_aware": 383,
+     "wer_quote_aware": 0.09364303178484108,
+     "wer_without_loops": 0.034802133033960146,
+     "loops": {
+      "librispeech:61-70970-0038": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:3729-6852-0045": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0000": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:4970-29095-0026": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:4077-13751-0006": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:7021-85628-0013": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0013": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:5639-40744-0022": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0005": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:1188-133604-0016": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:5683-32865-0012": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:6829-68771-0029": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:121-127105-0024": [
+       "repeat",
+       "runaway",
+       "appended"
+      ]
+     },
+     "short_appends": {
+      "librispeech:5639-40744-0004": "you",
+      "librispeech:3729-6852-0001": "you",
+      "librispeech:260-123288-0013": "man",
+      "librispeech:6829-68771-0011": "you",
+      "librispeech:6829-68771-0009": "you",
+      "librispeech:8463-294825-0006": "you",
+      "librispeech:2961-960-0017": "you",
+      "librispeech:8230-279154-0037": "you",
+      "librispeech:1284-134647-0001": "and",
+      "librispeech:2961-960-0011": "you",
+      "librispeech:7021-79740-0002": "you",
+      "librispeech:8463-294825-0003": "you",
+      "librispeech:8555-292519-0000": "you",
+      "librispeech:908-31957-0004": "you",
+      "librispeech:1221-135766-0010": "you",
+      "librispeech:6829-68771-0030": "you",
+      "librispeech:1320-122617-0028": "you",
+      "librispeech:2300-131720-0026": "incident",
+      "librispeech:4507-16021-0021": "you",
+      "librispeech:2961-961-0010": "you",
+      "librispeech:1089-134686-0023": "you",
+      "librispeech:4970-29095-0018": "you",
+      "librispeech:1089-134691-0008": "peace",
+      "librispeech:1089-134686-0011": "responses",
+      "librispeech:5105-28240-0021": "you",
+      "librispeech:7127-75946-0002": "you",
+      "librispeech:3575-170457-0043": "you",
+      "librispeech:2300-131720-0001": "you",
+      "librispeech:4992-23283-0004": "example",
+      "librispeech:5639-40744-0041": "you",
+      "librispeech:8455-210777-0008": "you"
+     },
+     "high_wer_unflagged": {
+      "librispeech:121-121726-0005": 0.667,
+      "librispeech:7021-85628-0017": 0.4,
+      "librispeech:1089-134686-0001": 0.375,
+      "librispeech:8555-284449-0009": 0.333,
+      "librispeech:1580-141084-0005": 0.333,
+      "librispeech:5683-32865-0014": 0.286,
+      "librispeech:5142-33396-0035": 0.333,
+      "librispeech:5683-32865-0001": 0.4
+     },
+     "hypotheses_with_digits": 1,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.03734374066228859,
+     "seed": 0,
+     "fallback_utterances": 9,
+     "peak_process_vram_mib": 5664,
+     "foreign_gpu_peak_mib": 6629,
+     "load_seconds": 3.63,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "edaa852ec7e145841d8ffdb056a99866b5f0a478"
+    },
+    {
+     "utterances": 200,
+     "errors": 383,
+     "ref_words": 4090,
+     "wer": 0.09364303178484108,
+     "errors_quote_aware": 365,
+     "wer_quote_aware": 0.08924205378973105,
+     "wer_without_loops": 0.03471634208298052,
+     "loops": {
+      "librispeech:61-70970-0038": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:3729-6852-0045": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0000": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:4970-29095-0026": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:4077-13751-0006": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:7021-85628-0013": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0013": [
+       "runaway",
+       "appended"
+      ],
+      "librispeech:5639-40744-0022": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0005": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:1188-133604-0016": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:4992-23283-0004": [
+       "runaway",
+       "appended"
+      ],
+      "librispeech:5683-32865-0012": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:6829-68771-0029": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:121-127105-0024": [
+       "repeat",
+       "runaway",
+       "appended"
+      ]
+     },
+     "short_appends": {
+      "librispeech:5639-40744-0004": "you",
+      "librispeech:3729-6852-0001": "you",
+      "librispeech:260-123288-0013": "man",
+      "librispeech:6829-68771-0011": "you",
+      "librispeech:6829-68771-0009": "you",
+      "librispeech:8463-294825-0006": "you",
+      "librispeech:2961-960-0017": "you",
+      "librispeech:8230-279154-0037": "you",
+      "librispeech:1284-134647-0001": "and",
+      "librispeech:2961-960-0011": "you",
+      "librispeech:7021-79740-0002": "you",
+      "librispeech:8463-294825-0003": "you",
+      "librispeech:8555-292519-0000": "you",
+      "librispeech:908-31957-0004": "you",
+      "librispeech:1221-135766-0010": "you",
+      "librispeech:6829-68771-0030": "you",
+      "librispeech:1320-122617-0028": "you",
+      "librispeech:2300-131720-0026": "incident",
+      "librispeech:4507-16021-0021": "you",
+      "librispeech:2961-961-0010": "you",
+      "librispeech:1089-134686-0023": "you",
+      "librispeech:4970-29095-0018": "you",
+      "librispeech:1089-134691-0008": "peace",
+      "librispeech:1089-134686-0011": "responses",
+      "librispeech:5105-28240-0021": "you",
+      "librispeech:7127-75946-0002": "you",
+      "librispeech:3575-170457-0043": "you",
+      "librispeech:2300-131720-0001": "you",
+      "librispeech:5639-40744-0041": "you",
+      "librispeech:8455-210777-0008": "you"
+     },
+     "high_wer_unflagged": {
+      "librispeech:121-121726-0005": 0.667,
+      "librispeech:7021-85628-0017": 0.4,
+      "librispeech:1089-134686-0001": 0.375,
+      "librispeech:8555-284449-0009": 0.333,
+      "librispeech:1580-141084-0005": 0.333,
+      "librispeech:5683-32865-0014": 0.286,
+      "librispeech:5142-33396-0035": 0.333,
+      "librispeech:5683-32865-0001": 0.4
+     },
+     "hypotheses_with_digits": 1,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.03812608317452307,
+     "seed": 1,
+     "fallback_utterances": 9,
+     "peak_process_vram_mib": 5664,
+     "foreign_gpu_peak_mib": 1139,
+     "load_seconds": 1.27,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "edaa852ec7e145841d8ffdb056a99866b5f0a478"
+    },
+    {
+     "utterances": 200,
+     "errors": 430,
+     "ref_words": 4090,
+     "wer": 0.10513447432762836,
+     "errors_quote_aware": 412,
+     "wer_quote_aware": 0.10073349633251834,
+     "wer_without_loops": 0.035012809564474806,
+     "loops": {
+      "librispeech:61-70970-0038": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:3729-6852-0045": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0000": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:4970-29095-0026": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:4077-13751-0006": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:7021-85628-0013": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:908-31957-0004": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0013": [
+       "runaway",
+       "appended"
+      ],
+      "librispeech:5639-40744-0022": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0005": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:1188-133604-0016": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:4970-29093-0004": [
+       "appended"
+      ],
+      "librispeech:5683-32865-0012": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:6829-68771-0029": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:121-127105-0024": [
+       "repeat",
+       "runaway",
+       "appended"
+      ]
+     },
+     "short_appends": {
+      "librispeech:5639-40744-0004": "you",
+      "librispeech:3729-6852-0001": "you",
+      "librispeech:260-123288-0013": "man",
+      "librispeech:6829-68771-0011": "you",
+      "librispeech:6829-68771-0009": "you",
+      "librispeech:8463-294825-0006": "you",
+      "librispeech:2961-960-0017": "you",
+      "librispeech:8230-279154-0037": "you",
+      "librispeech:1284-134647-0001": "and",
+      "librispeech:2961-960-0011": "you",
+      "librispeech:7021-79740-0002": "you",
+      "librispeech:8463-294825-0003": "you",
+      "librispeech:8555-292519-0000": "you",
+      "librispeech:1221-135766-0010": "you",
+      "librispeech:6829-68771-0030": "you",
+      "librispeech:1320-122617-0028": "you",
+      "librispeech:2300-131720-0026": "incident",
+      "librispeech:4507-16021-0021": "you",
+      "librispeech:2961-961-0010": "you",
+      "librispeech:1089-134686-0023": "you",
+      "librispeech:4970-29095-0018": "you",
+      "librispeech:1089-134691-0008": "peace",
+      "librispeech:1089-134686-0011": "responses",
+      "librispeech:5105-28240-0021": "you",
+      "librispeech:7127-75946-0002": "you",
+      "librispeech:3575-170457-0043": "you",
+      "librispeech:2300-131720-0001": "you",
+      "librispeech:4992-23283-0004": "example",
+      "librispeech:5639-40744-0041": "you",
+      "librispeech:8455-210777-0008": "you"
+     },
+     "high_wer_unflagged": {
+      "librispeech:121-121726-0005": 0.667,
+      "librispeech:7021-85628-0017": 0.4,
+      "librispeech:1089-134686-0001": 0.375,
+      "librispeech:8555-284449-0009": 0.333,
+      "librispeech:1580-141084-0005": 0.333,
+      "librispeech:5683-32865-0014": 0.286,
+      "librispeech:5142-33396-0035": 0.333,
+      "librispeech:5683-32865-0001": 0.4
+     },
+     "hypotheses_with_digits": 1,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.03904600960165738,
+     "seed": 2,
+     "fallback_utterances": 10,
+     "peak_process_vram_mib": 5664,
+     "foreign_gpu_peak_mib": 1759,
+     "load_seconds": 1.59,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "edaa852ec7e145841d8ffdb056a99866b5f0a478"
+    }
+   ]
+  },
+  "large-v3-cuda-float16-cpt1-hst2": {
+   "model": "large-v3",
+   "condition_on_previous_text": true,
+   "hallucination_silence_threshold": 2.0,
+   "complete_seeds": [
+    0,
+    1,
+    2
+   ],
+   "incomplete_seeds": [],
+   "meets_bar": false,
+   "meets_bar_quote_aware": false,
+   "wer_mean": 0.09894050529747352,
+   "wer_min": 0.09364303178484108,
+   "wer_max": 0.10513447432762836,
+   "loops_per_seed": [
+    13,
+    14,
+    15
+   ],
+   "looping_utterances": [
+    "librispeech:1188-133604-0016",
+    "librispeech:121-127105-0024",
+    "librispeech:2961-960-0000",
+    "librispeech:2961-960-0005",
+    "librispeech:2961-960-0013",
+    "librispeech:3729-6852-0045",
+    "librispeech:4077-13751-0006",
+    "librispeech:4970-29093-0004",
+    "librispeech:4970-29095-0026",
+    "librispeech:4992-23283-0004",
+    "librispeech:5639-40744-0022",
+    "librispeech:5683-32865-0012",
+    "librispeech:61-70970-0038",
+    "librispeech:6829-68771-0029",
+    "librispeech:7021-85628-0013",
+    "librispeech:908-31957-0004"
+   ],
+   "short_appends_per_seed": [
+    31,
+    30,
+    30
+   ],
+   "hypotheses_varying_across_seeds": [
+    "librispeech:908-31957-0004",
+    "librispeech:2961-960-0013",
+    "librispeech:4970-29093-0004",
+    "librispeech:4992-23283-0004"
+   ],
+   "varying_without_fallback": [],
+   "wer_vs_baseline": {
+    "diff": 0.06495517522412388,
+    "ci_low": 0.03178439513774342,
+    "ci_high": 0.10216439546432901
+   },
+   "wer_vs_incumbent": {
+    "diff": 0.067400162999185,
+    "ci_low": 0.03491445830512384,
+    "ci_high": 0.10379994179022083
+   },
+   "per_seed": [
+    {
+     "utterances": 200,
+     "errors": 401,
+     "ref_words": 4090,
+     "wer": 0.0980440097799511,
+     "errors_quote_aware": 383,
+     "wer_quote_aware": 0.09364303178484108,
+     "wer_without_loops": 0.034802133033960146,
+     "loops": {
+      "librispeech:61-70970-0038": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:3729-6852-0045": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0000": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:4970-29095-0026": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:4077-13751-0006": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:7021-85628-0013": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0013": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:5639-40744-0022": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0005": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:1188-133604-0016": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:5683-32865-0012": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:6829-68771-0029": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:121-127105-0024": [
+       "repeat",
+       "runaway",
+       "appended"
+      ]
+     },
+     "short_appends": {
+      "librispeech:5639-40744-0004": "you",
+      "librispeech:3729-6852-0001": "you",
+      "librispeech:260-123288-0013": "man",
+      "librispeech:6829-68771-0011": "you",
+      "librispeech:6829-68771-0009": "you",
+      "librispeech:8463-294825-0006": "you",
+      "librispeech:2961-960-0017": "you",
+      "librispeech:8230-279154-0037": "you",
+      "librispeech:1284-134647-0001": "and",
+      "librispeech:2961-960-0011": "you",
+      "librispeech:7021-79740-0002": "you",
+      "librispeech:8463-294825-0003": "you",
+      "librispeech:8555-292519-0000": "you",
+      "librispeech:908-31957-0004": "you",
+      "librispeech:1221-135766-0010": "you",
+      "librispeech:6829-68771-0030": "you",
+      "librispeech:1320-122617-0028": "you",
+      "librispeech:2300-131720-0026": "incident",
+      "librispeech:4507-16021-0021": "you",
+      "librispeech:2961-961-0010": "you",
+      "librispeech:1089-134686-0023": "you",
+      "librispeech:4970-29095-0018": "you",
+      "librispeech:1089-134691-0008": "peace",
+      "librispeech:1089-134686-0011": "responses",
+      "librispeech:5105-28240-0021": "you",
+      "librispeech:7127-75946-0002": "you",
+      "librispeech:3575-170457-0043": "you",
+      "librispeech:2300-131720-0001": "you",
+      "librispeech:4992-23283-0004": "example",
+      "librispeech:5639-40744-0041": "you",
+      "librispeech:8455-210777-0008": "you"
+     },
+     "high_wer_unflagged": {
+      "librispeech:121-121726-0005": 0.667,
+      "librispeech:7021-85628-0017": 0.4,
+      "librispeech:1089-134686-0001": 0.375,
+      "librispeech:8555-284449-0009": 0.333,
+      "librispeech:1580-141084-0005": 0.333,
+      "librispeech:5683-32865-0014": 0.286,
+      "librispeech:5142-33396-0035": 0.333,
+      "librispeech:5683-32865-0001": 0.4
+     },
+     "hypotheses_with_digits": 1,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.03783690462752077,
+     "seed": 0,
+     "fallback_utterances": 9,
+     "peak_process_vram_mib": 5664,
+     "foreign_gpu_peak_mib": 251,
+     "load_seconds": 1.43,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "edaa852ec7e145841d8ffdb056a99866b5f0a478"
+    },
+    {
+     "utterances": 200,
+     "errors": 383,
+     "ref_words": 4090,
+     "wer": 0.09364303178484108,
+     "errors_quote_aware": 365,
+     "wer_quote_aware": 0.08924205378973105,
+     "wer_without_loops": 0.03471634208298052,
+     "loops": {
+      "librispeech:61-70970-0038": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:3729-6852-0045": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0000": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:4970-29095-0026": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:4077-13751-0006": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:7021-85628-0013": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0013": [
+       "runaway",
+       "appended"
+      ],
+      "librispeech:5639-40744-0022": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0005": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:1188-133604-0016": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:4992-23283-0004": [
+       "runaway",
+       "appended"
+      ],
+      "librispeech:5683-32865-0012": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:6829-68771-0029": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:121-127105-0024": [
+       "repeat",
+       "runaway",
+       "appended"
+      ]
+     },
+     "short_appends": {
+      "librispeech:5639-40744-0004": "you",
+      "librispeech:3729-6852-0001": "you",
+      "librispeech:260-123288-0013": "man",
+      "librispeech:6829-68771-0011": "you",
+      "librispeech:6829-68771-0009": "you",
+      "librispeech:8463-294825-0006": "you",
+      "librispeech:2961-960-0017": "you",
+      "librispeech:8230-279154-0037": "you",
+      "librispeech:1284-134647-0001": "and",
+      "librispeech:2961-960-0011": "you",
+      "librispeech:7021-79740-0002": "you",
+      "librispeech:8463-294825-0003": "you",
+      "librispeech:8555-292519-0000": "you",
+      "librispeech:908-31957-0004": "you",
+      "librispeech:1221-135766-0010": "you",
+      "librispeech:6829-68771-0030": "you",
+      "librispeech:1320-122617-0028": "you",
+      "librispeech:2300-131720-0026": "incident",
+      "librispeech:4507-16021-0021": "you",
+      "librispeech:2961-961-0010": "you",
+      "librispeech:1089-134686-0023": "you",
+      "librispeech:4970-29095-0018": "you",
+      "librispeech:1089-134691-0008": "peace",
+      "librispeech:1089-134686-0011": "responses",
+      "librispeech:5105-28240-0021": "you",
+      "librispeech:7127-75946-0002": "you",
+      "librispeech:3575-170457-0043": "you",
+      "librispeech:2300-131720-0001": "you",
+      "librispeech:5639-40744-0041": "you",
+      "librispeech:8455-210777-0008": "you"
+     },
+     "high_wer_unflagged": {
+      "librispeech:121-121726-0005": 0.667,
+      "librispeech:7021-85628-0017": 0.4,
+      "librispeech:1089-134686-0001": 0.375,
+      "librispeech:8555-284449-0009": 0.333,
+      "librispeech:1580-141084-0005": 0.333,
+      "librispeech:5683-32865-0014": 0.286,
+      "librispeech:5142-33396-0035": 0.333,
+      "librispeech:5683-32865-0001": 0.4
+     },
+     "hypotheses_with_digits": 1,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.0387000577693079,
+     "seed": 1,
+     "fallback_utterances": 9,
+     "peak_process_vram_mib": 5664,
+     "foreign_gpu_peak_mib": 1276,
+     "load_seconds": 1.46,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "edaa852ec7e145841d8ffdb056a99866b5f0a478"
+    },
+    {
+     "utterances": 200,
+     "errors": 430,
+     "ref_words": 4090,
+     "wer": 0.10513447432762836,
+     "errors_quote_aware": 412,
+     "wer_quote_aware": 0.10073349633251834,
+     "wer_without_loops": 0.035012809564474806,
+     "loops": {
+      "librispeech:61-70970-0038": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:3729-6852-0045": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0000": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:4970-29095-0026": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:4077-13751-0006": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:7021-85628-0013": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:908-31957-0004": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0013": [
+       "runaway",
+       "appended"
+      ],
+      "librispeech:5639-40744-0022": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:2961-960-0005": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:1188-133604-0016": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:4970-29093-0004": [
+       "appended"
+      ],
+      "librispeech:5683-32865-0012": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:6829-68771-0029": [
+       "repeat",
+       "runaway",
+       "appended"
+      ],
+      "librispeech:121-127105-0024": [
+       "repeat",
+       "runaway",
+       "appended"
+      ]
+     },
+     "short_appends": {
+      "librispeech:5639-40744-0004": "you",
+      "librispeech:3729-6852-0001": "you",
+      "librispeech:260-123288-0013": "man",
+      "librispeech:6829-68771-0011": "you",
+      "librispeech:6829-68771-0009": "you",
+      "librispeech:8463-294825-0006": "you",
+      "librispeech:2961-960-0017": "you",
+      "librispeech:8230-279154-0037": "you",
+      "librispeech:1284-134647-0001": "and",
+      "librispeech:2961-960-0011": "you",
+      "librispeech:7021-79740-0002": "you",
+      "librispeech:8463-294825-0003": "you",
+      "librispeech:8555-292519-0000": "you",
+      "librispeech:1221-135766-0010": "you",
+      "librispeech:6829-68771-0030": "you",
+      "librispeech:1320-122617-0028": "you",
+      "librispeech:2300-131720-0026": "incident",
+      "librispeech:4507-16021-0021": "you",
+      "librispeech:2961-961-0010": "you",
+      "librispeech:1089-134686-0023": "you",
+      "librispeech:4970-29095-0018": "you",
+      "librispeech:1089-134691-0008": "peace",
+      "librispeech:1089-134686-0011": "responses",
+      "librispeech:5105-28240-0021": "you",
+      "librispeech:7127-75946-0002": "you",
+      "librispeech:3575-170457-0043": "you",
+      "librispeech:2300-131720-0001": "you",
+      "librispeech:4992-23283-0004": "example",
+      "librispeech:5639-40744-0041": "you",
+      "librispeech:8455-210777-0008": "you"
+     },
+     "high_wer_unflagged": {
+      "librispeech:121-121726-0005": 0.667,
+      "librispeech:7021-85628-0017": 0.4,
+      "librispeech:1089-134686-0001": 0.375,
+      "librispeech:8555-284449-0009": 0.333,
+      "librispeech:1580-141084-0005": 0.333,
+      "librispeech:5683-32865-0014": 0.286,
+      "librispeech:5142-33396-0035": 0.333,
+      "librispeech:5683-32865-0001": 0.4
+     },
+     "hypotheses_with_digits": 1,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.03698444212776977,
+     "seed": 2,
+     "fallback_utterances": 10,
+     "peak_process_vram_mib": 5664,
+     "foreign_gpu_peak_mib": 5370,
+     "load_seconds": 1.41,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "edaa852ec7e145841d8ffdb056a99866b5f0a478"
+    }
+   ]
+  },
+  "large-v3-cuda-float16-cpt0-hstnone": {
+   "model": "large-v3",
+   "condition_on_previous_text": false,
+   "hallucination_silence_threshold": null,
+   "complete_seeds": [
+    0,
+    1,
+    2
+   ],
+   "incomplete_seeds": [],
+   "meets_bar": false,
+   "meets_bar_quote_aware": false,
+   "wer_mean": 0.04058679706601467,
+   "wer_min": 0.04058679706601467,
+   "wer_max": 0.04058679706601467,
+   "loops_per_seed": [
+    10,
+    10,
+    10
+   ],
+   "looping_utterances": [
+    "librispeech:121-127105-0024",
+    "librispeech:1320-122617-0028",
+    "librispeech:2300-131720-0001",
+    "librispeech:3575-170457-0043",
+    "librispeech:4970-29093-0004",
+    "librispeech:4970-29095-0018",
+    "librispeech:5639-40744-0041",
+    "librispeech:5683-32865-0012",
+    "librispeech:6829-68771-0011",
+    "librispeech:6829-68771-0030"
+   ],
+   "short_appends_per_seed": [
+    27,
+    27,
+    27
+   ],
+   "hypotheses_varying_across_seeds": [],
+   "varying_without_fallback": [],
+   "wer_vs_baseline": {
+    "diff": 0.006601466992665036,
+    "ci_low": -0.00294054585474539,
+    "ci_high": 0.015347428478559712
+   },
+   "wer_vs_incumbent": {
+    "diff": 0.009046454767726161,
+    "ci_low": 0.0018748790906571722,
+    "ci_high": 0.016268298142544848
+   },
+   "per_seed": [
+    {
+     "utterances": 200,
+     "errors": 166,
+     "ref_words": 4090,
+     "wer": 0.04058679706601467,
+     "errors_quote_aware": 148,
+     "wer_quote_aware": 0.036185819070904644,
+     "wer_without_loops": 0.03306451612903226,
+     "loops": {
+      "librispeech:6829-68771-0011": [
+       "appended"
+      ],
+      "librispeech:6829-68771-0030": [
+       "appended"
+      ],
+      "librispeech:1320-122617-0028": [
+       "appended"
+      ],
+      "librispeech:4970-29093-0004": [
+       "appended"
+      ],
+      "librispeech:4970-29095-0018": [
+       "appended"
+      ],
+      "librispeech:3575-170457-0043": [
+       "appended"
+      ],
+      "librispeech:2300-131720-0001": [
+       "appended"
+      ],
+      "librispeech:5639-40744-0041": [
+       "appended"
+      ],
+      "librispeech:5683-32865-0012": [
+       "appended"
+      ],
+      "librispeech:121-127105-0024": [
+       "appended"
+      ]
+     },
+     "short_appends": {
+      "librispeech:61-70970-0038": "interest",
+      "librispeech:5639-40744-0004": "amen",
+      "librispeech:3729-6852-0045": "day",
+      "librispeech:3729-6852-0001": "insect",
+      "librispeech:260-123288-0013": "in",
+      "librispeech:4970-29095-0026": "leafs",
+      "librispeech:8463-294825-0006": "way",
+      "librispeech:2961-960-0017": "you",
+      "librispeech:8230-279154-0037": "moment",
+      "librispeech:1284-134647-0001": "religion",
+      "librispeech:2961-960-0011": "number",
+      "librispeech:7021-79740-0002": "dolls",
+      "librispeech:8555-292519-0000": "boom",
+      "librispeech:4077-13751-0006": "established",
+      "librispeech:7021-85628-0013": "condition",
+      "librispeech:2961-960-0013": "wave",
+      "librispeech:2961-960-0005": "thought",
+      "librispeech:1221-135766-0010": "child",
+      "librispeech:2300-131720-0026": "of it",
+      "librispeech:4507-16021-0021": "slang",
+      "librispeech:2961-961-0010": "samples",
+      "librispeech:1188-133604-0016": "pictures",
+      "librispeech:1089-134686-0023": "own",
+      "librispeech:1089-134691-0008": "peace",
+      "librispeech:1089-134686-0011": "responses",
+      "librispeech:5105-28240-0021": "difficult",
+      "librispeech:7127-75946-0002": "cheers"
+     },
+     "high_wer_unflagged": {
+      "librispeech:121-121726-0005": 0.667,
+      "librispeech:7021-85628-0017": 0.4,
+      "librispeech:1089-134686-0001": 0.375,
+      "librispeech:8555-284449-0009": 0.333,
+      "librispeech:1580-141084-0005": 0.333,
+      "librispeech:5683-32865-0014": 0.286,
+      "librispeech:5142-33396-0035": 0.333,
+      "librispeech:5683-32865-0001": 0.4
+     },
+     "hypotheses_with_digits": 1,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.03323362040916607,
+     "seed": 0,
+     "fallback_utterances": 0,
+     "peak_process_vram_mib": 4576,
+     "foreign_gpu_peak_mib": 239,
+     "load_seconds": 1.52,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "edaa852ec7e145841d8ffdb056a99866b5f0a478"
+    },
+    {
+     "utterances": 200,
+     "errors": 166,
+     "ref_words": 4090,
+     "wer": 0.04058679706601467,
+     "errors_quote_aware": 148,
+     "wer_quote_aware": 0.036185819070904644,
+     "wer_without_loops": 0.03306451612903226,
+     "loops": {
+      "librispeech:6829-68771-0011": [
+       "appended"
+      ],
+      "librispeech:6829-68771-0030": [
+       "appended"
+      ],
+      "librispeech:1320-122617-0028": [
+       "appended"
+      ],
+      "librispeech:4970-29093-0004": [
+       "appended"
+      ],
+      "librispeech:4970-29095-0018": [
+       "appended"
+      ],
+      "librispeech:3575-170457-0043": [
+       "appended"
+      ],
+      "librispeech:2300-131720-0001": [
+       "appended"
+      ],
+      "librispeech:5639-40744-0041": [
+       "appended"
+      ],
+      "librispeech:5683-32865-0012": [
+       "appended"
+      ],
+      "librispeech:121-127105-0024": [
+       "appended"
+      ]
+     },
+     "short_appends": {
+      "librispeech:61-70970-0038": "interest",
+      "librispeech:5639-40744-0004": "amen",
+      "librispeech:3729-6852-0045": "day",
+      "librispeech:3729-6852-0001": "insect",
+      "librispeech:260-123288-0013": "in",
+      "librispeech:4970-29095-0026": "leafs",
+      "librispeech:8463-294825-0006": "way",
+      "librispeech:2961-960-0017": "you",
+      "librispeech:8230-279154-0037": "moment",
+      "librispeech:1284-134647-0001": "religion",
+      "librispeech:2961-960-0011": "number",
+      "librispeech:7021-79740-0002": "dolls",
+      "librispeech:8555-292519-0000": "boom",
+      "librispeech:4077-13751-0006": "established",
+      "librispeech:7021-85628-0013": "condition",
+      "librispeech:2961-960-0013": "wave",
+      "librispeech:2961-960-0005": "thought",
+      "librispeech:1221-135766-0010": "child",
+      "librispeech:2300-131720-0026": "of it",
+      "librispeech:4507-16021-0021": "slang",
+      "librispeech:2961-961-0010": "samples",
+      "librispeech:1188-133604-0016": "pictures",
+      "librispeech:1089-134686-0023": "own",
+      "librispeech:1089-134691-0008": "peace",
+      "librispeech:1089-134686-0011": "responses",
+      "librispeech:5105-28240-0021": "difficult",
+      "librispeech:7127-75946-0002": "cheers"
+     },
+     "high_wer_unflagged": {
+      "librispeech:121-121726-0005": 0.667,
+      "librispeech:7021-85628-0017": 0.4,
+      "librispeech:1089-134686-0001": 0.375,
+      "librispeech:8555-284449-0009": 0.333,
+      "librispeech:1580-141084-0005": 0.333,
+      "librispeech:5683-32865-0014": 0.286,
+      "librispeech:5142-33396-0035": 0.333,
+      "librispeech:5683-32865-0001": 0.4
+     },
+     "hypotheses_with_digits": 1,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.03237484976659871,
+     "seed": 1,
+     "fallback_utterances": 0,
+     "peak_process_vram_mib": 4512,
+     "foreign_gpu_peak_mib": 369,
+     "load_seconds": 1.78,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "edaa852ec7e145841d8ffdb056a99866b5f0a478"
+    },
+    {
+     "utterances": 200,
+     "errors": 166,
+     "ref_words": 4090,
+     "wer": 0.04058679706601467,
+     "errors_quote_aware": 148,
+     "wer_quote_aware": 0.036185819070904644,
+     "wer_without_loops": 0.03306451612903226,
+     "loops": {
+      "librispeech:6829-68771-0011": [
+       "appended"
+      ],
+      "librispeech:6829-68771-0030": [
+       "appended"
+      ],
+      "librispeech:1320-122617-0028": [
+       "appended"
+      ],
+      "librispeech:4970-29093-0004": [
+       "appended"
+      ],
+      "librispeech:4970-29095-0018": [
+       "appended"
+      ],
+      "librispeech:3575-170457-0043": [
+       "appended"
+      ],
+      "librispeech:2300-131720-0001": [
+       "appended"
+      ],
+      "librispeech:5639-40744-0041": [
+       "appended"
+      ],
+      "librispeech:5683-32865-0012": [
+       "appended"
+      ],
+      "librispeech:121-127105-0024": [
+       "appended"
+      ]
+     },
+     "short_appends": {
+      "librispeech:61-70970-0038": "interest",
+      "librispeech:5639-40744-0004": "amen",
+      "librispeech:3729-6852-0045": "day",
+      "librispeech:3729-6852-0001": "insect",
+      "librispeech:260-123288-0013": "in",
+      "librispeech:4970-29095-0026": "leafs",
+      "librispeech:8463-294825-0006": "way",
+      "librispeech:2961-960-0017": "you",
+      "librispeech:8230-279154-0037": "moment",
+      "librispeech:1284-134647-0001": "religion",
+      "librispeech:2961-960-0011": "number",
+      "librispeech:7021-79740-0002": "dolls",
+      "librispeech:8555-292519-0000": "boom",
+      "librispeech:4077-13751-0006": "established",
+      "librispeech:7021-85628-0013": "condition",
+      "librispeech:2961-960-0013": "wave",
+      "librispeech:2961-960-0005": "thought",
+      "librispeech:1221-135766-0010": "child",
+      "librispeech:2300-131720-0026": "of it",
+      "librispeech:4507-16021-0021": "slang",
+      "librispeech:2961-961-0010": "samples",
+      "librispeech:1188-133604-0016": "pictures",
+      "librispeech:1089-134686-0023": "own",
+      "librispeech:1089-134691-0008": "peace",
+      "librispeech:1089-134686-0011": "responses",
+      "librispeech:5105-28240-0021": "difficult",
+      "librispeech:7127-75946-0002": "cheers"
+     },
+     "high_wer_unflagged": {
+      "librispeech:121-121726-0005": 0.667,
+      "librispeech:7021-85628-0017": 0.4,
+      "librispeech:1089-134686-0001": 0.375,
+      "librispeech:8555-284449-0009": 0.333,
+      "librispeech:1580-141084-0005": 0.333,
+      "librispeech:5683-32865-0014": 0.286,
+      "librispeech:5142-33396-0035": 0.333,
+      "librispeech:5683-32865-0001": 0.4
+     },
+     "hypotheses_with_digits": 1,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.03395679918193348,
+     "seed": 2,
+     "fallback_utterances": 0,
+     "peak_process_vram_mib": 4576,
+     "foreign_gpu_peak_mib": 6692,
+     "load_seconds": 1.44,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "edaa852ec7e145841d8ffdb056a99866b5f0a478"
+    }
+   ]
+  },
+  "large-v3-cuda-float16-cpt0-hst2": {
+   "model": "large-v3",
+   "condition_on_previous_text": false,
+   "hallucination_silence_threshold": 2.0,
+   "complete_seeds": [
+    0,
+    1,
+    2
+   ],
+   "incomplete_seeds": [],
+   "meets_bar": false,
+   "meets_bar_quote_aware": false,
+   "wer_mean": 0.04058679706601467,
+   "wer_min": 0.04058679706601467,
+   "wer_max": 0.04058679706601467,
+   "loops_per_seed": [
+    10,
+    10,
+    10
+   ],
+   "looping_utterances": [
+    "librispeech:121-127105-0024",
+    "librispeech:1320-122617-0028",
+    "librispeech:2300-131720-0001",
+    "librispeech:3575-170457-0043",
+    "librispeech:4970-29093-0004",
+    "librispeech:4970-29095-0018",
+    "librispeech:5639-40744-0041",
+    "librispeech:5683-32865-0012",
+    "librispeech:6829-68771-0011",
+    "librispeech:6829-68771-0030"
+   ],
+   "short_appends_per_seed": [
+    27,
+    27,
+    27
+   ],
+   "hypotheses_varying_across_seeds": [],
+   "varying_without_fallback": [],
+   "wer_vs_baseline": {
+    "diff": 0.006601466992665036,
+    "ci_low": -0.00294054585474539,
+    "ci_high": 0.015347428478559712
+   },
+   "wer_vs_incumbent": {
+    "diff": 0.009046454767726161,
+    "ci_low": 0.0018748790906571722,
+    "ci_high": 0.016268298142544848
+   },
+   "per_seed": [
+    {
+     "utterances": 200,
+     "errors": 166,
+     "ref_words": 4090,
+     "wer": 0.04058679706601467,
+     "errors_quote_aware": 148,
+     "wer_quote_aware": 0.036185819070904644,
+     "wer_without_loops": 0.03306451612903226,
+     "loops": {
+      "librispeech:6829-68771-0011": [
+       "appended"
+      ],
+      "librispeech:6829-68771-0030": [
+       "appended"
+      ],
+      "librispeech:1320-122617-0028": [
+       "appended"
+      ],
+      "librispeech:4970-29093-0004": [
+       "appended"
+      ],
+      "librispeech:4970-29095-0018": [
+       "appended"
+      ],
+      "librispeech:3575-170457-0043": [
+       "appended"
+      ],
+      "librispeech:2300-131720-0001": [
+       "appended"
+      ],
+      "librispeech:5639-40744-0041": [
+       "appended"
+      ],
+      "librispeech:5683-32865-0012": [
+       "appended"
+      ],
+      "librispeech:121-127105-0024": [
+       "appended"
+      ]
+     },
+     "short_appends": {
+      "librispeech:61-70970-0038": "interest",
+      "librispeech:5639-40744-0004": "amen",
+      "librispeech:3729-6852-0045": "day",
+      "librispeech:3729-6852-0001": "insect",
+      "librispeech:260-123288-0013": "in",
+      "librispeech:4970-29095-0026": "leafs",
+      "librispeech:8463-294825-0006": "way",
+      "librispeech:2961-960-0017": "you",
+      "librispeech:8230-279154-0037": "moment",
+      "librispeech:1284-134647-0001": "religion",
+      "librispeech:2961-960-0011": "number",
+      "librispeech:7021-79740-0002": "dolls",
+      "librispeech:8555-292519-0000": "boom",
+      "librispeech:4077-13751-0006": "established",
+      "librispeech:7021-85628-0013": "condition",
+      "librispeech:2961-960-0013": "wave",
+      "librispeech:2961-960-0005": "thought",
+      "librispeech:1221-135766-0010": "child",
+      "librispeech:2300-131720-0026": "of it",
+      "librispeech:4507-16021-0021": "slang",
+      "librispeech:2961-961-0010": "samples",
+      "librispeech:1188-133604-0016": "pictures",
+      "librispeech:1089-134686-0023": "own",
+      "librispeech:1089-134691-0008": "peace",
+      "librispeech:1089-134686-0011": "responses",
+      "librispeech:5105-28240-0021": "difficult",
+      "librispeech:7127-75946-0002": "cheers"
+     },
+     "high_wer_unflagged": {
+      "librispeech:121-121726-0005": 0.667,
+      "librispeech:7021-85628-0017": 0.4,
+      "librispeech:1089-134686-0001": 0.375,
+      "librispeech:8555-284449-0009": 0.333,
+      "librispeech:1580-141084-0005": 0.333,
+      "librispeech:5683-32865-0014": 0.286,
+      "librispeech:5142-33396-0035": 0.333,
+      "librispeech:5683-32865-0001": 0.4
+     },
+     "hypotheses_with_digits": 1,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.031658908757694275,
+     "seed": 0,
+     "fallback_utterances": 0,
+     "peak_process_vram_mib": 4512,
+     "foreign_gpu_peak_mib": 252,
+     "load_seconds": 1.19,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "edaa852ec7e145841d8ffdb056a99866b5f0a478"
+    },
+    {
+     "utterances": 200,
+     "errors": 166,
+     "ref_words": 4090,
+     "wer": 0.04058679706601467,
+     "errors_quote_aware": 148,
+     "wer_quote_aware": 0.036185819070904644,
+     "wer_without_loops": 0.03306451612903226,
+     "loops": {
+      "librispeech:6829-68771-0011": [
+       "appended"
+      ],
+      "librispeech:6829-68771-0030": [
+       "appended"
+      ],
+      "librispeech:1320-122617-0028": [
+       "appended"
+      ],
+      "librispeech:4970-29093-0004": [
+       "appended"
+      ],
+      "librispeech:4970-29095-0018": [
+       "appended"
+      ],
+      "librispeech:3575-170457-0043": [
+       "appended"
+      ],
+      "librispeech:2300-131720-0001": [
+       "appended"
+      ],
+      "librispeech:5639-40744-0041": [
+       "appended"
+      ],
+      "librispeech:5683-32865-0012": [
+       "appended"
+      ],
+      "librispeech:121-127105-0024": [
+       "appended"
+      ]
+     },
+     "short_appends": {
+      "librispeech:61-70970-0038": "interest",
+      "librispeech:5639-40744-0004": "amen",
+      "librispeech:3729-6852-0045": "day",
+      "librispeech:3729-6852-0001": "insect",
+      "librispeech:260-123288-0013": "in",
+      "librispeech:4970-29095-0026": "leafs",
+      "librispeech:8463-294825-0006": "way",
+      "librispeech:2961-960-0017": "you",
+      "librispeech:8230-279154-0037": "moment",
+      "librispeech:1284-134647-0001": "religion",
+      "librispeech:2961-960-0011": "number",
+      "librispeech:7021-79740-0002": "dolls",
+      "librispeech:8555-292519-0000": "boom",
+      "librispeech:4077-13751-0006": "established",
+      "librispeech:7021-85628-0013": "condition",
+      "librispeech:2961-960-0013": "wave",
+      "librispeech:2961-960-0005": "thought",
+      "librispeech:1221-135766-0010": "child",
+      "librispeech:2300-131720-0026": "of it",
+      "librispeech:4507-16021-0021": "slang",
+      "librispeech:2961-961-0010": "samples",
+      "librispeech:1188-133604-0016": "pictures",
+      "librispeech:1089-134686-0023": "own",
+      "librispeech:1089-134691-0008": "peace",
+      "librispeech:1089-134686-0011": "responses",
+      "librispeech:5105-28240-0021": "difficult",
+      "librispeech:7127-75946-0002": "cheers"
+     },
+     "high_wer_unflagged": {
+      "librispeech:121-121726-0005": 0.667,
+      "librispeech:7021-85628-0017": 0.4,
+      "librispeech:1089-134686-0001": 0.375,
+      "librispeech:8555-284449-0009": 0.333,
+      "librispeech:1580-141084-0005": 0.333,
+      "librispeech:5683-32865-0014": 0.286,
+      "librispeech:5142-33396-0035": 0.333,
+      "librispeech:5683-32865-0001": 0.4
+     },
+     "hypotheses_with_digits": 1,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.03260997748989037,
+     "seed": 1,
+     "fallback_utterances": 0,
+     "peak_process_vram_mib": 4544,
+     "foreign_gpu_peak_mib": 1304,
+     "load_seconds": 1.73,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "edaa852ec7e145841d8ffdb056a99866b5f0a478"
+    },
+    {
+     "utterances": 200,
+     "errors": 166,
+     "ref_words": 4090,
+     "wer": 0.04058679706601467,
+     "errors_quote_aware": 148,
+     "wer_quote_aware": 0.036185819070904644,
+     "wer_without_loops": 0.03306451612903226,
+     "loops": {
+      "librispeech:6829-68771-0011": [
+       "appended"
+      ],
+      "librispeech:6829-68771-0030": [
+       "appended"
+      ],
+      "librispeech:1320-122617-0028": [
+       "appended"
+      ],
+      "librispeech:4970-29093-0004": [
+       "appended"
+      ],
+      "librispeech:4970-29095-0018": [
+       "appended"
+      ],
+      "librispeech:3575-170457-0043": [
+       "appended"
+      ],
+      "librispeech:2300-131720-0001": [
+       "appended"
+      ],
+      "librispeech:5639-40744-0041": [
+       "appended"
+      ],
+      "librispeech:5683-32865-0012": [
+       "appended"
+      ],
+      "librispeech:121-127105-0024": [
+       "appended"
+      ]
+     },
+     "short_appends": {
+      "librispeech:61-70970-0038": "interest",
+      "librispeech:5639-40744-0004": "amen",
+      "librispeech:3729-6852-0045": "day",
+      "librispeech:3729-6852-0001": "insect",
+      "librispeech:260-123288-0013": "in",
+      "librispeech:4970-29095-0026": "leafs",
+      "librispeech:8463-294825-0006": "way",
+      "librispeech:2961-960-0017": "you",
+      "librispeech:8230-279154-0037": "moment",
+      "librispeech:1284-134647-0001": "religion",
+      "librispeech:2961-960-0011": "number",
+      "librispeech:7021-79740-0002": "dolls",
+      "librispeech:8555-292519-0000": "boom",
+      "librispeech:4077-13751-0006": "established",
+      "librispeech:7021-85628-0013": "condition",
+      "librispeech:2961-960-0013": "wave",
+      "librispeech:2961-960-0005": "thought",
+      "librispeech:1221-135766-0010": "child",
+      "librispeech:2300-131720-0026": "of it",
+      "librispeech:4507-16021-0021": "slang",
+      "librispeech:2961-961-0010": "samples",
+      "librispeech:1188-133604-0016": "pictures",
+      "librispeech:1089-134686-0023": "own",
+      "librispeech:1089-134691-0008": "peace",
+      "librispeech:1089-134686-0011": "responses",
+      "librispeech:5105-28240-0021": "difficult",
+      "librispeech:7127-75946-0002": "cheers"
+     },
+     "high_wer_unflagged": {
+      "librispeech:121-121726-0005": 0.667,
+      "librispeech:7021-85628-0017": 0.4,
+      "librispeech:1089-134686-0001": 0.375,
+      "librispeech:8555-284449-0009": 0.333,
+      "librispeech:1580-141084-0005": 0.333,
+      "librispeech:5683-32865-0014": 0.286,
+      "librispeech:5142-33396-0035": 0.333,
+      "librispeech:5683-32865-0001": 0.4
+     },
+     "hypotheses_with_digits": 1,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.032633350819062545,
+     "seed": 2,
+     "fallback_utterances": 0,
+     "peak_process_vram_mib": 4576,
+     "foreign_gpu_peak_mib": 240,
+     "load_seconds": 2.08,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "edaa852ec7e145841d8ffdb056a99866b5f0a478"
+    }
+   ]
+  },
+  "large-v3-turbo-cuda-float16-cpt1-hstnone": {
+   "model": "large-v3-turbo",
+   "condition_on_previous_text": true,
+   "hallucination_silence_threshold": null,
+   "complete_seeds": [
+    0,
+    1,
+    2
+   ],
+   "incomplete_seeds": [],
+   "meets_bar": true,
+   "meets_bar_quote_aware": true,
+   "wer_mean": 0.021026894865525673,
+   "wer_min": 0.021026894865525673,
+   "wer_max": 0.021026894865525673,
+   "loops_per_seed": [
+    0,
+    0,
+    0
+   ],
+   "looping_utterances": [],
+   "short_appends_per_seed": [
+    2,
+    2,
+    2
+   ],
+   "hypotheses_varying_across_seeds": [],
+   "varying_without_fallback": [],
+   "wer_vs_baseline": {
+    "diff": -0.01295843520782396,
+    "ci_low": -0.020392185424789,
+    "ci_high": -0.0065162942345268395
+   },
+   "wer_vs_incumbent": {
+    "diff": -0.010513447432762836,
+    "ci_low": -0.015625,
+    "ci_high": -0.005574075244354568
+   },
+   "per_seed": [
+    {
+     "utterances": 200,
+     "errors": 86,
+     "ref_words": 4090,
+     "wer": 0.021026894865525673,
+     "errors_quote_aware": 81,
+     "wer_quote_aware": 0.01980440097799511,
+     "wer_without_loops": 0.021026894865525673,
+     "loops": {},
+     "short_appends": {
+      "librispeech:2961-960-0000": "you",
+      "librispeech:61-70968-0054": "vichay"
+     },
+     "high_wer_unflagged": {
+      "librispeech:8463-294825-0018": 0.333,
+      "librispeech:1089-134686-0001": 0.25
+     },
+     "hypotheses_with_digits": 2,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.01516006082377705,
+     "seed": 0,
+     "fallback_utterances": 1,
+     "peak_process_vram_mib": 2720,
+     "foreign_gpu_peak_mib": 222,
+     "load_seconds": 7.29,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+    },
+    {
+     "utterances": 200,
+     "errors": 86,
+     "ref_words": 4090,
+     "wer": 0.021026894865525673,
+     "errors_quote_aware": 81,
+     "wer_quote_aware": 0.01980440097799511,
+     "wer_without_loops": 0.021026894865525673,
+     "loops": {},
+     "short_appends": {
+      "librispeech:2961-960-0000": "you",
+      "librispeech:61-70968-0054": "vichay"
+     },
+     "high_wer_unflagged": {
+      "librispeech:8463-294825-0018": 0.333,
+      "librispeech:1089-134686-0001": 0.25
+     },
+     "hypotheses_with_digits": 2,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.014716233175519094,
+     "seed": 1,
+     "fallback_utterances": 1,
+     "peak_process_vram_mib": 2720,
+     "foreign_gpu_peak_mib": 4592,
+     "load_seconds": 1.01,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+    },
+    {
+     "utterances": 200,
+     "errors": 86,
+     "ref_words": 4090,
+     "wer": 0.021026894865525673,
+     "errors_quote_aware": 81,
+     "wer_quote_aware": 0.01980440097799511,
+     "wer_without_loops": 0.021026894865525673,
+     "loops": {},
+     "short_appends": {
+      "librispeech:2961-960-0000": "you",
+      "librispeech:61-70968-0054": "vichay"
+     },
+     "high_wer_unflagged": {
+      "librispeech:8463-294825-0018": 0.333,
+      "librispeech:1089-134686-0001": 0.25
+     },
+     "hypotheses_with_digits": 2,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.01561039581936135,
+     "seed": 2,
+     "fallback_utterances": 1,
+     "peak_process_vram_mib": 2688,
+     "foreign_gpu_peak_mib": 237,
+     "load_seconds": 1.22,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+    }
+   ]
+  },
+  "large-v3-turbo-cuda-float16-cpt1-hst2": {
+   "model": "large-v3-turbo",
+   "condition_on_previous_text": true,
+   "hallucination_silence_threshold": 2.0,
+   "complete_seeds": [
+    0,
+    1,
+    2
+   ],
+   "incomplete_seeds": [],
+   "meets_bar": true,
+   "meets_bar_quote_aware": true,
+   "wer_mean": 0.021026894865525673,
+   "wer_min": 0.021026894865525673,
+   "wer_max": 0.021026894865525673,
+   "loops_per_seed": [
+    0,
+    0,
+    0
+   ],
+   "looping_utterances": [],
+   "short_appends_per_seed": [
+    2,
+    2,
+    2
+   ],
+   "hypotheses_varying_across_seeds": [],
+   "varying_without_fallback": [],
+   "wer_vs_baseline": {
+    "diff": -0.01295843520782396,
+    "ci_low": -0.020392185424789,
+    "ci_high": -0.0065162942345268395
+   },
+   "wer_vs_incumbent": {
+    "diff": -0.010513447432762836,
+    "ci_low": -0.015625,
+    "ci_high": -0.005574075244354568
+   },
+   "per_seed": [
+    {
+     "utterances": 200,
+     "errors": 86,
+     "ref_words": 4090,
+     "wer": 0.021026894865525673,
+     "errors_quote_aware": 81,
+     "wer_quote_aware": 0.01980440097799511,
+     "wer_without_loops": 0.021026894865525673,
+     "loops": {},
+     "short_appends": {
+      "librispeech:2961-960-0000": "you",
+      "librispeech:61-70968-0054": "vichay"
+     },
+     "high_wer_unflagged": {
+      "librispeech:8463-294825-0018": 0.333,
+      "librispeech:1089-134686-0001": 0.25
+     },
+     "hypotheses_with_digits": 2,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.016873618018711945,
+     "seed": 0,
+     "fallback_utterances": 1,
+     "peak_process_vram_mib": 2720,
+     "foreign_gpu_peak_mib": 224,
+     "load_seconds": 1.36,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+    },
+    {
+     "utterances": 200,
+     "errors": 86,
+     "ref_words": 4090,
+     "wer": 0.021026894865525673,
+     "errors_quote_aware": 81,
+     "wer_quote_aware": 0.01980440097799511,
+     "wer_without_loops": 0.021026894865525673,
+     "loops": {},
+     "short_appends": {
+      "librispeech:2961-960-0000": "you",
+      "librispeech:61-70968-0054": "vichay"
+     },
+     "high_wer_unflagged": {
+      "librispeech:8463-294825-0018": 0.333,
+      "librispeech:1089-134686-0001": 0.25
+     },
+     "hypotheses_with_digits": 2,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.014998705170685064,
+     "seed": 1,
+     "fallback_utterances": 1,
+     "peak_process_vram_mib": 2720,
+     "foreign_gpu_peak_mib": 5172,
+     "load_seconds": 0.92,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+    },
+    {
+     "utterances": 200,
+     "errors": 86,
+     "ref_words": 4090,
+     "wer": 0.021026894865525673,
+     "errors_quote_aware": 81,
+     "wer_quote_aware": 0.01980440097799511,
+     "wer_without_loops": 0.021026894865525673,
+     "loops": {},
+     "short_appends": {
+      "librispeech:2961-960-0000": "you",
+      "librispeech:61-70968-0054": "vichay"
+     },
+     "high_wer_unflagged": {
+      "librispeech:8463-294825-0018": 0.333,
+      "librispeech:1089-134686-0001": 0.25
+     },
+     "hypotheses_with_digits": 2,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.01523363368946673,
+     "seed": 2,
+     "fallback_utterances": 1,
+     "peak_process_vram_mib": 2720,
+     "foreign_gpu_peak_mib": 260,
+     "load_seconds": 1.04,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+    }
+   ]
+  },
+  "large-v3-turbo-cuda-float16-cpt0-hstnone": {
+   "model": "large-v3-turbo",
+   "condition_on_previous_text": false,
+   "hallucination_silence_threshold": null,
+   "complete_seeds": [
+    0,
+    1,
+    2
+   ],
+   "incomplete_seeds": [],
+   "meets_bar": false,
+   "meets_bar_quote_aware": false,
+   "wer_mean": 0.02143439282803586,
+   "wer_min": 0.021026894865525673,
+   "wer_max": 0.022249388753056234,
+   "loops_per_seed": [
+    0,
+    0,
+    1
+   ],
+   "looping_utterances": [
+    "librispeech:2961-960-0000"
+   ],
+   "short_appends_per_seed": [
+    2,
+    2,
+    1
+   ],
+   "hypotheses_varying_across_seeds": [
+    "librispeech:2961-960-0000"
+   ],
+   "varying_without_fallback": [],
+   "wer_vs_baseline": {
+    "diff": -0.012550937245313776,
+    "ci_low": -0.020135631168612035,
+    "ci_high": -0.006017473274451367
+   },
+   "wer_vs_incumbent": {
+    "diff": -0.01010594947025265,
+    "ci_low": -0.01537337871122836,
+    "ci_high": -0.00514025332097622
+   },
+   "per_seed": [
+    {
+     "utterances": 200,
+     "errors": 86,
+     "ref_words": 4090,
+     "wer": 0.021026894865525673,
+     "errors_quote_aware": 81,
+     "wer_quote_aware": 0.01980440097799511,
+     "wer_without_loops": 0.021026894865525673,
+     "loops": {},
+     "short_appends": {
+      "librispeech:2961-960-0000": "yes",
+      "librispeech:61-70968-0054": "vichay"
+     },
+     "high_wer_unflagged": {
+      "librispeech:8463-294825-0018": 0.333,
+      "librispeech:1089-134686-0001": 0.25
+     },
+     "hypotheses_with_digits": 2,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.015605681312624917,
+     "seed": 0,
+     "fallback_utterances": 1,
+     "peak_process_vram_mib": 2688,
+     "foreign_gpu_peak_mib": 207,
+     "load_seconds": 1.21,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+    },
+    {
+     "utterances": 200,
+     "errors": 86,
+     "ref_words": 4090,
+     "wer": 0.021026894865525673,
+     "errors_quote_aware": 81,
+     "wer_quote_aware": 0.01980440097799511,
+     "wer_without_loops": 0.021026894865525673,
+     "loops": {},
+     "short_appends": {
+      "librispeech:2961-960-0000": "yes",
+      "librispeech:61-70968-0054": "vichay"
+     },
+     "high_wer_unflagged": {
+      "librispeech:8463-294825-0018": 0.333,
+      "librispeech:1089-134686-0001": 0.25
+     },
+     "hypotheses_with_digits": 2,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.015287219702654068,
+     "seed": 1,
+     "fallback_utterances": 1,
+     "peak_process_vram_mib": 2720,
+     "foreign_gpu_peak_mib": 6621,
+     "load_seconds": 1.07,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+    },
+    {
+     "utterances": 200,
+     "errors": 91,
+     "ref_words": 4090,
+     "wer": 0.022249388753056234,
+     "errors_quote_aware": 86,
+     "wer_quote_aware": 0.021026894865525673,
+     "wer_without_loops": 0.021044813072542707,
+     "loops": {
+      "librispeech:2961-960-0000": [
+       "appended"
+      ]
+     },
+     "short_appends": {
+      "librispeech:61-70968-0054": "vichay"
+     },
+     "high_wer_unflagged": {
+      "librispeech:8463-294825-0018": 0.333,
+      "librispeech:1089-134686-0001": 0.25
+     },
+     "hypotheses_with_digits": 2,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.015082570269390898,
+     "seed": 2,
+     "fallback_utterances": 1,
+     "peak_process_vram_mib": 2656,
+     "foreign_gpu_peak_mib": 243,
+     "load_seconds": 1.24,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+    }
+   ]
+  },
+  "large-v3-turbo-cuda-float16-cpt0-hst2": {
+   "model": "large-v3-turbo",
+   "condition_on_previous_text": false,
+   "hallucination_silence_threshold": 2.0,
+   "complete_seeds": [
+    0,
+    1,
+    2
+   ],
+   "incomplete_seeds": [],
+   "meets_bar": true,
+   "meets_bar_quote_aware": true,
+   "wer_mean": 0.020945395273023637,
+   "wer_min": 0.02078239608801956,
+   "wer_max": 0.021026894865525673,
+   "loops_per_seed": [
+    0,
+    0,
+    0
+   ],
+   "looping_utterances": [],
+   "short_appends_per_seed": [
+    2,
+    2,
+    1
+   ],
+   "hypotheses_varying_across_seeds": [
+    "librispeech:2961-960-0000"
+   ],
+   "varying_without_fallback": [],
+   "wer_vs_baseline": {
+    "diff": -0.013039934800326001,
+    "ci_low": -0.020455551455943338,
+    "ci_high": -0.006606306043218047
+   },
+   "wer_vs_incumbent": {
+    "diff": -0.010594947025264876,
+    "ci_low": -0.01564656751608906,
+    "ci_high": -0.005652240898086418
+   },
+   "per_seed": [
+    {
+     "utterances": 200,
+     "errors": 86,
+     "ref_words": 4090,
+     "wer": 0.021026894865525673,
+     "errors_quote_aware": 81,
+     "wer_quote_aware": 0.01980440097799511,
+     "wer_without_loops": 0.021026894865525673,
+     "loops": {},
+     "short_appends": {
+      "librispeech:2961-960-0000": "yes",
+      "librispeech:61-70968-0054": "vichay"
+     },
+     "high_wer_unflagged": {
+      "librispeech:8463-294825-0018": 0.333,
+      "librispeech:1089-134686-0001": 0.25
+     },
+     "hypotheses_with_digits": 2,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.015419159489770849,
+     "seed": 0,
+     "fallback_utterances": 1,
+     "peak_process_vram_mib": 2688,
+     "foreign_gpu_peak_mib": 1836,
+     "load_seconds": 1.22,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+    },
+    {
+     "utterances": 200,
+     "errors": 86,
+     "ref_words": 4090,
+     "wer": 0.021026894865525673,
+     "errors_quote_aware": 81,
+     "wer_quote_aware": 0.01980440097799511,
+     "wer_without_loops": 0.021026894865525673,
+     "loops": {},
+     "short_appends": {
+      "librispeech:2961-960-0000": "yes",
+      "librispeech:61-70968-0054": "vichay"
+     },
+     "high_wer_unflagged": {
+      "librispeech:8463-294825-0018": 0.333,
+      "librispeech:1089-134686-0001": 0.25
+     },
+     "hypotheses_with_digits": 2,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.015019621644234024,
+     "seed": 1,
+     "fallback_utterances": 1,
+     "peak_process_vram_mib": 2720,
+     "foreign_gpu_peak_mib": 230,
+     "load_seconds": 1.18,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+    },
+    {
+     "utterances": 200,
+     "errors": 85,
+     "ref_words": 4090,
+     "wer": 0.02078239608801956,
+     "errors_quote_aware": 80,
+     "wer_quote_aware": 0.019559902200488997,
+     "wer_without_loops": 0.02078239608801956,
+     "loops": {},
+     "short_appends": {
+      "librispeech:61-70968-0054": "vichay"
+     },
+     "high_wer_unflagged": {
+      "librispeech:8463-294825-0018": 0.333,
+      "librispeech:1089-134686-0001": 0.25
+     },
+     "hypotheses_with_digits": 2,
+     "timestamps_ok": true,
+     "rtf_after_first": 0.015238281794699831,
+     "seed": 2,
+     "fallback_utterances": 0,
+     "peak_process_vram_mib": 2720,
+     "foreign_gpu_peak_mib": 261,
+     "load_seconds": 1.08,
+     "git_sha": "ecacaea6ef8e25631df46cda16c283b3da4c3021",
+     "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+    }
+   ]
+  }
+ },
+ "checks": {
+  "production_decode_reproduces_v1": [
+   {
+    "seed": 0,
+    "loops": 13,
+    "temperature_0_utterances": 191,
+    "temperature_0_identical_to_v1": 190
+   },
+   {
+    "seed": 1,
+    "loops": 14,
+    "temperature_0_utterances": 191,
+    "temperature_0_identical_to_v1": 190
+   },
+   {
+    "seed": 2,
+    "loops": 15,
+    "temperature_0_utterances": 190,
+    "temperature_0_identical_to_v1": 190
+   }
+  ],
+  "production_decode_ok": true,
+  "hallucination_threshold_effect": [
+   {
+    "condition": "large-v3-cuda-float16-cpt1-hst2",
+    "vs": "large-v3-cuda-float16-cpt1-hstnone",
+    "seed": 0,
+    "differ": []
+   },
+   {
+    "condition": "large-v3-cuda-float16-cpt1-hst2",
+    "vs": "large-v3-cuda-float16-cpt1-hstnone",
+    "seed": 1,
+    "differ": []
+   },
+   {
+    "condition": "large-v3-cuda-float16-cpt1-hst2",
+    "vs": "large-v3-cuda-float16-cpt1-hstnone",
+    "seed": 2,
+    "differ": []
+   },
+   {
+    "condition": "large-v3-cuda-float16-cpt0-hst2",
+    "vs": "large-v3-cuda-float16-cpt0-hstnone",
+    "seed": 0,
+    "differ": []
+   },
+   {
+    "condition": "large-v3-cuda-float16-cpt0-hst2",
+    "vs": "large-v3-cuda-float16-cpt0-hstnone",
+    "seed": 1,
+    "differ": []
+   },
+   {
+    "condition": "large-v3-cuda-float16-cpt0-hst2",
+    "vs": "large-v3-cuda-float16-cpt0-hstnone",
+    "seed": 2,
+    "differ": []
+   },
+   {
+    "condition": "large-v3-turbo-cuda-float16-cpt1-hst2",
+    "vs": "large-v3-turbo-cuda-float16-cpt1-hstnone",
+    "seed": 0,
+    "differ": []
+   },
+   {
+    "condition": "large-v3-turbo-cuda-float16-cpt1-hst2",
+    "vs": "large-v3-turbo-cuda-float16-cpt1-hstnone",
+    "seed": 1,
+    "differ": []
+   },
+   {
+    "condition": "large-v3-turbo-cuda-float16-cpt1-hst2",
+    "vs": "large-v3-turbo-cuda-float16-cpt1-hstnone",
+    "seed": 2,
+    "differ": []
+   },
+   {
+    "condition": "large-v3-turbo-cuda-float16-cpt0-hst2",
+    "vs": "large-v3-turbo-cuda-float16-cpt0-hstnone",
+    "seed": 0,
+    "differ": []
+   },
+   {
+    "condition": "large-v3-turbo-cuda-float16-cpt0-hst2",
+    "vs": "large-v3-turbo-cuda-float16-cpt0-hstnone",
+    "seed": 1,
+    "differ": []
+   },
+   {
+    "condition": "large-v3-turbo-cuda-float16-cpt0-hst2",
+    "vs": "large-v3-turbo-cuda-float16-cpt0-hstnone",
+    "seed": 2,
+    "differ": [
+     "librispeech:2961-960-0000"
+    ]
+   }
+  ]
+ }
+}
