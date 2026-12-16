@@ -1143,6 +1143,26 @@ async def test_a_prune_stops_once_the_folder_it_walked_is_replaced(
         store.close()
 
 
+async def test_an_exclusion_that_became_a_symlink_loop_still_lets_a_walk_prune(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "notes"
+    paths = _notes(root, [10, 20])
+    store = MediaIndexStore(tmp_path / "index.db")
+    try:
+        indexer = _indexer(store)
+        layout = indexer.backend.layout_space_id(indexer.default_pool)
+        await indexer.index_folders([str(root)], excludes=["loop/inner"])
+        paths[0].unlink()
+        # The excluded folder's parent is now a link to itself: it resolves no further.
+        (root / "loop").symlink_to("loop")
+        res = await indexer.index_folders([str(root)], excludes=["loop/inner"])
+        assert res["pruned"] == 1
+        assert store.get_file_meta(str(paths[0].resolve()), layout) is None
+    finally:
+        store.close()
+
+
 async def test_a_walk_and_the_indexing_after_it_leave_a_checkpoint_free(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
