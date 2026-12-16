@@ -1243,11 +1243,11 @@ _GONE_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP})
 
 
 def _exclude_paths(resolved_root: Path, excludes: Sequence[str]) -> frozenset[Path]:
-    """The folders ``excludes`` names, relative to ``resolved_root`` or absolute, resolved."""
-    return frozenset(
-        (resolved_root / ex).resolve() if not Path(ex).is_absolute() else Path(ex).resolve()
-        for ex in excludes
-    )
+    """The folders ``excludes`` names, relative to ``resolved_root`` or absolute, resolved as far
+    as they resolve. One through a symlink loop is kept as it is, as Python 3.13's
+    ``Path.resolve`` does, rather than raised on, as 3.12's does: a walk enters no folder there,
+    and the walk and the lookups after it resolve it at different times."""
+    return frozenset(Path(os.path.realpath(resolved_root / ex)) for ex in excludes)
 
 
 def _walks_into(abs_dir: Path, exclude_paths: frozenset[Path]) -> bool:
