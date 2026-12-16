@@ -3,23 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import sqlite3
 import tempfile
 import threading
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 
 import numpy as np
 import pytest
 from PIL import Image
 
+from media_index import indexer as indexer_module
 from media_index.backend import StubImageBackend, open_directory_fd, read_regular_file_bytes
 from media_index.client import AsyncMediaIndexClient, MediaIndexClientError
 from media_index.gpu_manager import GpuResourceManager
 from media_index.indexer import MediaIndexer
-from media_index.protocol import DeviceUsed, PoolMode, ProtocolError
+from media_index.protocol import DeviceRequest, DeviceUsed, PoolMode, ProtocolError
 from media_index.server import MediaIndexServer
 from media_index.store import MediaIndexStore
 
@@ -1436,6 +1438,138 @@ async def test_image_dataloader_yields_on_gpu_lease_and_finishes_all_batches(
         assert "cpu" in devices_seen[1:]
     finally:
         for lid in lease_holder:
+            await gpu.release_lease(lid)
+        store.close()
+
+
+class _LeaseBeforeImageSlotGpu(GpuResourceManager):
+    """Takes a real yield lease right before the image slot numbered ``lease_at`` is claimed:
+    after the run's own lease check passed, so the real slot refuses with ``gpu_yield_blocked``.
+    ``slots`` records each slot request: the device granted, or the refusal's code."""
+
+    def __init__(self, *, lease_at: int, **kwargs: object) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self.lease_at = lease_at
+        self.lease_ids: list[str] = []
+        self.slots: list[str] = []
+
+    @contextlib.asynccontextmanager
+    async def inference_slot(
+        self, requested: DeviceRequest, *, with_audio: bool = False
+    ) -> AsyncIterator[DeviceUsed]:
+        if not self.lease_ids and len(self.slots) == self.lease_at:
+            lease = await self.evict_if_idle(client="test", wait_s=0)
+            assert lease.get("lease_id"), lease
+            self.lease_ids.append(str(lease["lease_id"]))
+        granted = False
+        try:
+            async with super().inference_slot(requested, with_audio=with_audio) as chosen:
+                granted = True
+                self.slots.append(chosen)
+                yield chosen
+        except ProtocolError as exc:
+            if not granted:
+                self.slots.append(exc.code)
+            raise
+
+
+@pytest.mark.parametrize(
+    ("batch_size", "lease_at"),
+    [
+        (2, 0),  # The image DataLoader's slot.
+        (1, 0),  # The window path's first slot.
+        (1, 2),  # The window path, once two images are already done.
+    ],
+)
+async def test_gpu_run_holds_when_a_lease_lands_just_before_an_image_batch_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, batch_size: int, lease_at: int
+) -> None:
+    """Issue #21: a ``gpu`` run whose image batch slot is refused by a just-taken lease holds
+    until the lease ends, then encodes each unfinished image once, with no error in its reply
+    and no recorded failure."""
+    monkeypatch.setattr(indexer_module, "_LEASE_RECHECK_S", 0.01)
+    root = tmp_path / "imgs"
+    images = [root / f"img_{i}.png" for i in range(4)]
+    for i, img in enumerate(images):
+        _write_png(img, (40 * i, 90, 200 - 30 * i))
+
+    class _FakeProbe:
+        def driver_vram_free_bytes(self) -> int:
+            return 16 * 1024**3
+
+    store = MediaIndexStore(tmp_path / "index.db")
+    backend = StubImageBackend(dim=16, simulate_gpu=True)
+    encoded: list[str] = []
+    real_encode = backend.encode_image_bytes
+
+    def encode_image_bytes(
+        items: Sequence[tuple[str, bytes]],
+        *,
+        pool: PoolMode = "mean",
+        device: DeviceUsed = "cpu",
+    ) -> tuple[dict[str, np.ndarray], dict[str, str]]:
+        encoded.extend(key for key, _ in items)
+        return real_encode(items, pool=pool, device=device)
+
+    backend.encode_image_bytes = encode_image_bytes  # type: ignore[method-assign]
+    gpu = _LeaseBeforeImageSlotGpu(
+        lease_at=lease_at,
+        peak_vram_mib=0,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: backend.gpu_resident,
+        supports_gpu=True,
+        vram_probe=_FakeProbe(),
+    )
+    checks: list[bool] = []
+    real_check = gpu.has_active_yield_block
+
+    async def has_active_yield_block() -> bool:
+        checks.append(await real_check())
+        return checks[-1]
+
+    monkeypatch.setattr(gpu, "has_active_yield_block", has_active_yield_block)
+    indexer = MediaIndexer(store=store, backend=backend, gpu=gpu)
+    layout = backend.layout_space_id("mean")
+
+    def _no_failures() -> bool:
+        return all(store.get_file_failure(str(p.resolve()), layout) is None for p in images)
+
+    task = asyncio.ensure_future(
+        indexer.index_folders([str(root)], device="gpu", batch_size=batch_size)
+    )
+    try:
+        # The run's own check saw no lease, then the slot was refused, and the run now holds,
+        # checking the lease again and again.
+        async with asyncio.timeout(10):
+            while checks.count(True) < 3:
+                assert not task.done(), task.result()
+                await asyncio.sleep(0.005)
+        assert checks[0] is False
+        assert gpu.slots == ["gpu"] * lease_at + ["gpu_yield_blocked"]
+        [run] = (await indexer.status())["indexing"]["runs"]
+        assert (run["done_files"], len(encoded)) == (lease_at, lease_at)
+        assert not task.done()
+        assert _no_failures()
+
+        await gpu.release_lease(gpu.lease_ids[0])
+        res = await asyncio.wait_for(task, timeout=10)
+        assert (res["state"], res["indexed"], res["failed"], res["remaining"]) == (
+            "idle",
+            len(images),
+            0,
+            0,
+        ), res
+        assert not res["errors"], res
+        # Each image was encoded once: the finished ones were not redone.
+        assert len(set(encoded)) == len(encoded) == len(images)
+        assert set(gpu.slots[lease_at + 1 :]) == {"gpu"}
+        assert _no_failures()
+    finally:
+        # On an early failure, end the run before its store closes under it.
+        task.cancel()
+        with contextlib.suppress(BaseException):
+            await task
+        for lid in gpu.lease_ids:
             await gpu.release_lease(lid)
         store.close()
 
