@@ -291,7 +291,19 @@ class FtsUnitHit:
 
 
 class MediaIndexStore:
-    """Single-file SQLite store with WAL mode, vectors, ephemeral cache, and FTS5."""
+    """Single-file SQLite store with WAL mode, vectors, ephemeral cache, and FTS5.
+
+    Each write helper begins and ends a transaction of its own. Called while one is already
+    open on the store's connection, it raises :class:`RuntimeError` before doing anything,
+    whatever its arguments, and leaves that transaction open and untouched: committing it
+    would make a caller's pending writes permanent behind its back.
+
+    Every writer of ``indexed_at`` or ``failed_at`` must go through these helpers. The ones
+    that write those columns stamp them only once they hold SQLite's write lock (see
+    :meth:`write_cutoff`), which is what lets a prune tell a row written after its cutoff
+    from one written before. A writer that stamps its own time before taking the lock can
+    have the prune forget a row it commits after the cutoff.
+    """
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -360,11 +372,23 @@ class MediaIndexStore:
         """Close the underlying SQLite connection."""
         self._conn.close()
 
+    def _refuse_open_transaction(self) -> None:
+        """Raise before a write helper would begin its own transaction inside an open one.
+
+        Setting ``isolation_level`` to ``None`` or leaving ``with self._conn`` commits whatever
+        transaction the connection holds, so each helper must start outside one."""
+        if self._conn.in_transaction:
+            raise RuntimeError(
+                "MediaIndexStore write helpers own their transaction and cannot run inside an "
+                "open transaction on the store's connection; commit or roll it back first"
+            )
+
     @contextmanager
     def _write_transaction(self) -> Iterator[float]:
         """A transaction that holds SQLite's write lock from its start, committed when the block
         ends and rolled back when it raises. Yields ``time.time()`` read once the lock is held:
         the stamp its rows carry (see :meth:`write_cutoff`)."""
+        self._refuse_open_transaction()
         prev_isolation = self._conn.isolation_level
         self._conn.isolation_level = None
         try:
@@ -922,6 +946,7 @@ class MediaIndexStore:
         deepseek_ocr: bool | None = None,
     ) -> None:
         """Register or update an indexed folder root and its optional indexing flags."""
+        self._refuse_open_transaction()
         existing = self.get_folder_config(root_path)
         eff_code = (
             include_code
@@ -969,6 +994,7 @@ class MediaIndexStore:
 
     def remove_folder(self, root_path: str) -> dict[str, int]:
         """Remove a folder registration and purge all files, units, vectors, and FTS rows."""
+        self._refuse_open_transaction()
         norm = str(Path(root_path).expanduser().resolve())
         rows = self._conn.execute("SELECT path FROM files WHERE root_path = ?", (norm,)).fetchall()
         paths = [str(row["path"]) for row in rows]
@@ -1437,6 +1463,7 @@ class MediaIndexStore:
 
     def upsert_indexed_files_batch(self, records: Sequence[IndexedFileWrite]) -> list[bool]:
         """Validate and persist a batch of indexed files inside one SQLite write transaction."""
+        self._refuse_open_transaction()
         if not records:
             return []
         prev_isolation = self._conn.isolation_level
@@ -1541,6 +1568,7 @@ class MediaIndexStore:
     ) -> int:
         """Forget the rows of ``table`` for ``paths`` under ``root_path`` last written before
         ``before`` (``indexed_at``/``failed_at``). Returns the rows forgotten."""
+        self._refuse_open_transaction()
         written_at = "indexed_at" if table == "files" else "failed_at"
         pruned = 0
         with self._conn:
@@ -2146,6 +2174,7 @@ class MediaIndexStore:
         entries: Sequence[tuple[str, str, np.ndarray, int]],
     ) -> None:
         """Persist a batch of ephemeral ad-hoc embeddings in a single SQLite transaction."""
+        self._refuse_open_transaction()
         if not entries:
             return
         now = time.time()
@@ -2351,6 +2380,7 @@ class MediaIndexStore:
         unified ``(file_sha256, layout_space_id, extraction_key)`` identity so distinct pools,
         custom encoders, or extraction settings never overwrite v1 rows or each other.
         """
+        self._refuse_open_transaction()
         if not units:
             raise ValueError("v2 variant persistence requires at least one unit")
         vec_f32 = np.asarray(vector, dtype=np.float32)
@@ -2632,6 +2662,7 @@ class MediaIndexStore:
 
     def upsert_throughput_rates(self, rates: Sequence[ThroughputRate]) -> None:
         """Persist one or more EWMA throughput rows in a single atomic transaction."""
+        self._refuse_open_transaction()
         rows_to_write: list[tuple[str, str, str, float | None, float | None, int, int]] = []
         for rate in rates:
             bps = (
@@ -2693,6 +2724,7 @@ class MediaIndexStore:
         Reads each existing row inside ``BEGIN IMMEDIATE`` so concurrent writers combine their
         sample counts and preserve exact per-observation EWMA decay regardless of flush timing.
         """
+        self._refuse_open_transaction()
         valid_deltas: list[ThroughputRateDelta] = []
         for delta in deltas:
             has_bps = (
