@@ -3410,12 +3410,13 @@ class MediaIndexer:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    @staticmethod
-    def _named(req: _Request, *, joined: bool, **pending: int) -> dict[str, Any]:
+    def _named(self, req: _Request, *, joined: bool, **pending: int) -> dict[str, Any]:
         """The reply naming ``req``, as it is now: a new one has yet to take its first step, so
-        is ``waiting``."""
+        is ``waiting``. Its ``instance`` is the one ``status`` reports, as ids are unique only
+        within one daemon's life."""
         return {
             "request": req.id,
+            "instance": self.instance,
             "state": req.state,
             "roots": req.roots,
             "joined": joined,
