@@ -365,6 +365,15 @@ def production_scores(
     return raw
 
 
+def cached_revision(model_id: str) -> str:
+    """Commit of the cached ``main`` snapshot (the weights loaded offline)."""
+    from huggingface_hub.constants import HF_HUB_CACHE
+    from huggingface_hub.file_download import repo_folder_name
+
+    folder = repo_folder_name(repo_id=model_id, repo_type="model")
+    return (Path(HF_HUB_CACHE) / folder / "refs" / "main").read_text(encoding="utf-8").strip()
+
+
 def score_split(
     enc: Any, split: Split, corpus: dict[str, np.ndarray]
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -405,7 +414,6 @@ def encode(split: Split, run_dir: Path, v1_run_dir: Path, models: Sequence[str])
     sys.modules["fla"] = None  # type: ignore[assignment]  # v1's --gdn-kernel torch
     import torch
     from bakeoff_encoders import make_encoder
-    from huggingface_hub import snapshot_download
     from run_bakeoff import runtime_info
 
     item_ids = set(split.item_ids)
@@ -420,6 +428,7 @@ def encode(split: Split, run_dir: Path, v1_run_dir: Path, models: Sequence[str])
             except ValueError as exc:
                 print(f"[{name}] re-encoding: {exc}", flush=True)
         enc = make_encoder(name)
+        revision = cached_revision(enc.model_id)
         single = enc.representation == "single_vector"
         corpus: dict[str, np.ndarray] = {}
         for kind in KINDS_ORDER:  # v1's corpus order (run_model)
@@ -432,7 +441,7 @@ def encode(split: Split, run_dir: Path, v1_run_dir: Path, models: Sequence[str])
         meta = {
             **expect,
             "model_id": enc.model_id,
-            "revision": Path(snapshot_download(enc.model_id, local_files_only=True)).name,
+            "revision": revision,
             "peak_vram_mib": round(torch.cuda.max_memory_allocated() / 2**20, 1),
             "runtime": runtime_info(),
         }
