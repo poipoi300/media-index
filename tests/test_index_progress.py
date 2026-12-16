@@ -982,9 +982,17 @@ async def test_a_folder_that_cannot_be_resolved_is_refused_before_any_run_or_que
 
 
 def test_on_a_python_that_cannot_resolve_roots_strictly_only_resolving_them_fails() -> None:
+    # Hide ALLOW_MISSING behind an os.path stand-in: deleting it from posixpath itself breaks
+    # realpath on Python 3.13+, which reads that module global during the numpy import.
     code = """
-import os.path
-del os.path.ALLOW_MISSING
+import os
+import sys
+import types
+old_python_path = types.ModuleType("posixpath")
+old_python_path.__dict__.update(
+    {name: value for name, value in vars(os.path).items() if name != "ALLOW_MISSING"}
+)
+os.path = sys.modules["os.path"] = old_python_path
 from media_index.client import MediaIndexClient
 from media_index.indexer import _resolve_roots
 try:

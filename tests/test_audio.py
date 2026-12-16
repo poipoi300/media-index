@@ -130,6 +130,18 @@ def test_word_timestamps_drive_exact_speaking_rate_pauses_and_separate_fields(
     assert {"qwen3-omni-captioner", "moss-audio", "paraspeechcaps"} <= names
 
 
+def test_pyav_decodes_and_resamples_a_wav_in_process(tmp_path: Path) -> None:
+    from media_index.audio import _decode_audio_pyav
+
+    path = tmp_path / "tone.wav"
+    _write_wav(path, _sine(440.0, 1.0), sample_rate=16000)
+    decoded = _decode_audio_pyav(path, 8000)
+    assert decoded is not None, "PyAV (the dev group installs it) must decode, not defer to ffmpeg"
+    assert decoded.dtype == np.float32
+    assert abs(decoded.size - 8000) <= 64
+    assert 0.25 < float(np.abs(decoded).max()) < 0.5
+
+
 def test_real_ffmpeg_mp4_extracts_both_video_frames_and_soundtrack(tmp_path: Path) -> None:
     if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
         pytest.skip("ffmpeg/ffprobe not available")
