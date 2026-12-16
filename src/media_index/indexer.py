@@ -2725,10 +2725,9 @@ class MediaIndexer:
             return ()
         nearest = max(around, key=lambda cfg: len(Path(cfg.root_path).parts))
         base = Path(nearest.root_path)
-        inherited = tuple(str(base / ex) for ex in nearest.excludes)
-        if any(root.is_relative_to(Path(ex).resolve()) for ex in inherited):
+        if any(root.is_relative_to(ex) for ex in _exclude_paths(base, nearest.excludes)):
             return None
-        return inherited
+        return tuple(str(base / ex) for ex in nearest.excludes)
 
     def _indexing_state(self) -> str:
         """``status``'s indexing state: ``paused`` while paused, ``running`` while a request

@@ -352,6 +352,37 @@ async def test_indexing_keeps_a_folders_exclusions_and_a_subfolder_inherits_them
         store.close()
 
 
+async def test_a_subfolder_inherits_an_exclusion_through_a_symlink_loop(tmp_path: Path) -> None:
+    parent = tmp_path / "parent"
+    child = parent / "child"
+    (child / "skip").mkdir(parents=True)
+    (parent / "private").mkdir()
+    for path in (child / "kept.md", child / "skip" / "hidden.md", parent / "private" / "note.md"):
+        path.write_text("# Note\n\nlorem ipsum", encoding="utf-8")
+    # An exclusion's parent links to itself, so it resolves no further.
+    (parent / "loop").symlink_to("loop")
+    store = MediaIndexStore(tmp_path / "index.db")
+    try:
+        indexer = _indexer(store)
+        layout = indexer.backend.layout_space_id(indexer.default_pool)
+        indexer.add_root(str(parent), excludes=["loop/inner", "child/skip", "private"])
+
+        def indexed(path: Path) -> bool:
+            return store.get_file_meta(str(path.resolve()), layout) is not None
+
+        assert (await indexer.estimate([str(child)]))["total_files"] == 1
+        res = await indexer.index_folders([str(child)])
+        assert res["indexed"] == 1
+        assert indexed(child / "kept.md")
+        assert not indexed(child / "skip" / "hidden.md")
+        # A folder another exclusion covers is still not indexed at all.
+        assert (await indexer.estimate([str(parent / "private")]))["total_files"] == 0
+        await indexer.index_folders([str(parent / "private")])
+        assert not indexed(parent / "private" / "note.md")
+    finally:
+        store.close()
+
+
 async def test_a_folder_being_indexed_or_queued_cannot_be_removed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
