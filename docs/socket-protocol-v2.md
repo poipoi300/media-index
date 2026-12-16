@@ -245,8 +245,10 @@ Per-item `status` values:
   (for videos with decoded visual frames, the file-level vector pools visual `#vseg=` units
   while `#vaudio=` units remain stored for unit-level `search` / `search_paths`; if no visual
   frames decode, `#vaudio=` units are pooled as a fallback). Note that clients supplying
-  `known_digests` receive `"unchanged"` until they clear cached vectors for upgraded video
-  rows or re-sync via `vectors(since=...)` / `generation`.
+  `known_digests` receive `"unchanged"` until they clear cached vectors or re-sync: upgraded
+  video rows bump `generation` immediately, whereas transparent image refreshes advance
+  `updated_at` (visible via `vectors(since=...)`, without bumping `generation`) once
+  `index_folders` re-embeds them, and unindexed ad-hoc paths require omitting `known_digests`.
 - `"unchanged"`: Streaming `sha256` matched `known_digests`; skipped with no vector emitted.
 - `"missing"`: File does not exist (`error` explains why).
 - `"unsupported"`: Unknown extension or sensitive/hidden file (`error` explains why).

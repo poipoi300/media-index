@@ -451,6 +451,7 @@ class MediaIndexStore:
                         extraction_key TEXT NOT NULL DEFAULT '',
                         decode_fallback INTEGER NOT NULL DEFAULT 0,
                         unit_count INTEGER NOT NULL DEFAULT 1,
+                        alpha_unchecked INTEGER NOT NULL DEFAULT 0,
                         PRIMARY KEY (path, layout_space_id),
                         FOREIGN KEY (path) REFERENCES files(path) ON DELETE CASCADE
                     )
@@ -633,6 +634,7 @@ class MediaIndexStore:
                 self._migrate_units_provenance_columns()
                 self._migrate_ephemeral_unit_count_column()
                 self._migrate_video_visual_file_vectors()
+                self._migrate_alpha_unchecked()
                 self._conn.execute("CREATE INDEX IF NOT EXISTS idx_files_root ON files(root_path)")
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_files_name_cf ON files(filename_cf)"
@@ -647,6 +649,10 @@ class MediaIndexStore:
                 )
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_vectors_updated ON file_vectors(updated_at)"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_vectors_alpha_unchecked "
+                    "ON file_vectors(layout_space_id, path) WHERE alpha_unchecked = 1"
                 )
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_failures_root ON file_failures(root_path)"
@@ -903,6 +909,35 @@ class MediaIndexStore:
             """
         )
 
+    def _migrate_alpha_unchecked(self) -> None:
+        """Mark legacy image rows for one-time transparency refresh and evict image caches."""
+        cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(file_vectors)").fetchall()
+        }
+        if "alpha_unchecked" in cols:
+            return
+        self._conn.execute(
+            "ALTER TABLE file_vectors ADD COLUMN alpha_unchecked INTEGER NOT NULL DEFAULT 0"
+        )
+        self._conn.execute(
+            """
+            UPDATE file_vectors
+            SET alpha_unchecked = 1
+            WHERE path IN (SELECT path FROM files WHERE kind = 'image')
+            """
+        )
+        # Content-addressed caches carry no source path to probe; evict image entries so
+        # the next ad-hoc or v2 request recomputes them with composited transparency.
+        self._conn.execute(
+            """
+            DELETE FROM ephemeral_vectors
+            WHERE layout_space_id NOT LIKE '%|mod=%'
+               OR layout_space_id LIKE '%|mod=image|ext=%'
+            """
+        )
+        self._conn.execute("DELETE FROM v2_variant_vectors WHERE extraction_key LIKE 'image:%'")
+
     def _migrate_files_casefold_columns(self) -> None:
         """Add and backfill Unicode casefolded filename/stem columns on legacy databases."""
         cols = {
@@ -1115,6 +1150,51 @@ class MediaIndexStore:
             )
         return indexed, failed
 
+    def get_alpha_unchecked_paths(self, layout_space_id: str) -> set[str]:
+        """Return indexed paths in ``layout_space_id`` still awaiting a transparency check."""
+        return {
+            str(row["path"])
+            for row in self._conn.execute(
+                """
+                SELECT path
+                FROM file_vectors
+                WHERE layout_space_id = ? AND alpha_unchecked = 1
+                """,
+                (layout_space_id,),
+            ).fetchall()
+        }
+
+    def clear_alpha_unchecked(
+        self,
+        layout_space_id: str,
+        rows: Sequence[tuple[str, int, int]],
+    ) -> int:
+        """Clear ``alpha_unchecked`` for verified-opaque ``(path, size, mtime_ns)`` rows.
+
+        Leaves ``updated_at`` and ``vector_generation`` untouched so incremental clients and
+        cached manifold layouts do not refetch unchanged opaque vectors.
+        """
+        self._refuse_open_transaction()
+        if not rows:
+            return 0
+        with self._write_transaction():
+            cur = self._conn.executemany(
+                """
+                UPDATE file_vectors
+                SET alpha_unchecked = 0
+                WHERE path = ?
+                  AND layout_space_id = ?
+                  AND source_size = ?
+                  AND source_mtime_ns = ?
+                  AND alpha_unchecked = 1
+                """,
+                [
+                    (path, layout_space_id, int(size), int(mtime_ns))
+                    for path, size, mtime_ns in rows
+                ],
+            )
+            return int(cur.rowcount) if cur.rowcount and cur.rowcount > 0 else 0
+
     def record_file_failure(
         self,
         *,
@@ -1263,14 +1343,27 @@ class MediaIndexStore:
                 now,
             ),
         )
+        # Keep ``alpha_unchecked`` set when updating ``file_vectors`` without rewriting
+        # existing ``unit_vectors`` (e.g. ``embed_images(persist=True)`` on an unchanged
+        # image with stored single-/multi-vector units), so ``index_folders`` still refreshes
+        # the stale unit rows.
+        clear_alpha = (
+            file_changed
+            or bool(rec.units)
+            or self._conn.execute(
+                "SELECT 1 FROM unit_vectors WHERE path = ? AND layout_space_id = ? LIMIT 1",
+                (rec.path, rec.layout_space_id),
+            ).fetchone()
+            is None
+        )
         self._conn.execute(
             """
             INSERT INTO file_vectors (
                 path, layout_space_id, source_size, source_mtime_ns,
                 source_sha256, dim, vector_blob, updated_at, pipeline_sig,
-                extraction_key, decode_fallback,unit_count
+                extraction_key, decode_fallback, unit_count, alpha_unchecked
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
             ON CONFLICT(path, layout_space_id) DO UPDATE SET
                 source_size = excluded.source_size,
                 source_mtime_ns = excluded.source_mtime_ns,
@@ -1281,7 +1374,8 @@ class MediaIndexStore:
                 pipeline_sig = excluded.pipeline_sig,
                 extraction_key = excluded.extraction_key,
                 decode_fallback = excluded.decode_fallback,
-                unit_count=excluded.unit_count
+                unit_count = excluded.unit_count,
+                alpha_unchecked = CASE WHEN ? THEN 0 ELSE file_vectors.alpha_unchecked END
             """,
             (
                 rec.path,
@@ -1296,6 +1390,7 @@ class MediaIndexStore:
                 rec.extraction_key,
                 int(rec.decode_fallback),
                 max(1, len(rec.units)),
+                int(clear_alpha),
             ),
         )
         if rec.pipeline_sig:
@@ -2223,6 +2318,7 @@ class MediaIndexStore:
             "layout_space_id = ?",
             "source_sha256 = ?",
             "pipeline_sig = ?",
+            "alpha_unchecked = 0",
         ]
         params: list[object] = [path, layout_space_id, expected_sha256, pipeline_sig]
         if extraction_key is not None:

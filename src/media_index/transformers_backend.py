@@ -366,6 +366,22 @@ def composite_to_rgb(image: Image.Image, background: RGB = NEUTRAL_FILL) -> Imag
     return canvas
 
 
+def has_visible_transparency(image: Image.Image) -> bool:
+    """Return whether ``composite_to_rgb`` blends any pixel on the active frame.
+
+    Opaque images without transparency metadata return ``False`` without decoding pixel data;
+    images with alpha or ``tRNS`` transparency return ``True`` only when at least one pixel has
+    alpha below 255.
+    """
+    if not image.has_transparency_data:
+        return False
+    rgba = image if image.mode == "RGBA" else image.convert("RGBA")
+    alpha_min = rgba.getchannel("A").getextrema()[0]
+    if isinstance(alpha_min, tuple):
+        return min(alpha_min) < 255
+    return alpha_min < 255
+
+
 def pad_square_resize(image: Image.Image, size: int, fill: RGB) -> Image.Image:
     """Fit an RGB image inside a centered ``size`` x ``size`` square, padding with ``fill``."""
     scale = size / max(image.size)

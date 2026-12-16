@@ -102,7 +102,7 @@ from media_index.store import (
     is_skipped_dir,
     is_supported_image,
 )
-from media_index.transformers_backend import composite_to_rgb
+from media_index.transformers_backend import composite_to_rgb, has_visible_transparency
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +112,8 @@ ESTIMATED_SECONDS_PER_IMAGE = 0.04
 _YIELD_EVERY = 1000
 #: Stale rows forgotten per batch, between which the event loop serves requests.
 _PRUNE_BATCH = 500
+#: Legacy images probed for transparency per chunk before persisting verified-opaque marks.
+_ALPHA_PROBE_CHUNK_SIZE = 64
 #: Seconds between checks of a GPU yield lease that a ``device="gpu"`` run holds for.
 _LEASE_RECHECK_S = 1.0
 ESTIMATED_SECONDS_BY_KIND: dict[str, float] = {
@@ -159,6 +161,39 @@ def _decode_rgb(raw: bytes) -> Image.Image | None:
             return composite_to_rgb(img)
     except (OSError, ValueError, Image.DecompressionBombError):
         return None
+
+
+def _probe_image_transparency(
+    file_path: Path,
+    root_fd: int,
+    rel_path: Path,
+    expected_size: int,
+    expected_mtime_ns: int,
+) -> Literal["opaque", "refresh", "skip"]:
+    """Inspect a legacy image anchored under ``root_fd`` to decide whether it needs refresh.
+
+    Open/``fstat`` errors and snapshot mismatches return ``"skip"`` so the row stays marked for
+    a later run. Decode errors return ``"refresh"`` so the normal indexing pipeline handles and
+    records any persistent failure.
+    """
+    try:
+        fd = open_regular_file_fd(file_path, root_fd=root_fd, relative_path=rel_path)
+    except OSError:
+        return "skip"
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            return "skip"
+        if st.st_size != expected_size or st.st_mtime_ns != expected_mtime_ns:
+            return "skip"
+        try:
+            with os.fdopen(fd, "rb", closefd=False) as fh, Image.open(fh) as img:
+                return "refresh" if has_visible_transparency(img) else "opaque"
+        except Exception:
+            return "refresh"
+    finally:
+        os.close(fd)
 
 
 def _image_multi_vectors(
@@ -3588,6 +3623,10 @@ class MediaIndexer:
                 await self._turn_changed.wait()
             req.state = "running"
             known_stamps = self.store.get_known_file_stamps(layout_id)
+            indexed_stamps, failed_stamps = known_stamps
+            alpha_unchecked = self.store.get_alpha_unchecked_paths(layout_id)
+            alpha_candidates: list[_PendingItem] = []
+            seen_alpha: set[str] = set()
             # Walk deeper (more specific) roots first so overlapping [parent, child] and
             # [child, parent] apply identical per-folder settings regardless of root order.
             walk_roots = sorted(job.roots, key=lambda r: -len(r.parts))
@@ -3641,7 +3680,7 @@ class MediaIndexer:
                     if n % _YIELD_EVERY == 0:
                         await asyncio.sleep(0)
                     file_path_str = str(file_path)
-                    if file_path_str in seen_pending:
+                    if file_path_str in seen_pending or file_path_str in seen_alpha:
                         continue
                     if not self._needs_indexing(
                         file_path_str,
@@ -3651,12 +3690,59 @@ class MediaIndexer:
                         layout_id,
                         known_stamps=known_stamps,
                     ):
+                        expected_sig = self._pipeline_sig(kind)
+                        stamp = (st_size, st_mtime_ns, expected_sig)
+                        # Check failed_stamps too so unchanged rows that already failed refresh
+                        # are not re-probed on every subsequent run.
+                        if (
+                            kind == "image"
+                            and file_path_str in alpha_unchecked
+                            and indexed_stamps.get(file_path_str) == stamp
+                            and failed_stamps.get(file_path_str) != stamp
+                        ):
+                            seen_alpha.add(file_path_str)
+                            alpha_candidates.append(
+                                (
+                                    root_str,
+                                    file_path,
+                                    rel_path,
+                                    kind,
+                                    st_size,
+                                    st_mtime_ns,
+                                    eff_deepseek,
+                                )
+                            )
+                            continue
                         skipped += 1
                         continue
                     seen_pending.add(file_path_str)
                     pending.append(
                         (root_str, file_path, rel_path, kind, st_size, st_mtime_ns, eff_deepseek)
                     )
+
+            if alpha_candidates:
+                probe_skipped, paused_remaining = await self._probe_alpha_candidates(
+                    alpha_candidates,
+                    root_fds=root_fds,
+                    layout_id=layout_id,
+                    pending=pending,
+                    seen_pending=seen_pending,
+                )
+                skipped += probe_skipped
+                if paused_remaining is not None:
+                    reply = {
+                        "state": "paused",
+                        **self._layout_meta(use_pool),
+                        "indexed": 0,
+                        "skipped": skipped,
+                        "pruned": pruned,
+                        "failed": 0,
+                        "failed_files": self.store.count_failed_files(layout_id),
+                        "remaining": paused_remaining,
+                        "errors": {},
+                    }
+                    self._enqueue_paused_job(req)
+                    return reply
 
             if batch_limit > 1:
                 pending.sort(key=lambda item: _KIND_ORDER.get(item[3], 99))
@@ -4779,6 +4865,80 @@ class MediaIndexer:
                     pruned += forgotten if table == "files" else 0
                 await asyncio.sleep(0)
         return pruned
+
+    async def _probe_alpha_candidates(
+        self,
+        candidates: Sequence[_PendingItem],
+        *,
+        root_fds: dict[str, int],
+        layout_id: str,
+        pending: list[_PendingItem],
+        seen_pending: set[str],
+    ) -> tuple[int, int | None]:
+        """Probe legacy images in chunks, clearing opaque marks and queueing transparent rows.
+
+        Returns ``(skipped_delta, paused_remaining)`` where ``paused_remaining`` is ``None`` when
+        all candidates were processed, or the remaining file count when paused mid-probe.
+        """
+        probe_pool = _get_index_io_pool()
+        skipped_delta = 0
+        alpha_checked = 0
+        alpha_refreshed = 0
+        for offset in range(0, len(candidates), _ALPHA_PROBE_CHUNK_SIZE):
+            if self._control_barrier is not None:
+                await self._control_barrier()
+            if not self._pause_event.is_set():
+                if alpha_checked > 0:
+                    logger.info(
+                        "Transparency check paused for %s after %d checked (%d queued)",
+                        layout_id,
+                        alpha_checked,
+                        alpha_refreshed,
+                    )
+                return skipped_delta, len(pending) + (len(candidates) - offset)
+            chunk = candidates[offset : offset + _ALPHA_PROBE_CHUNK_SIZE]
+            futures = [
+                probe_pool.submit(
+                    _probe_image_transparency,
+                    item[1],
+                    root_fds[item[0]],
+                    item[2],
+                    item[4],
+                    item[5],
+                )
+                for item in chunk
+            ]
+            outcomes: list[Literal["opaque", "refresh", "skip"]] = []
+            try:
+                for fut in futures:
+                    outcomes.append(await _wait_future_shielded(fut))
+            finally:
+                await _drain_background_futures(futures)
+            verified_opaque: list[tuple[str, int, int]] = []
+            for item, outcome in zip(chunk, outcomes, strict=True):
+                item_path_str = str(item[1])
+                if outcome == "refresh":
+                    alpha_checked += 1
+                    if item_path_str not in seen_pending:
+                        seen_pending.add(item_path_str)
+                        pending.append(item)
+                        alpha_refreshed += 1
+                elif outcome == "opaque":
+                    alpha_checked += 1
+                    verified_opaque.append((item_path_str, item[4], item[5]))
+                    skipped_delta += 1
+                else:
+                    skipped_delta += 1
+            if verified_opaque:
+                self.store.clear_alpha_unchecked(layout_id, verified_opaque)
+        if alpha_checked > 0:
+            logger.info(
+                "Checked %d legacy images for transparency in %s (%d queued for refresh)",
+                alpha_checked,
+                layout_id,
+                alpha_refreshed,
+            )
+        return skipped_delta, None
 
     async def _chunk_device(self, device: DeviceRequest) -> DeviceRequest | None:
         """The device the next chunk runs on, or ``None`` once indexing is paused. While a GPU

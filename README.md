@@ -68,6 +68,11 @@ The same options read `MEDIA_INDEX_BACKEND`, `MEDIA_INDEX_MODEL`, `MEDIA_INDEX_A
 `MEDIA_INDEX_AUDIO_CAPTIONER`. Bakeoff results and the
 decision rules behind them are in [evals/README.md](evals/README.md).
 
+Upgrading an index built before transparency compositing marks legacy image rows once and
+evicts cached ad-hoc/v2 image embeddings (recomputed on next request). The next `index_folders`
+run for each layout checks those legacy images and re-embeds only the ones with transparent
+pixels, leaving opaque image vectors untouched.
+
 ## Verification
 
 ```sh
