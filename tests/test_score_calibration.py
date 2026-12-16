@@ -216,12 +216,87 @@ def test_reproduction_gate_passes_identical_rows_and_fails_on_drift() -> None:
     assert not sc.reproduction_gate(shuffled, ids, query_kinds, reference)["passed"]
 
 
-def test_fit_rows_requires_every_fit_query() -> None:
+def test_omnievie_production_scores_validate_inputs() -> None:
+    raw = np.ones((2, 3))
+    with pytest.raises(ValueError, match="weight_sums shape"):
+        sc.omnievie_production_scores(raw, np.ones((2, 1)), np.array([False, True, False]))
+    with pytest.raises(ValueError, match="is_video shape"):
+        sc.omnievie_production_scores(raw, np.ones((2, 2)), np.array([False, True]))
+    for bad_weights in (np.array([[0.0, 1.0], [1.0, 1.0]]), np.array([[np.nan, 1.0], [1.0, 1.0]])):
+        with pytest.raises(ValueError, match="finite and positive"):
+            sc.omnievie_production_scores(raw, bad_weights, np.array([False, True, False]))
+
+
+def test_kind_softmax_enforces_positive_slopes_and_handles_bad_conditioning() -> None:
+    """Anti-correlated kinds keep positive slopes; collinear and large-scale inputs converge."""
+    scores, relevant, _, item_kinds, _ = _two_kind_corpus(12, n_queries=40, per_kind=20)
+    vid = item_kinds == "video"
+    scores[:, vid] = -scores[:, vid]  # relevant videos now score lower than distractors
+    cal = sc.fit("kind-softmax", scores, relevant, item_kinds)
+    assert all(s > 0 for s in cal.slope.values())
+    out = sc.apply(cal, scores, item_kinds)
+    np.testing.assert_array_equal(
+        np.argsort(out[:, vid], axis=1), np.argsort(scores[:, vid], axis=1)
+    )
+
+    # Collinear 2-item, 2-kind matrix has a singular Hessian without damping.
+    collinear = np.column_stack([np.arange(10.0), np.arange(10.0)])
+    rel = np.zeros_like(collinear, dtype=bool)
+    rel[np.arange(10), np.arange(10) % 2] = True
+    cal_col = sc.fit("kind-softmax", collinear, rel, np.array(["image", "video"]))
+    assert all(np.isfinite(v) and v > 0 for v in cal_col.slope.values())
+
+    # Large-scale scores (1e8 + 1e6 noise, and 1e155 where squaring raw deviations overflows)
+    # converge cleanly via overflow-safe standardization.
+    for big in (scores * 1e6 + 1e8, scores * 1e155):
+        cal_big = sc.fit("kind-softmax", big, relevant, item_kinds)
+        assert all(np.isfinite(v) and v > 0 for v in cal_big.slope.values())
+
+
+def test_kind_softmax_handles_multi_relevant_queries() -> None:
+    scores, relevant, _, item_kinds, _ = _two_kind_corpus(13, n_queries=30, per_kind=20)
+    for q in range(0, 30, 2):
+        same = np.flatnonzero(item_kinds == ("image" if q % 2 == 0 else "video"))
+        extra = int(same[0] if not relevant[q, same[0]] else same[1])
+        relevant[q, extra] = True
+        scores[q, extra] += 0.10
+    cal = sc.fit("kind-softmax", scores, relevant, item_kinds)
+    assert all(v > 0 for v in cal.slope.values())
+    kind_index = np.array([KINDS.index(k) for k in item_kinds])
+    rel_weight = relevant / relevant.sum(axis=1, keepdims=True)
+    theta = np.array([cal.slope["image"], cal.slope["video"], cal.intercept["video"]])
+    _, grad, _ = sc._softmax_terms(theta, scores, rel_weight, kind_index, 2)
+    assert np.abs(grad).max() < 1e-7
+
+
+def test_apply_rejects_unknown_calibrator() -> None:
+    with pytest.raises(ValueError, match="unknown calibrator"):
+        sc.apply(sc.Calibration("bogus"), np.ones((2, 2)), np.array(["image", "video"]))
+
+
+def test_selection_respects_tie_margin_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    scores, relevant, item_ids, item_kinds, query_kinds = _two_kind_corpus(14, n_queries=20)
+    mrrs = iter([0.800, 0.804, 0.805])  # kind-softmax beats none by 0.005 (within tie_margin)
+    monkeypatch.setattr(sc, "macro_mrr", lambda _rows, _qk: next(mrrs))
+    sel = sc.select_calibrator(
+        scores, relevant, item_ids, item_kinds, query_kinds, exploratory=(), tie_margin=0.005
+    )
+    assert sel.selected == "none"
+
+    mrrs2 = iter([0.800, 0.804, 0.806])  # kind-softmax beats none by 0.006 (> tie_margin)
+    monkeypatch.setattr(sc, "macro_mrr", lambda _rows, _qk: next(mrrs2))
+    sel2 = sc.select_calibrator(
+        scores, relevant, item_ids, item_kinds, query_kinds, exploratory=(), tie_margin=0.005
+    )
+    assert sel2.selected == "kind-zscore"  # earliest within 0.005 of best (0.806 - 0.005 = 0.801)
+
+
+def test_select_rows_requires_every_target_query() -> None:
     matrix = np.arange(12).reshape(4, 3)
     np.testing.assert_array_equal(
-        sc.fit_rows(matrix, ["a", "b", "c", "d"], ["c", "a"]), matrix[[2, 0]]
+        sc.select_rows(matrix, ["a", "b", "c", "d"], ["c", "a"]), matrix[[2, 0]]
     )
     with pytest.raises(KeyError):
-        sc.fit_rows(matrix, ["a", "b", "c", "d"], ["e"])
+        sc.select_rows(matrix, ["a", "b", "c", "d"], ["e"])
     with pytest.raises(ValueError, match="duplicate"):
-        sc.fit_rows(matrix, ["a", "a", "c", "d"], ["a"])
+        sc.select_rows(matrix, ["a", "a", "c", "d"], ["a"])

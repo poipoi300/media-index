@@ -64,8 +64,13 @@ def omnievie_production_scores(
     """
     if weight_sums.shape != (raw.shape[0], 2):
         raise ValueError(f"weight_sums shape {weight_sums.shape} != ({raw.shape[0]}, 2)")
+    if is_video.shape != (raw.shape[1],):
+        raise ValueError(f"is_video shape {is_video.shape} != ({raw.shape[1]},)")
+    if not (np.isfinite(weight_sums).all() and (weight_sums > 0).all()):
+        raise ValueError("weight_sums must be finite and positive")
     scale = np.where(is_video[None, :], weight_sums[:, 1:2], weight_sums[:, 0:1])
-    return np.clip(raw / (scale * (1.0 + beta * (1.0 - theta))), 0.0, 1.0)
+    denom = np.maximum(scale * (1.0 + beta * (1.0 - theta)), 1e-12)
+    return np.clip(raw / denom, 0.0, 1.0)
 
 
 # --------------------------------------------------------------------------- ranks
@@ -131,10 +136,13 @@ def fit_kind_zscore(scores: Matrix, item_kinds: Labels) -> Calibration:
     """Per item kind, standardize by the mean and std of every fit-split score on that kind."""
     slope, intercept = {}, {}
     for k in _kinds(item_kinds):
-        block = scores[:, item_kinds == k]
-        mu, sigma = float(block.mean()), float(block.std())
-        if not sigma > 0:
-            raise ValueError(f"kind {k!r} has constant fit scores")
+        block = scores[:, item_kinds == k].astype(np.float64)
+        mu = float(block.mean())
+        centered = block - mu
+        peak = float(np.abs(centered).max())
+        sigma = peak * float(np.sqrt(np.mean((centered / peak) ** 2))) if peak > 0 else 0.0
+        if not (np.isfinite(mu) and np.isfinite(sigma) and sigma > 0):
+            raise ValueError(f"kind {k!r} has constant or non-finite fit scores")
         slope[k], intercept[k] = 1.0 / sigma, -mu / sigma
     return Calibration("kind-zscore", slope, intercept)
 
@@ -167,14 +175,31 @@ def _softmax_terms(
     return loss, grad_full[keep], hess[np.ix_(keep, keep)]
 
 
+MIN_SOFTMAX_SLOPE = 1e-6
+
+
+def _damped_newton_step(hess: Matrix, grad: Matrix) -> Matrix:
+    """Solve ``(hess + damp * I) step = -grad`` with minimal damping for a descent direction."""
+    eye = np.eye(hess.shape[0])
+    for damp in (0.0, 1e-12, 1e-10, 1e-8, 1e-6, 1e-4, 1e-2, 1.0, 1e2, 1e4):
+        try:
+            step: Matrix = np.linalg.solve(hess + damp * eye, -grad)
+        except np.linalg.LinAlgError:
+            continue
+        if np.isfinite(step).all() and float(grad @ step) < 0:
+            return step
+    return -grad
+
+
 def fit_kind_softmax(
     scores: Matrix, relevant: Mask, item_kinds: Labels, *, tol: float = 1e-9, max_iter: int = 100
 ) -> Calibration:
-    """Per-kind affine map fitted by listwise softmax NLL over the whole mixed corpus.
+    """Per-kind strictly monotone affine map fitted by listwise softmax NLL over the mixed corpus.
 
     Each query weighs the same: its loss is ``logsumexp_d s'_d`` minus the mean calibrated
-    score of its relevant items, so it directly scores cross-kind competition. The objective is
-    convex in the parameters; Newton steps with backtracking converge in a few iterations.
+    score of its relevant items, so it directly scores cross-kind competition. Optimization runs
+    in ``kind-zscore`` standardized coordinates with ``a'_k >= MIN_SOFTMAX_SLOPE`` (preserving
+    within-kind order) using projected damped Newton steps, then composes back to raw scores.
     """
     if not relevant.any(axis=1).all():
         raise ValueError("every fit query needs at least one relevant item")
@@ -182,36 +207,44 @@ def fit_kind_softmax(
     kind_index = np.array([kinds.index(str(k)) for k in item_kinds], dtype=np.intp)
     rel_weight = relevant / relevant.sum(axis=1, keepdims=True)
     start = fit_kind_zscore(scores, item_kinds)
-    theta = np.array(
-        [start.slope[k] for k in kinds]
-        + [start.intercept[k] - start.intercept[kinds[0]] for k in kinds[1:]]
-    )
+    std_scores = apply(start, scores, item_kinds)
     n = len(kinds)
-    loss, grad, hess = _softmax_terms(theta, scores, rel_weight, kind_index, n)
+    theta = np.concatenate([np.ones(n), np.zeros(n - 1)])
+    lb = np.concatenate([np.full(n, MIN_SOFTMAX_SLOPE), np.full(n - 1, -np.inf)])
+    loss, grad, hess = _softmax_terms(theta, std_scores, rel_weight, kind_index, n)
+    converged = False
     for _ in range(max_iter):
-        if np.abs(grad).max() < tol:
+        active = (theta <= lb + 1e-12) & (grad > 0)
+        free = ~active
+        proj_grad = np.where(free, grad, 0.0)
+        if not free.any() or np.abs(proj_grad).max() < tol:
+            converged = True
             break
-        step = np.linalg.solve(hess, -grad)
+        step = np.zeros_like(theta)
+        step[free] = _damped_newton_step(hess[np.ix_(free, free)], grad[free])
         t = 1.0
         while True:
-            cand = theta + t * step
+            cand = np.maximum(theta + t * step, lb)
             cand_loss, cand_grad, cand_hess = _softmax_terms(
-                cand, scores, rel_weight, kind_index, n
+                cand, std_scores, rel_weight, kind_index, n
             )
-            if cand_loss <= loss + 1e-4 * t * float(grad @ step):
+            if cand_loss <= loss + 1e-4 * float(grad @ (cand - theta)):
                 break
             t /= 2
-            if t < 1e-10:
+            if t < 1e-12:
                 raise RuntimeError("kind-softmax line search found no decrease")
         theta, loss, grad, hess = cand, cand_loss, cand_grad, cand_hess
-    if np.abs(grad).max() >= tol:
-        raise RuntimeError(f"kind-softmax did not converge: max |grad| {np.abs(grad).max():.3g}")
-    b = [0.0, *theta[n:].tolist()]
-    return Calibration(
-        "kind-softmax",
-        {k: float(theta[i]) for i, k in enumerate(kinds)},
-        {k: float(b[i]) for i, k in enumerate(kinds)},
-    )
+    if not converged:
+        active = (theta <= lb + 1e-12) & (grad > 0)
+        residual = float(np.abs(np.where(~active, grad, 0.0)).max())
+        if residual >= tol:
+            raise RuntimeError(f"kind-softmax did not converge: max |grad| {residual:.3g}")
+    a_std = theta[:n]
+    b_std = np.concatenate([[0.0], theta[n:]])
+    a_raw = {k: float(a_std[i] * start.slope[k]) for i, k in enumerate(kinds)}
+    b_unshifted = [float(b_std[i] + a_std[i] * start.intercept[k]) for i, k in enumerate(kinds)]
+    b_raw = {k: float(b_unshifted[i] - b_unshifted[0]) for i, k in enumerate(kinds)}
+    return Calibration("kind-softmax", a_raw, b_raw)
 
 
 def fit(method: str, scores: Matrix, relevant: Mask, item_kinds: Labels) -> Calibration:
@@ -242,6 +275,8 @@ def apply(cal: Calibration, scores: Matrix, item_kinds: Labels) -> Matrix:
                 raise ValueError(f"kind {k!r} has a constant score row")
             out[:, cols] = (block - block.mean(axis=1, keepdims=True)) / sigma
         return out
+    if cal.method not in ("kind-zscore", "kind-softmax"):
+        raise ValueError(f"unknown calibrator {cal.method!r}")
     slope = np.array([cal.slope[str(k)] for k in item_kinds], dtype=np.float64)
     intercept = np.array([cal.intercept[str(k)] for k in item_kinds], dtype=np.float64)
     affine: Matrix = s * slope + intercept
@@ -321,17 +356,17 @@ def select_calibrator(
     return Selection(cv, selected, calibrations)
 
 
-def fit_rows(
-    matrix: NDArray[Any], query_ids: Sequence[str], fit_ids: Sequence[str]
+def select_rows(
+    matrix: NDArray[Any], query_ids: Sequence[str], target_ids: Sequence[str]
 ) -> NDArray[Any]:
-    """Rows of ``matrix`` for ``fit_ids`` in that order; every id must be present exactly once."""
+    """Rows of ``matrix`` for ``target_ids`` in that order; every id must be present once."""
     pos = {q: i for i, q in enumerate(query_ids)}
     if len(pos) != len(query_ids):
         raise ValueError("duplicate query ids")
-    missing = [q for q in fit_ids if q not in pos]
+    missing = [q for q in target_ids if q not in pos]
     if missing:
-        raise KeyError(f"{len(missing)} fit queries missing from the score matrix: {missing[:3]}")
-    return matrix[[pos[q] for q in fit_ids]]
+        raise KeyError(f"{len(missing)} queries missing from the score matrix: {missing[:3]}")
+    return matrix[[pos[q] for q in target_ids]]
 
 
 # --------------------------------------------------------------------------- reproduction gate

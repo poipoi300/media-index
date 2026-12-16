@@ -46,13 +46,14 @@ from run_bakeoff import (
     write_json,
 )
 from score_calibration import (
+    SELECTABLE,
     Calibration,
     apply,
-    fit_rows,
     omnievie_production_scores,
     rank_rows,
     reproduction_gate,
     select_calibrator,
+    select_rows,
     top_k_composition,
 )
 
@@ -339,6 +340,17 @@ def load_scores(path: Path, *, split: Split, expect: dict[str, Any]) -> Scores:
         raise ValueError(f"{path}: item ids or their order differ from the v1 corpus")
     if raw.shape != (len(query_ids), len(item_ids)) or not np.isfinite(raw).all():
         raise ValueError(f"{path}: score matrix has shape {raw.shape} or non-finite values")
+    expected_cols = 2 if expect.get("model") == "omnievie-4b" else None
+    if (
+        weight_sums.ndim != 2
+        or weight_sums.shape[0] != len(query_ids)
+        or (expected_cols is not None and weight_sums.shape[1] != expected_cols)
+        or (expected_cols is None and weight_sums.shape[1] not in (0, 2))
+        or not (np.isfinite(weight_sums).all() and (weight_sums > 0).all())
+    ):
+        raise ValueError(
+            f"{path}: weight_sums has invalid shape {weight_sums.shape} or non-positive values"
+        )
     wrong = {k: (meta.get(k), v) for k, v in expect.items() if meta.get(k) != v}
     if wrong:
         raise ValueError(f"{path}: metadata mismatch {wrong}")
@@ -466,7 +478,7 @@ def select_model(
     """Reproduction gate and calibrator selection for one model, from fit-split rows only."""
     fit_ids = [q["query_id"] for q in split.fit_queries]
     fit_kinds = np.array([q["kind"] for q in split.fit_queries])
-    rows = fit_rows(np.arange(len(scores.query_ids)), scores.query_ids, fit_ids)
+    rows = select_rows(np.arange(len(scores.query_ids)), scores.query_ids, fit_ids)
     rel = relevance(split.fit_queries, split.item_ids)
     item_kinds = split.item_kinds
     v1_rows = rank_rows(
@@ -524,7 +536,9 @@ def _config_metrics(
         "within_kind_per_kind_mrr": {
             k: float(np.mean([r["rr"] for r in within.values() if r["kind"] == k])) for k in kinds
         },
-        "top10_composition": top_k_composition(list(rankings.values()), query_kinds, kind_of),
+        "top10_composition": top_k_composition(
+            [rankings[q["query_id"]] for q in queries], query_kinds, kind_of
+        ),
     }
 
 
@@ -563,13 +577,15 @@ def evaluate(
     pqs: dict[tuple[str, str], dict[str, Any]] = {}
     for name in models:
         sel = selection["models"][name]
+        if sel["selected"] not in SELECTABLE:
+            raise SystemExit(f"[{name}] selected calibrator {sel['selected']!r} is not selectable")
         if not sel["gate"]["passed"]:
             raise SystemExit(f"[{name}] the v1 reproduction gate failed; frozen vectors unproven")
         path = run_dir / name / "scores.npz"
         if sha256_file(path) != sel["scores_sha256"]:
             raise SystemExit(f"[{name}] {path} changed since the selection was made")
         scores = load_scores(path, split=split, expect=expected_meta(split, v1_run_dir, name))
-        rows = fit_rows(np.arange(len(scores.query_ids)), scores.query_ids, eval_ids)
+        rows = select_rows(np.arange(len(scores.query_ids)), scores.query_ids, eval_ids)
         prod = production_scores(name, scores, rows, item_kinds == "video")
         configs = {
             m: apply(Calibration.from_json(c), prod, item_kinds)
@@ -684,7 +700,14 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"overlap {g['mean_top10_overlap']:.3f}; identical first relevant rank "
             f"{g['exact_first_rank_share']:.1%} (revision `{sel['revision']}`).",
         ]
-    lines.append("")
+    lines += [
+        "",
+        "Pre-registration, known limitations (reused corpus, 28 SciFact text claims over 23 "
+        "abstracts, ViDoRe document clustering, fixed-calibrator CIs, v1 shared-instruction "
+        "Qwen3-VL baseline) and the backend decision are recorded in "
+        "[`evals/README.md`](../README.md).",
+        "",
+    ]
     return "\n".join(lines)
 
 
@@ -728,12 +751,17 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "select":
         if args.selection.exists():
             raise SystemExit(f"{args.selection} exists; the selection is made once")
+        args.selection.parent.mkdir(parents=True, exist_ok=True)
         write_json(args.selection, select(split, args.run_dir, args.v1_run_dir, MODELS))
     else:
         selection = json.loads(args.selection.read_text(encoding="utf-8"))
         report = evaluate(split, args.run_dir, args.v1_run_dir, selection)
+        args.report.parent.mkdir(parents=True, exist_ok=True)
         write_json(args.report.with_suffix(".json"), report)
-        args.report.with_suffix(".md").write_text(render_markdown(report), encoding="utf-8")
+        md_path = args.report.with_suffix(".md")
+        md_tmp = md_path.with_suffix(".tmp.md")
+        md_tmp.write_text(render_markdown(report), encoding="utf-8")
+        os.replace(md_tmp, md_path)
         print(f"decision: {report['decision']} {report['primary']['rr']}")
     return 0
 

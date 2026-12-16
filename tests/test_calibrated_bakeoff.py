@@ -63,6 +63,22 @@ def test_draw_eval_queries_never_overlaps_the_fit_split() -> None:
         cb.draw_eval_queries(candidates, fit, corpus, {("image", "image"): 3}, seed=1)
 
 
+def test_draw_eval_queries_multi_stratum_and_empty_relevance() -> None:
+    corpus = {f"page:{i}" for i in range(6)}
+    candidates = [
+        _candidate("p0", "page", "empty rel", stratum="cs"),  # no relevant_ids -> dropped
+        _candidate("p1", "page", "cs query 1", "page:0", stratum="cs"),
+        _candidate("p2", "page", "cs query 2", "page:1", stratum="cs"),
+        _candidate("p3", "page", "hr query 1", "page:2", stratum="hr"),
+        _candidate("p4", "page", "hr query 2", "page:3", stratum="hr"),
+    ]
+    counts: dict[tuple[str, str], int | None] = {("page", "cs"): 1, ("page", "hr"): 2}
+    drawn = cb.draw_eval_queries(candidates, [], corpus, counts, seed=7)
+    assert [q["query_id"] for q in drawn] == ["e-page-000", "e-page-001", "e-page-002"]
+    assert [q["stratum"] for q in drawn] == ["cs", "hr", "hr"]
+    assert all(q["source_id"] != "p0" for q in drawn)
+
+
 def _write_world(tmp_path: Path, n_fit: int = 20, n_eval: int = 20) -> tuple[Path, Path, Any]:
     """A tiny v1 dataset (two kinds) and a split file referencing it."""
     items = [
@@ -107,6 +123,12 @@ def test_load_split_rejects_a_changed_corpus_and_colliding_ids(tmp_path: Path) -
         cb.load_split(split_path)
 
     v1["items"][0]["path"] = "/x/image0"
+    v1["queries"][0]["query"] = "altered fit query"
+    v1_path.write_text(json.dumps(v1))
+    with pytest.raises(ValueError, match="v1 queries"):
+        cb.load_split(split_path)
+
+    v1["queries"][0]["query"] = "q query 0"
     v1_path.write_text(json.dumps(v1))
     data = json.loads(split_path.read_text())
     data["eval_queries"][0]["query_id"] = v1["queries"][0]["query_id"]
@@ -160,12 +182,20 @@ def test_score_files_round_trip_and_reject_mismatches(tmp_path: Path) -> None:
         ({"item_ids": list(reversed(split.item_ids))}, "item ids"),
         ({"query_ids": [*split.query_ids[:-1], "other"]}, "query ids"),
         ({"scores": np.where(np.eye(*raw.shape) > 0, np.nan, raw)}, "non-finite"),
+        ({"weight_sums": np.zeros((1, 0))}, "weight_sums"),
+        ({"weight_sums": np.full((len(raw), 2), np.nan)}, "weight_sums"),
+        ({"weight_sums": np.zeros((len(raw), 2))}, "weight_sums"),
         ({"meta": meta | {"reps_sha256": {"reps-image.npz": "0"}}}, "metadata"),
     ]
     for over, message in bad:
         save(**over)
         with pytest.raises(ValueError, match=message):
             cb.load_scores(path, split=split, expect=meta)
+    # OmniEVIE score files must carry both (general, video) weight sums.
+    omni_meta = meta | {"model": "omnievie-4b"}
+    save(meta=omni_meta, weight_sums=np.zeros((len(raw), 0)))
+    with pytest.raises(ValueError, match="weight_sums"):
+        cb.load_scores(path, split=split, expect=omni_meta)
 
 
 @dataclass(frozen=True)
@@ -320,6 +350,34 @@ def test_evaluate_reports_and_refuses_unproven_or_changed_inputs(tmp_path: Path)
     changed["models"]["omnievie-4b"]["scores_sha256"] = "0"
     with pytest.raises(SystemExit, match="changed since the selection"):
         cb.evaluate(split, run_dir, v1_run, changed)
+    exploratory = json.loads(json.dumps(selection))
+    exploratory["models"]["omnievie-4b"]["selected"] = "query-zscore"
+    with pytest.raises(SystemExit, match="not selectable"):
+        cb.evaluate(split, run_dir, v1_run, exploratory)
+
+
+def test_config_metrics_aligns_rankings_by_query_id() -> None:
+    queries = [
+        {"query_id": "q-img", "kind": "image"},
+        {"query_id": "q-vid", "kind": "video"},
+    ]
+    # Reversed dict order relative to ``queries`` must not swap top-10 composition.
+    rankings = {
+        "q-vid": {
+            "first_relevant_rank": 1,
+            "first_relevant_rank_within_kind": 1,
+            "top": ["video:0"],
+        },
+        "q-img": {
+            "first_relevant_rank": 1,
+            "first_relevant_rank_within_kind": 1,
+            "top": ["image:0"],
+        },
+    }
+    metrics = cb._config_metrics(
+        rankings, queries, ["image", "video"], {"image:0": "image", "video:0": "video"}
+    )
+    assert metrics["top10_composition"] == {"image": {"image": 1.0}, "video": {"video": 1.0}}
 
 
 @pytest.mark.parametrize(
