@@ -739,37 +739,45 @@ async def test_a_request_made_while_resume_runs_the_queue_waits_for_it(
         store.close()
 
 
-@pytest.mark.parametrize("replaced", ["mid-walk", "after-first-page"])
+def _store_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str) -> MediaIndexStore:
+    """A store on ``index.db`` keeping SQLite's ``journal`` (``wal`` or the rollback ``delete``)."""
+    if journal == "delete":
+        # Where WAL is unavailable, the store keeps the rollback journal.
+        monkeypatch.setattr(MediaIndexStore, "_enable_wal_with_retry", lambda self: None)
+    store = MediaIndexStore(tmp_path / "index.db")
+    assert store._conn.execute("PRAGMA journal_mode").fetchone()[0] == journal
+    return store
+
+
+@pytest.mark.parametrize("written", ["mid-walk", "after-first-page"])
 @pytest.mark.parametrize("journal", ["wal", "delete"])
 async def test_a_prune_never_forgets_a_row_written_after_its_walk_began(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str, replaced: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str, written: str
 ) -> None:
     monkeypatch.setattr(indexer_module, "_PRUNE_BATCH", 1)
     root = tmp_path / "notes"
     _notes(root, [10, 20])
-    store = MediaIndexStore(tmp_path / "index.db")
+    store = _store_in(tmp_path, monkeypatch, journal)
     held: _HeldWalk | None = None
     try:
-        store._conn.execute(f"PRAGMA journal_mode={journal}")
-        assert store._conn.execute("PRAGMA journal_mode").fetchone()[0] == journal
         indexer = _indexer(store)
         layout = indexer.backend.layout_space_id(indexer.default_pool)
         await indexer.index_folders([str(root)])
         late = root / "late.png"
 
-        async def replace_and_embed() -> None:
-            # The folder is replaced, and a persisting embed indexes a file in the new one.
-            root.rename(tmp_path / "old")
-            root.mkdir()
+        async def embed_then_delete() -> None:
+            # A persisting embed indexes a file the walk missed, gone again before the prune
+            # looks it up: only its row's stamp, later than the walk's start, keeps the row.
             Image.new("RGB", (16, 16), color=(200, 10, 10)).save(late)
             await indexer.embed_images([str(late)], persist=True)
             assert store.get_file_meta(str(late.resolve()), layout) is not None
+            late.unlink()
 
-        if replaced == "mid-walk":
+        if written == "mid-walk":
             held = _HeldWalk(monkeypatch)
             task = asyncio.ensure_future(indexer.index_folders([str(root)]))
             await held.walking()
-            await replace_and_embed()
+            await embed_then_delete()
             held.release.set()
         else:
             stopped = asyncio.Event()
@@ -786,9 +794,10 @@ async def test_a_prune_never_forgets_a_row_written_after_its_walk_began(
             monkeypatch.setattr(asyncio, "sleep", sleep)
             task = asyncio.ensure_future(indexer.index_folders([str(root)]))
             await stopped.wait()
-            await replace_and_embed()
+            await embed_then_delete()
             go_on.set()
-        await task
+        assert (await task)["pruned"] == 0
+        assert held is None or not held.timed_out
         assert store.get_file_meta(str(late.resolve()), layout) is not None
     finally:
         if held is not None:
@@ -802,13 +811,11 @@ async def test_a_prune_never_forgets_a_row_written_after_its_walk_began(
 async def test_a_prune_keeps_a_row_another_connection_was_writing_as_its_walk_began(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped: str, journal: str, row: str
 ) -> None:
-    if journal == "delete":
-        # Where WAL is unavailable, every store keeps the rollback journal.
-        monkeypatch.setattr(MediaIndexStore, "_enable_wal_with_retry", lambda self: None)
     root = tmp_path / "notes"
     note = _notes(root, [10, 20])[0]
     away = tmp_path / "away.md"
-    store = MediaIndexStore(tmp_path / "index.db")
+    # Where WAL is unavailable, every store keeps the rollback journal.
+    store = _store_in(tmp_path, monkeypatch, journal)
     # Another process's store, on a connection of its own.
     other = MediaIndexStore(tmp_path / "index.db")
     # Its write stops as its transaction begins, before it takes the write lock, or as it
@@ -868,8 +875,8 @@ async def test_a_prune_keeps_a_row_another_connection_was_writing_as_its_walk_be
             held = _HeldWalk(monkeypatch)
             task = asyncio.ensure_future(indexer.index_folders([str(root)]))
             await held.walking()
-            # The walk missed the file; it is back, and the other writer commits its row now.
-            away.rename(note)
+            # The walk missed the file, still away as the prune looks it up again, and the
+            # other writer commits its row now: only the row's stamp keeps it.
             go_on.set()
             await writer
             held.release.set()
@@ -903,16 +910,6 @@ async def test_a_prune_keeps_a_row_another_connection_was_writing_as_its_walk_be
             held.release.set()
         other.close()
         store.close()
-
-
-def _store_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str) -> MediaIndexStore:
-    """A store on ``index.db`` keeping SQLite's ``journal`` (``wal`` or the rollback ``delete``)."""
-    if journal == "delete":
-        # Where WAL is unavailable, the store keeps the rollback journal.
-        monkeypatch.setattr(MediaIndexStore, "_enable_wal_with_retry", lambda self: None)
-    store = MediaIndexStore(tmp_path / "index.db")
-    assert store._conn.execute("PRAGMA journal_mode").fetchone()[0] == journal
-    return store
 
 
 def _record_failure(store: MediaIndexStore, layout: str, root: Path, path: Path) -> None:
@@ -1143,38 +1140,6 @@ async def test_a_prune_stops_once_the_folder_it_walked_is_replaced(
         ]
         assert store.get_file_failure(resolved[3], layout) is not None
     finally:
-        store.close()
-
-
-@pytest.mark.parametrize("journal", ["wal", "delete"])
-async def test_a_prune_keeps_a_row_written_during_its_walk_for_a_file_gone_since(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: str
-) -> None:
-    root = tmp_path / "notes"
-    _notes(root, [10])
-    late = root / "late.png"
-    store = _store_in(tmp_path, monkeypatch, journal)
-    held = _HeldWalk(monkeypatch)
-    try:
-        indexer = _indexer(store)
-        layout = indexer.backend.layout_space_id(indexer.default_pool)
-        held.release.set()
-        await indexer.index_folders([str(root)])
-        held.release.clear()
-        held.walked.clear()
-        task = asyncio.ensure_future(indexer.index_folders([str(root)]))
-        await held.walking()
-        # After the walk began, a persisting embed indexes a file it missed, gone again before
-        # the prune: the walk cannot tell its row is stale, so it stays.
-        Image.new("RGB", (16, 16), color=(200, 10, 10)).save(late)
-        await indexer.embed_images([str(late)], persist=True)
-        late.unlink()
-        held.release.set()
-        assert (await task)["pruned"] == 0
-        assert not held.timed_out
-        assert store.get_file_meta(str(late.resolve()), layout) is not None
-    finally:
-        held.release.set()
         store.close()
 
 
