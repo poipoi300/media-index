@@ -595,7 +595,8 @@ class MediaIndexClient:
     ) -> dict[str, Any]:
         """Index ``roots``; without ``excludes``, each folder keeps its registered exclusions.
 
-        With ``wait=False`` the reply names the request (``status`` follows it) and comes at once;
+        With ``wait=False`` the reply names the request and the daemon ``instance`` its id belongs
+        to (``status`` follows it while it reports that instance) and comes at once;
         ``confirm_above_bytes`` then asks for consent first, which ``confirmed_roots`` gives.
         """
         payload: dict[str, Any] = {

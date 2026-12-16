@@ -33,6 +33,7 @@ from media_index.multivector import (
     record_from_unit_vectors,
 )
 from media_index.protocol import DeviceUsed, PoolMode, make_layout_space_id
+from media_index.transformers_backend import composite_to_rgb
 
 DEFAULT_OMNIEVIE_MODEL_ID = "tencent/OmniEVIE-4B"
 TEXT_WINDOW_CHUNKS = 8  # matches omnievie.encoder.TEXT_WINDOW_CHUNKS (about 1K tokens)
@@ -302,7 +303,7 @@ class OmniEVIE4BBackend:
         """Photos, screenshots or rendered pages -> ST-HAC compressed records."""
         from omnievie import pooling
 
-        rgb = [img.convert("RGB") for img in images]
+        rgb = [composite_to_rgb(img) for img in images]
         return [
             record_from_unit_vectors(pooling.image(tokens, grid).numpy())
             for tokens, grid in self._image_token_batches(rgb, device=device)
@@ -383,7 +384,7 @@ class OmniEVIE4BBackend:
         for key, raw in items:
             try:
                 with Image.open(io.BytesIO(raw)) as img:
-                    decoded.append((key, img.convert("RGB")))
+                    decoded.append((key, composite_to_rgb(img)))
             except Exception as exc:
                 errors[key] = str(exc)
         records = self.encode_images_multi_vector([img for _, img in decoded], device=device)
