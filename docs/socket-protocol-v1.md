@@ -78,7 +78,7 @@ Request (the other fields as above):
 
 The reply comes at once; the request then runs in the background exactly as a `"wait": true` one does (same order, walk, prune, indexing, pause, `resume` and lease behaviour), and `status` `requests` follows it by id. Roots are resolved and checked first, as above (`invalid_request` for a loop, a NUL, an unknown `~user`).
 
-- **Joining.** When an unfinished (`waiting`, `running` or `paused`) request, made with either `wait`, has the same resolved roots, as a set, and the same other fields (`excludes` given or not and its list as given, `include_code` given or not and its value, `steps`, `batch_size`, `pool`, `device`), nothing new starts and the reply names it: `{"request": int, "state": "waiting"|"running"|"paused", "roots": [str], "joined": true}`, with that request's `roots`. No consent is asked for a join.
+- **Joining.** When an unfinished (`waiting`, `running` or `paused`) request, made with either `wait`, has the same resolved roots, as a set, and the same other fields (`excludes` given or not and its list as given, `include_code` given or not and its value, `steps`, `batch_size`, `pool`, `device`), nothing new starts and the reply names it: `{"request": int, "instance": str, "state": "waiting"|"running"|"paused", "roots": [str], "joined": true}`, with that request's `roots`, plus `pending_files`/`pending_bytes` when `confirm` was given and the request it joins started while this one was estimated. No consent is asked for a join.
 - **Consent**, only with `confirm` (`above_bytes`: a non-negative integer, required). The request is estimated as `estimate` estimates it, off the event loop, whenever `confirm` is given: its folders as resolved for the request, not resolved again, and pending for its own `pool`, so the estimate counts the work the request would do. Size consent is judged on the estimate taken when the request is admitted; a folder that changes between that estimate and the run's walk is not judged again. Unless `confirmed_roots`, as a set of strings, equals the resolved roots, each resolved root is checked, and `why` lists, in this order, each check that applies:
   - `"root"`: it is `/`;
   - `"home"`: it is the daemon user's home folder (`$HOME`, else the password database's), resolved;
@@ -86,7 +86,9 @@ The reply comes at once; the request then runs in the background exactly as a `"
   - `"size"`: the request's total `pending_bytes` exceeds `above_bytes`.
 
   If any applies, the reply is `{"state": "needs_consent", "why": [str], "roots": [str], "pending_files": int, "pending_bytes": int}` and nothing starts. To go ahead, repeat the request with `confirmed_roots` set to the `roots` shown; if a listed path now resolves elsewhere, the sets differ and consent is asked again for the new folders. An identical request that started while this one was estimated is joined instead.
-- Otherwise a new request starts: `{"request": int, "state": "waiting", "roots": [str], "joined": false}`, plus `pending_files`/`pending_bytes` when `confirm` was given. A new request has not taken its first step when the reply is made, so it is always `waiting`; `status` shows it move on.
+- Otherwise a new request starts: `{"request": int, "instance": str, "state": "waiting", "roots": [str], "joined": false}`, plus `pending_files`/`pending_bytes` when `confirm` was given. A new request has not taken its first step when the reply is made, so it is always `waiting`; `status` shows it move on.
+
+Every reply that names a request, new or joined, gives `instance`: the daemon's, as `status` `indexing.instance` reports it. Ids are unique only within an `instance`, so a client follows `request` only while `status` reports that same `instance`; once it changes, the daemon restarted and the request is gone, even if a new one now has its id.
 
 `confirm` and `confirmed_roots` are refused (`invalid_request`) with `"wait": true`; without `confirm`, `confirmed_roots` is ignored.
 

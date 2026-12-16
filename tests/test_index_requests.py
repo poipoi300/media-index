@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+import tempfile
 import threading
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
@@ -15,7 +16,7 @@ import pytest
 
 from media_index import indexer as indexer_module
 from media_index.backend import StubImageBackend
-from media_index.client import MediaIndexClient
+from media_index.client import AsyncMediaIndexClient, MediaIndexClient
 from media_index.gpu_manager import GpuResourceManager
 from media_index.indexer import MediaIndexer
 from media_index.protocol import ProtocolError
@@ -148,6 +149,7 @@ async def test_a_background_request_replies_at_once_and_runs_to_done(
         reply = await indexer.index_folders([str(root)], wait=False)
         assert reply == {
             "request": 1,
+            "instance": indexer.instance,
             "state": "waiting",
             "roots": [str(root.resolve())],
             "joined": False,
@@ -209,6 +211,7 @@ async def test_identical_requests_join_and_others_do_not(
         joined = await indexer.index_folders([str(other), str(alias)], wait=False)
         assert joined == {
             "request": first["request"],
+            "instance": indexer.instance,
             "state": "running",
             "roots": first["roots"],
             "joined": True,
@@ -291,6 +294,8 @@ async def test_a_request_started_while_another_was_estimated_is_joined(
     assert sorted(reply["joined"] for reply in replies) == [False, True]
     assert {reply["request"] for reply in replies} == {1}
     assert all(reply["pending_files"] == 1 for reply in replies)
+    instance = (await indexer.status())["indexing"]["instance"]
+    assert [reply["instance"] for reply in replies] == [instance] * 2
     await _settled(indexer)
     assert list(await _requests(indexer)) == [1]
 
@@ -731,6 +736,64 @@ async def test_the_socket_takes_wait_confirm_and_confirmed_roots(
     res = await server.dispatch(base)
     assert (res["state"], res["indexed"]) == ("idle", 0)
     assert "request" not in res
+
+
+@pytest.mark.usefixtures("local_mounts")
+async def test_every_reply_naming_a_request_names_the_instance_status_reports(
+    store: MediaIndexStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, other = tmp_path / "notes", tmp_path / "other"
+    _notes(root, [10])
+    _notes(other, [10])
+    held = _HeldWalk(monkeypatch)
+
+    async def ask(client: AsyncMediaIndexClient, folder: Path, **fields: Any) -> dict[str, Any]:
+        return await client.request(
+            {"cmd": "index_folders", "roots": [str(folder)], "wait": False, **fields}
+        )
+
+    async def instance(client: AsyncMediaIndexClient) -> str:
+        indexing = (await client.request({"cmd": "status"}))["indexing"]
+        return str(indexing["instance"])
+
+    sock_base = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    with tempfile.TemporaryDirectory(dir=sock_base, prefix="mi-") as sock_dir:
+        sock = Path(sock_dir) / "s.sock"
+        server = MediaIndexServer(_indexer(store), sock)
+        await server.start()
+        client = AsyncMediaIndexClient(sock)
+        try:
+            new = await ask(client, root)
+            await held.walking()
+            joined = await ask(client, root)
+            consented = await ask(client, other, confirm={"above_bytes": _LOTS})
+            consented_joined = await ask(client, other, confirm={"above_bytes": _LOTS})
+            first = await instance(client)
+            replies = [new, joined, consented, consented_joined]
+            assert [(r["request"], r["joined"]) for r in replies] == [
+                (1, False),
+                (1, True),
+                (2, False),
+                (2, True),
+            ]
+            assert [r["instance"] for r in replies] == [first] * len(replies)
+            held.release.set()
+            await _settled(server.indexer)
+        finally:
+            held.release.set()
+            await server.stop()
+
+        # A restarted daemon hands out the same id again, under another instance.
+        server = MediaIndexServer(_indexer(store), sock)
+        await server.start()
+        try:
+            again = await ask(client, root)
+            second = await instance(client)
+            assert (again["request"], again["instance"]) == (1, second)
+            assert second != first
+            await _settled(server.indexer)
+        finally:
+            await server.stop()
 
 
 def test_the_client_sends_wait_and_consent_only_when_asked(
