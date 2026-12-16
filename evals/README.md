@@ -208,6 +208,173 @@ video retrieval is not measured here. It is the default `--model` since this res
 library backend (not a CLI option) until it handles GPU yield leases and its storage key
 covers hybrid configurations.
 
+## `media-index#10` Calibrated Mixed-Corpus Rerun (pre-registered 2026-12-16)
+
+`#2` ranked every query against one mixed corpus, and OmniEVIE-4B lost mainly because its
+video-target scores sit below its general-query scores on other kinds. This rerun calibrates
+scores per item kind, fits the calibration without the evaluated queries, and repeats the
+OmniEVIE-4B vs Qwen3-VL-Embedding-2B comparison on fresh queries.
+[`calibrated_bakeoff.py`](calibrated_bakeoff.py) runs it and
+[`score_calibration.py`](score_calibration.py) holds the calibrators.
+
+```sh
+P=~/.cache/media-index/venvs/gpu-eval/bin/python
+$P -I evals/calibrated_bakeoff.py build      # CPU, fresh evaluation split
+HF_HUB_OFFLINE=1 $P -I evals/calibrated_bakeoff.py encode   # GPU, a few minutes
+$P -I evals/calibrated_bakeoff.py select     # CPU, fit split only; committed before evaluate
+$P -I evals/calibrated_bakeoff.py evaluate   # CPU, writes results/bakeoff_calibrated_v1.*
+```
+
+**Data.**
+
+- **Corpus:** the v1 corpus, unchanged. The split file references `public-bakeoff-v1/dataset.json`
+  by SHA-256 and never copies or resamples it, and `encode` reuses v1's frozen corpus vectors.
+- **Fit split:** the 400 v1 queries. They were evaluated in `#2` and drove this diagnosis, so
+  they are only used to fit and select the calibration.
+- **Evaluation split:** fresh queries (seed `20261216`, one generator per source stratum). A
+  candidate is dropped if any relevant item is missing from the corpus, if its normalized text
+  is shared with another candidate of its kind (two MSR-VTT clips share each of two captions)
+  or with a v1 query, or if it shares any relevant item with a v1 query. That leaves 200
+  Flickr30k captions, 128 ViDoRe V3 queries (64 per domain; computer science has only 64
+  page-disjoint English queries), 196 MSR-VTT clips (every eligible one) and 28 SciFact test
+  claims. The 28 are every fresh test claim whose abstracts are all in the 1000-abstract
+  corpus and not v1 targets; they cover 23 distinct abstracts. More claims would mean
+  re-encoding a larger text corpus. Train claims are not used, since they may be in the
+  models' training data. The built split's SHA-256 is `7997f29f…f81b45`.
+
+**Scores.** Each model is calibrated on the score production merges: OmniEVIE-4B's gated
+noise-floor MaxSim divided by `sum(w) * (1 + beta * (1 - theta))`, as in
+`gated_noise_floor_maxsim`, and Qwen3-VL's cosine. The gate weights sum to the query's token
+count, and the video-target query adds an instruction prefix, so v1's unnormalized sums do
+not order kinds the way production does. Those sums are kept only for the reproduction gate
+and one replication row.
+
+**Reproduction gate.** `encode` re-encodes the v1 queries with v1's code in one call, in v1's
+order (sentence-transformers sorts each call by length). It uses the torch Gated DeltaNet path
+and offline model snapshots, and records the snapshot revision. The frozen corpus vectors count
+as proven compatible if two conditions hold for each model:
+
+- every kind's MRR is within 0.002 of v1;
+- the top-10 lists overlap v1's by at least 0.95 on average.
+
+Otherwise `evaluate` refuses to run.
+
+**Calibrators.** Each one is a monotone map per item kind, so within-kind order never changes
+and the within-kind MRR is the ceiling for every calibrator.
+
+1. `none`: production scores as they are.
+2. `kind-zscore`: per item kind, subtract the mean and divide by the standard deviation of
+   every fit-split score on that kind.
+3. `kind-softmax`: per item kind, `a_k * s + b_k`, fitted by a listwise softmax over the whole
+   mixed corpus. Each fit query weighs the same; its loss is the log-sum-exp of all calibrated
+   scores minus the mean over its relevant items. The objective is convex, solved by Newton's
+   method with `b` fixed at 0 for the first kind.
+
+`query-zscore` (standardize each query's scores within each kind) is reported for information
+and cannot be selected. Production would need every item's score per kind, and it breaks
+down on kinds with only a few items. Rank fusion across kinds is not a candidate: merging
+per-kind ranks ties every kind's first result, which caps MRR far below the within-kind ceiling.
+
+**Selection (fit split only).** For each model, each of the three calibrators gets a 5-fold
+cross-validated macro MRR over the fit queries. Folds are stratified by kind, seed 0, and a
+fold is ranked by a calibrator fitted on the other four. The selected calibrator is the first
+in the list above whose score is at least the best minus 0.005. Every calibrator is then refit
+on all 400 queries. `select` writes the gate, the scores and every parameter to
+[`results/bakeoff_calibrated_v1_selection.json`](results/bakeoff_calibrated_v1_selection.json),
+which is committed before `evaluate` runs. `evaluate` never refits.
+
+**Decision rules, fixed before any query was encoded:**
+
+1. **Primary metric:** macro MRR over the four kinds on the evaluation split.
+2. **One decision comparison:** OmniEVIE-4B with its selected calibrator minus
+   Qwen3-VL-Embedding-2B with its selected calibrator. Paired bootstrap 95% CI, 10,000
+   resamples of evaluation queries within kind, seed 0, as in `#2`. The expected CI half-width
+   is about 0.03; text contributes most of the variance.
+3. **Backend decision:**
+   - **CI excludes 0 in OmniEVIE's favour:** OmniEVIE-4B is the better retrieval backend on
+     this stand-in. The production default still stays Qwen3-VL until three things are true:
+     production search applies the calibration, OmniEVIE's peak indexing VRAM fits the 16 GiB
+     budget (17.5 GiB in `#2`, `#15`), and the existing GPU-lease and storage-key
+     prerequisites are met. The README then records what would switch it.
+   - **CI includes 0 or favours Qwen3-VL:** Qwen3-VL-Embedding-2B stays.
+4. **Secondary comparisons, reported without decision weight:**
+   - each model's selected calibrator vs its own `none`;
+   - calibrated OmniEVIE vs uncalibrated Qwen3-VL;
+   - uncalibrated OmniEVIE vs uncalibrated Qwen3-VL.
+
+   Also reported: macro R@10 and R@1, per-kind MRR, the within-kind ceiling, the share of
+   top-10 slots per item kind, and every calibrator on the evaluation split (exploratory).
+
+Known limitations:
+
+- **Stand-in data.** Public data stands in for the personal catalog. Fitted per-kind parameters
+  depend on the corpus kind sizes and on the query mix (equal per kind here), and neither will
+  match a personal catalog.
+- **Same corpus.** The evaluation reuses the fit split's corpus, so it measures new queries on
+  the same index, not transfer to another catalog.
+- **Correlated queries.** ViDoRe queries come from a handful of documents (two PDFs in
+  computer science), and several SciFact claims share an abstract. The per-query bootstrap
+  therefore understates document-level uncertainty.
+- **Fixed calibrators.** CIs are conditional on the fitted calibrators; fit uncertainty is not
+  resampled.
+- **Qwen3-VL query prompt.** To reproduce `#2` and reuse v1's frozen corpus vectors, Qwen3-VL
+  runs with v1's shared-instruction encoder (`SentenceTransformerEncoder`) rather than the
+  later retrieval query instruction measured separately in
+  [`results/query_instruction_v1.md`](results/query_instruction_v1.md).
+
+### Result (2026-12-16)
+
+Reports: [`results/bakeoff_calibrated_v1.md`](results/bakeoff_calibrated_v1.md),
+[`results/bakeoff_calibrated_v1.json`](results/bakeoff_calibrated_v1.json),
+[`results/bakeoff_calibrated_v1_selection.json`](results/bakeoff_calibrated_v1_selection.json).
+
+| Model | Calibration | Macro MRR | Macro R@10 | Image | Page | Video | Text | Within-kind |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| OmniEVIE-4B | `kind-softmax` (selected) | **0.857** | **0.956** | 0.960 | 0.847 | 0.791 | 0.831 | 0.867 |
+| OmniEVIE-4B | `none` (production score) | 0.670 | 0.736 | 0.970 | 0.856 | 0.023 | 0.831 | 0.867 |
+| Qwen3-VL-Embedding-2B | `kind-softmax` (selected) | 0.773 | 0.926 | 0.917 | 0.675 | 0.712 | 0.787 | 0.785 |
+| Qwen3-VL-Embedding-2B | `none` (production score) | 0.721 | 0.911 | 0.760 | 0.598 | 0.740 | 0.787 | 0.785 |
+
+- **Reproduction gate and selection (fit split only).** Both models passed the v1 reproduction
+  gate against the frozen corpus vectors with `0.0000` per-kind MRR delta, `1.000` mean top-10
+  overlap, and `100.0%` identical first relevant ranks (OmniEVIE revision `5a23e3fe`, Qwen3-VL
+  revision `9f2f7e71`). On 5-fold CV over the 400 fit queries, both selected `kind-softmax`:
+  OmniEVIE `0.688` (`none`) → `0.852` (`kind-zscore`) → `0.864` (`kind-softmax`); Qwen3-VL
+  `0.781` → `0.781` → `0.821`. The selection file was committed before `evaluate` ran.
+- **Decision comparison (rule 2): OmniEVIE-4B (`kind-softmax`) wins retrieval on this stand-in.**
+  Calibrated OmniEVIE minus calibrated Qwen3-VL is **+0.084 [+0.062, +0.107]** macro MRR
+  (macro R@10 **+0.030 [+0.014, +0.048]**). Both models reach within `0.012` of their
+  within-kind ceilings (`0.867` and `0.785`), and calibrated OmniEVIE leads on all four kinds
+  (photos `+0.043`, pages `+0.171`, video `+0.079`, text `+0.043`).
+- **Why calibration mattered (secondary comparisons).**
+  - Under production's normalized `gated_noise_floor_maxsim` (`none`), OmniEVIE's video MRR
+    falls to `0.023` (vs `0.245` under v1's unnormalized sum) because dividing by the
+    video-target query's longer instruction-prefix weight sum pushes video scores even further
+    below general-query scores (`76%` photos and `1%` videos in video queries' top-10; OmniEVIE
+    `none` minus Qwen3-VL `none` is `−0.051 [−0.077, −0.025]`).
+  - `kind-softmax` lifts OmniEVIE by `+0.187 [+0.174, +0.200]` macro MRR (video MRR `0.023` →
+    `0.791`, video share of video queries' top-10 `0.01` → `0.78`; calibrated OmniEVIE vs
+    uncalibrated Qwen3-VL is `+0.136 [+0.112, +0.161]`). One trade-off: OmniEVIE's image
+    queries pull videos into `49%` of top-10 slots (mostly ranks 2–10 behind the rank-1 photo,
+    nudging image MRR from `0.970` to `0.960`).
+  - `kind-softmax` also improves Qwen3-VL by `+0.052 [+0.039, +0.065]` (`0.721` → `0.773`),
+    reducing videos in image queries' top-10 from `69%` to `28%` and raising image MRR (`0.760`
+    → `0.917`) and page MRR (`0.598` → `0.675`) at a small video cost (`0.740` → `0.712`).
+  - Unsupervised `kind-zscore` recovers most of OmniEVIE's loss (`0.841` macro MRR, video
+    `0.706`), whereas exploratory `query-zscore` degrades both models (`0.607` and `0.408`) by
+    promoting low-variance irrelevant kinds.
+- **Backend decision (rule 3): production default stays `Qwen/Qwen3-VL-Embedding-2B`.**
+  Calibration reverses `#2`'s retrieval ranking on this stand-in, showing OmniEVIE-4B's loss was
+  miscalibration rather than retrieval quality, but the production default does not switch yet.
+  Switching production search to OmniEVIE-4B requires all three prerequisites from rule 3:
+  1. Production search applies per-kind score calibration (`kind-softmax` needs labelled queries
+     and depends on the corpus/query mix; `kind-zscore` reaches `0.841` from unlabelled score
+     statistics alone but still depends on the corpus mix).
+  2. OmniEVIE's peak indexing VRAM fits the 16 GiB coexistence budget (`17.5 GiB` on mixed page
+     sizes in `#2`, tracked in `#15`).
+  3. OmniEVIE supports GPU yield leases and hybrid storage keys (it failed `#2`'s PCA layout
+     gate on `imagenette-test` and would need a separate layout pass).
+
 ## `media-index#3` Live GPU Audio Bakeoff (pre-registered 2026-12-04)
 
 There are no personal labelled recordings yet, so [`audio_bakeoff.py`](audio_bakeoff.py)
@@ -329,6 +496,132 @@ validation CSV, `zenodo.org/records/4783391`); captioners never see the captions
   preload.
 - Clotho MRR embeds each window document with OmniEVIE-4B, as pre-registered, although
   `#2` selected Qwen3-VL-Embedding-2B.
+
+## `media-index#17` Whisper Repetition Loops (pre-registered 2026-12-16)
+
+In `#3`, large-v3 on the GPU transcribed most utterances correctly and then decoded the
+trailing audio again, with its own text as the prompt, repeating the last clause or sentence
+(or, once, "in the name of Jesus Christ the Father and the Son and the Holy Spirit…").
+[`asr_loops.py`](asr_loops.py) tries the issue's three remedies on the same 200 LibriSpeech
+utterances and references, through the production `FasterWhisperAsrBackend.transcribe` (word
+timestamps, VAD filter). A `DecodeProbe` stands in for the loaded model to add the condition's
+options to that call and to record each segment's decoding temperature; production code is
+unchanged.
+
+```sh
+# gpu-eval venv; one GPU job at a time
+HF_HUB_OFFLINE=1 python evals/asr_loops.py run-all
+python evals/asr_loops.py report --out evals/results/asr_loops_v1
+```
+
+**Conditions**, all CUDA float16: {`large-v3`, `large-v3-turbo`} × `condition_on_previous_text`
+{True (production), False} × `hallucination_silence_threshold` {None (production), 2.0 s},
+each with seeds 0, 1 and 2 (`ctranslate2.set_random_seed` before the model loads; faster-whisper
+samples only when a window's output compresses above 2.4 or scores below −1 and it re-decodes at
+a higher temperature). Weights: `Systran/faster-whisper-large-v3` @ `edaa852` and
+`mobiuslabsgmbh/faster-whisper-large-v3-turbo` @ `0a363e9` (MIT, the CTranslate2 conversion of
+`openai/whisper-large-v3-turbo` that faster-whisper 1.2.1 maps `large-v3-turbo` to; `model.bin`
+SHA-256 `e76620f8…c018da`). Each run is one process. Its rows are written per utterance and the
+file is renamed when the run completes. An interrupted run restarts instead of resuming, because
+the sampler state carries from one utterance to the next.
+
+**Loop**, on words from the `#3` normalizer with quote marks stripped from their ends (so a
+stray `'` is not a word), fixed before the runs:
+
+- `repeat`: a word 4-gram occurs at least twice in the hypothesis and more often than in the
+  reference;
+- `runaway`: the hypothesis is at least max(5, ⌈25%⌉ of the reference) words longer;
+- `appended`: at least 3 words follow the end of the reference in a minimum-edit alignment.
+
+On the cached `#3` runs this flags 14 of 200 large-v3 hypotheses (13 repeating/runaway plus 1
+`appended`-only ending "…what it should be To be continued...", vs the issue's informal "10" under
+an unstated rule), 1 for small on CPU int8 (the repeat the `#3` result mentions) and 0 for small
+on CUDA. Every utterance without a
+loop in those runs ends with 0 or 1 inserted words. The report lists every flagged utterance and
+every unflagged one above 20% WER, so the count can be audited. 1 or 2 words after the end of
+the reference are counted separately as *short appends*, a diagnostic outside the bar: large-v3
+has 31 in `#3`, 25 of them a lone "you", against 2 and 1 for small (misheard last words).
+
+**Decision rule** (the issue's bar, made exact): a configuration meets it if, in each of its
+three seeds, all 200 utterances are transcribed without an exception, the corpus has at most 139
+word errors (small on CPU int8 in `#3`, WER 3.40%), no utterance loops, and every word timestamp
+is monotonic and in range. Every configuration that meets it is recorded, and the one with the
+lowest mean WER is named best on this set. Paired bootstrap CIs against small are descriptive:
+they are not adjusted for picking the best of eight, so no configuration is called better than
+small. If no configuration meets the bar but one would with the quote-aware normalizer (small on
+CPU int8 scores the same 139 either way), the report says so and names the miss a normalizer
+artifact. This is one selected set of 200 read-speech utterances, so nothing here changes a
+production default.
+
+**Harness checks**, also fixed before the runs: the production decode (large-v3, True, None)
+must loop on at least 5 utterances in every seed, and its hypotheses should equal the `#3` run's
+wherever no segment was sampled. Hypotheses should differ across seeds only where a segment
+was sampled. The report also counts how many hypotheses the 2.0 s threshold changed. With production
+`vad_filter=True` (`min_silence_duration_ms=2000`, `speech_pad_ms=400`, chunks joined before
+decoding), no pause of 2 s or more reaches the decoder on any input (short clips or long
+recordings): silences of 2 s or more shrink to ~0.8 s, so a 2.0 s threshold acts only through
+its window-edge clauses on anomalous segments. Testing its pause clauses requires a threshold
+under ~0.8 s or `vad_filter=False`.
+
+**Reported beside the bar:** ΔWER against small on CPU int8 and against small on CUDA fp16 (what
+production runs: 3.15% WER, RTF 0.017 in `#3`), loops per seed, sampled utterances, WER with
+quote marks stripped from word ends (the `#3` normalizer keeps them, so large-v3's nested quotes,
+`"'So it is,' said Anders.`, cost 2 errors on a correct 5-word transcript), WER without looping
+utterances, short appends, hypotheses with digits (references spell numbers out), RTF without
+the first utterance (one pass per seed, descriptive), and peak process VRAM. CIs resample
+utterances; the 200 come from 40 speakers, so they are somewhat narrower than a speaker-level
+bootstrap would give.
+
+### Result (2026-12-16)
+
+Report: [`results/asr_loops_v1.md`](results/asr_loops_v1.md). 24 runs at harness commit
+`ecacaea`, one process each, 20 minutes on the RTX 5090 with sibling jobs sharing the card at
+times (flagged next to RTF).
+
+| Configuration (CUDA fp16) | WER % mean [min, max] | Loops per seed | Short appends | ΔWER pp vs small CPU int8 | ΔWER pp vs small CUDA | Peak VRAM MiB | Bar |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| turbo, `condition_on_previous_text=False`, threshold 2.0 | **2.09** [2.08, 2.10] | 0 / 0 / 0 | 2 / 2 / 1 | −1.30 [−2.05, −0.66] | −1.06 [−1.56, −0.57] | 2720 | yes |
+| turbo, production decode | **2.10** [2.10, 2.10] | 0 / 0 / 0 | 2 / 2 / 2 | −1.30 [−2.04, −0.65] | −1.05 [−1.56, −0.56] | 2720 | yes |
+| turbo, threshold 2.0 | **2.10** [2.10, 2.10] | 0 / 0 / 0 | 2 / 2 / 2 | −1.30 [−2.04, −0.65] | −1.05 [−1.56, −0.56] | 2720 | yes |
+| turbo, `condition_on_previous_text=False` | **2.14** [2.10, 2.22] | 0 / 0 / 1 | 2 / 2 / 1 | −1.26 [−2.01, −0.60] | −1.01 [−1.54, −0.51] | 2720 | no |
+| large-v3, `condition_on_previous_text=False` (± threshold) | **4.06** [4.06, 4.06] | 10 / 10 / 10 | 27 | +0.66 [−0.29, +1.53] | +0.90 [+0.19, +1.63] | 4576 | no |
+| large-v3, production decode (± threshold) | **9.89** [9.36, 10.51] | 13 / 14 / 15 | 30–31 | +6.50 [+3.18, +10.22] | +6.74 [+3.49, +10.38] | 5664 | no |
+
+For reference, `#3` scored small at 3.40% on CPU int8 (1 loop) and 3.15% on CUDA fp16 (0 loops,
+1312 MiB). CIs are unadjusted paired bootstraps (see above).
+
+- **The bar is met by large-v3-turbo, and the model swap is what does it.** Turbo with the
+  production decode options meets it (86 of 4090 words wrong in every seed, against small's
+  139), as do two of its three decode variants. Turbo with `condition_on_previous_text=False` alone
+  misses it by one loop in one seed. The lowest mean WER, turbo with both options, is within one
+  word error of turbo with production decoding, which is no difference on this set. RTF was about
+  0.015 for every turbo run against 0.017 for small on CUDA in `#3`, but that is one pass per
+  seed on a busy host and is not a speed claim.
+- **No loop in three seeds is not "never loops".** In every turbo configuration the tail of one
+  utterance (`2961-960-0000`) fails faster-whisper's log-probability check at temperature 0 and is
+  re-decoded by sampling. Most draws append a lone "you" or "Yes." (a short append). One, with
+  `condition_on_previous_text=False` and seed 2, appended "We'll see you next time. Thanks."
+  The 2.0 s threshold removed that segment in the same seed.
+- **`condition_on_previous_text=False` does not fix large-v3.** Without its own text as the
+  prompt, large-v3 stops repeating itself and instead ends 10 utterances with "Thank you for
+  watching.", "Thanks for watching!" or "We'll be right back.", every seed alike, at temperature
+  0. WER falls from 9.89% to 4.06%, still above small.
+- **`hallucination_silence_threshold=2.0` changed no large-v3 hypothesis** in any seed, and
+  one turbo hypothesis (above). With production VAD (`min_silence_duration_ms=2000`,
+  `speech_pad_ms=400`, chunks joined before decoding), no pause of 2 s or more reaches the decoder
+  on any input, so a 2.0 s threshold can act only at window edges (which is how it dropped the one
+  turbo tail). That null result carries over to long recordings under production VAD; testing the
+  pause clauses in `#35` requires a threshold under ~0.8 s or `vad_filter=False`.
+- **Harness checks passed.** The production decode looped on 13, 14 and 15 utterances (at least
+  5 required) and matched the `#3` hypothesis on 190 of 191, 190 of 191 and 190 of 190
+  utterances decoded at temperature 0. The one mismatch, `4970-29093-0004` (`#3` appended "To be
+  continued..."), re-decodes its tail by sampling on every run (log probability −1.19 at
+  temperature 0, per faster-whisper's debug log); the sampled text was dropped in these runs, so
+  the probe saw no sampled segment. Every hypothesis that differs across seeds has a sampled
+  segment.
+- **What this does not show.** This is the 200-utterance set the configurations were picked
+  on, read speech only, with large-v3's loop failure as the selection criterion. Production keeps
+  small; switching the GPU default to turbo needs held-out audio first (`#35`).
 
 ## Extending for `media-index#2` (Full 4-Modality Bakeoff)
 

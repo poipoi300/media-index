@@ -84,6 +84,7 @@ WRITE_HELPERS: dict[str, Callable[[MediaIndexStore], object]] = {
             )
         ]
     ),
+    "clear_alpha_unchecked": lambda s: s.clear_alpha_unchecked("space", [("/a.png", 1, 1)]),
 }
 
 
@@ -164,6 +165,7 @@ EMPTY_INPUT: dict[str, Callable[[MediaIndexStore], object]] = {
     "upsert_v2_variant": lambda s: s.upsert_v2_variant(
         sha256="d", layout_space_id="space", extraction_key="ext", vector=_VEC, units=[]
     ),
+    "clear_alpha_unchecked": lambda s: s.clear_alpha_unchecked("space", []),
 }
 
 
