@@ -13,11 +13,12 @@
 
 ### Stage Timing Breakdown (`full-12g`, limiter evidence)
 
-- Wall time: **1758.6 s** (1.404 pages/s across 2470 pages, `chunk_size=16`)
-- PIL decode: `69.7 s` (4.2%)
-- Processor + GPU forward: `1143.8 s` (68.9%)
-- CPU ST-HAC pooling (`pooling.image`): `446.4 s` (26.9%)
-- Mean GPU utilization: `64.52%`
+- Wall time: **1758.6 s** (1.404 pages/s across 2470 pages, `chunk_size=16`) (shared-host figure: 3 foreign compute PIDs up to 6418 MiB overlapped during the 29 min pass; per-process VRAM is isolated and clean throughput comes from `abba-mixed`)
+- PIL decode: `69.7 s` (4.0% of wall time)
+- GPU forward (`model._run`): `1143.8 s` (65.0% of wall time)
+- CPU ST-HAC pooling (`pooling.image`): `446.4 s` (25.4% of wall time)
+- Processor + host overhead (`wall - stages`): `98.7 s` (5.6% of wall time)
+- Mean device GPU utilization: `64.52%`
 
 ### Actual Shape & Token Statistics (`full-12g`)
 
@@ -60,6 +61,7 @@
 - `full_12g_parity_mean_cos_ge_0995`: **PASS**
 - `full_12g_parity_p01_cos_ge_099`: **PASS**
 - `mixed_16g_zero_errors`: **PASS**
+- `mixed_16g_complete`: **PASS**
 - `mixed_16g_all_under_16gib`: **PASS**
 - `mixed_16g_exercises_multi_page_batches`: **PASS**
 - `abba_zero_errors`: **PASS**

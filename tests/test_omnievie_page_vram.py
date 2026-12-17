@@ -15,12 +15,14 @@ if str(_REPO) not in sys.path:
 
 from evals.omnievie_page_vram import (  # noqa: E402
     CONDITIONS,
+    build_checkpoint_payload,
     build_report,
     check_record_invariants,
     compare_page_centroids,
     evaluate_gates,
     exact_mannwhitney_u_pvalue,
     is_competing_compute_process,
+    load_checkpoint_state,
     merge_peak,
     parse_nvidia_smi_compute_apps,
     render_markdown,
@@ -211,3 +213,53 @@ def test_build_report_and_render_markdown(tmp_path: Path) -> None:
     # Resumed run must fail the unbroken-run gate.
     resumed = dict(full_payload, resumed_from=16)
     assert evaluate_gates(resumed, None, None)["passed"] is False
+
+    # Incomplete or low-VRAM-aborted mixed-16g must fail the mixed_16g_complete gate.
+    mixed_aborted = {
+        "items_total": 160,
+        "items_encoded": 64,
+        "aborted_low_vram": True,
+        "error_count": 0,
+        "vram_mib": {
+            "peak_allocated": 11100.0,
+            "peak_reserved": 13400.0,
+            "peak_process_nvml": 14100.0,
+        },
+        "shape_stats": {"max_batch_size_executed": 3},
+    }
+    mixed_gates = evaluate_gates(full_payload, mixed_aborted, None)
+    assert mixed_gates["checks"]["mixed_16g_complete"] is False
+    assert mixed_gates["passed"] is False
+
+
+def test_checkpoint_payload_roundtrip_preserves_flat_resume_keys(tmp_path: Path) -> None:
+    """Flat checkpoint schema matches every key read on resume after an abort."""
+    ckpt = tmp_path / "checkpoint.json"
+    payload = build_checkpoint_payload(
+        condition="full-12g",
+        items_done=160,
+        items_total=2470,
+        items_timed=160,
+        resumed_from=0,
+        wall_seconds=112.5,
+        decode_seconds=4.0,
+        forward_seconds=74.0,
+        pooling_seconds=25.0,
+        peak_allocated_mib=9920.1,
+        peak_reserved_mib=10784.0,
+        peak_process_vram_mib=11432.0,
+        forward_batch_size_counts={1: 160},
+        actual_grid_by_size={"1700x2200": {"grid_thw": [1, 138, 106]}},
+        max_visual_tokens_per_forward=3796,
+        errors=[],
+    )
+    ckpt.write_text(json.dumps(payload), encoding="utf-8")
+    loaded = load_checkpoint_state(ckpt)
+    assert loaded["decode_seconds"] == 4.0
+    assert loaded["forward_seconds"] == 74.0
+    assert loaded["pooling_seconds"] == 25.0
+    assert loaded["peak_allocated_mib"] == 9920.1
+    assert loaded["peak_reserved_mib"] == 10784.0
+    assert loaded["peak_process_vram_mib"] == 11432.0
+    assert loaded["forward_batch_size_counts"] == {"1": 160}
+    assert loaded["max_visual_tokens_per_forward"] == 3796

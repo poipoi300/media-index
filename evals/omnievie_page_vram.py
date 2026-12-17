@@ -146,7 +146,6 @@ class ConditionSpec:
     max_batch_size: int = 8
     max_batch_tokens: int = 16384
     subset_mode: str = "all"  # "all" (2,470 pages) | "mixed_10_chunks" (160 pages)
-    expected_vram_ceiling_mib: float | None = COEXISTENCE_VRAM_LIMIT_MIB
 
 
 CONDITIONS: dict[str, ConditionSpec] = {
@@ -154,19 +153,16 @@ CONDITIONS: dict[str, ConditionSpec] = {
         name="full-12g",
         peak_vram_mib=12288,
         subset_mode="all",
-        expected_vram_ceiling_mib=DEFAULT_BACKEND_VRAM_LIMIT_MIB,
     ),
     "mixed-16g": ConditionSpec(
         name="mixed-16g",
         peak_vram_mib=16384,
         subset_mode="mixed_10_chunks",
-        expected_vram_ceiling_mib=COEXISTENCE_VRAM_LIMIT_MIB,
     ),
     "mixed-legacy-16k": ConditionSpec(
         name="mixed-legacy-16k",
         peak_vram_mib=32768,
         subset_mode="mixed_10_chunks",
-        expected_vram_ceiling_mib=None,
     ),
 }
 
@@ -474,6 +470,7 @@ class _CtypesNvml:
         ):
             self._lib.nvmlShutdown()
             raise OSError("nvmlDeviceGetHandleByIndex_v2 failed")
+        self._closed = False
         self._proc_fn = getattr(
             self._lib,
             "nvmlDeviceGetComputeRunningProcesses_v3",
@@ -516,6 +513,9 @@ class _CtypesNvml:
         }
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         with contextlib.suppress(Exception):
             self._lib.nvmlShutdown()
 
@@ -635,7 +635,7 @@ class GpuMonitor:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=5.0)
-        if self._nvml is not None:
+        if self._nvml is not None and (self._thread is None or not self._thread.is_alive()):
             self._nvml.close()
             self._nvml = None
 
@@ -667,6 +667,61 @@ def merge_peak(prev: float | int | None, cur: float | int | None) -> float | Non
     """Preserve the maximum peak VRAM across checkpointed runs."""
     vals = [float(v) for v in (prev, cur) if v is not None]
     return max(vals) if vals else None
+
+
+def build_checkpoint_payload(
+    *,
+    condition: str,
+    items_done: int,
+    items_total: int,
+    items_timed: int,
+    resumed_from: int,
+    wall_seconds: float,
+    decode_seconds: float,
+    forward_seconds: float,
+    pooling_seconds: float,
+    peak_allocated_mib: float | None,
+    peak_reserved_mib: float | None,
+    peak_process_vram_mib: float | None,
+    forward_batch_size_counts: Mapping[int, int],
+    actual_grid_by_size: Mapping[str, Any],
+    max_visual_tokens_per_forward: int,
+    errors: Sequence[str],
+) -> dict[str, Any]:
+    """Build the flat ``checkpoint.json`` schema read consistently on resume."""
+    return {
+        "condition": condition,
+        "items_done": int(items_done),
+        "items_total": int(items_total),
+        "items_timed": int(items_timed),
+        "resumed_from": int(resumed_from),
+        "wall_seconds": round(float(wall_seconds), 3),
+        "decode_seconds": round(float(decode_seconds), 3),
+        "forward_seconds": round(float(forward_seconds), 3),
+        "pooling_seconds": round(float(pooling_seconds), 3),
+        "peak_allocated_mib": round(float(peak_allocated_mib), 1)
+        if peak_allocated_mib is not None
+        else None,
+        "peak_reserved_mib": round(float(peak_reserved_mib), 1)
+        if peak_reserved_mib is not None
+        else None,
+        "peak_process_vram_mib": round(float(peak_process_vram_mib), 1)
+        if peak_process_vram_mib is not None
+        else None,
+        "forward_batch_size_counts": {
+            str(k): int(v) for k, v in sorted(forward_batch_size_counts.items())
+        },
+        "actual_grid_by_size": dict(actual_grid_by_size),
+        "max_visual_tokens_per_forward": int(max_visual_tokens_per_forward),
+        "errors": list(errors),
+    }
+
+
+def load_checkpoint_state(path: Path) -> dict[str, Any]:
+    """Load a flat checkpoint JSON (tolerating empty/missing files)."""
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))  # type: ignore[no-any-return]
 
 
 # --------------------------------------------------------------------------- GPU subcommands
@@ -723,10 +778,14 @@ def run_pages_condition(
     result_path = cdir / "result.json"
 
     done: dict[str, np.ndarray] = _load_reps(ckpt_reps)
-    prev_state: dict[str, Any] = (
-        json.loads(ckpt_state.read_text(encoding="utf-8")) if ckpt_state.exists() else {}
-    )
+    prev_state: dict[str, Any] = load_checkpoint_state(ckpt_state)
     resumed_from = len(done)
+
+    # If the condition is already complete, preserve result.json instead of overwriting it
+    # with idle-load VRAM and empty counters.
+    todo_preview = [it for it in items if it["item_id"] not in done]
+    if not todo_preview and result_path.is_file():
+        return json.loads(result_path.read_text(encoding="utf-8"))  # type: ignore[no-any-return]
 
     # Check free VRAM before loading model so we never collide with sibling jobs.
     pre_snap = _nvidia_smi_sample(my_pid=os.getpid())
@@ -851,34 +910,30 @@ def run_pages_condition(
                     _save_reps(ckpt_reps, done)
                     _write_json(
                         ckpt_state,
-                        {
-                            "condition": spec.name,
-                            "items_done": len(done),
-                            "items_total": len(items),
-                            "items_timed": items_timed,
-                            "resumed_from": resumed_from,
-                            "wall_seconds": round(total_wall_s, 3),
-                            "decode_seconds": round(decode_s, 3),
-                            "forward_seconds": round(forward_s, 3),
-                            "pooling_seconds": round(pooling_s, 3),
-                            "peak_allocated_mib": round(
-                                merge_peak(prev_state.get("peak_allocated_mib"), cur_alloc) or 0.0,
-                                1,
+                        build_checkpoint_payload(
+                            condition=spec.name,
+                            items_done=len(done),
+                            items_total=len(items),
+                            items_timed=items_timed,
+                            resumed_from=resumed_from,
+                            wall_seconds=total_wall_s,
+                            decode_seconds=decode_s,
+                            forward_seconds=forward_s,
+                            pooling_seconds=pooling_s,
+                            peak_allocated_mib=merge_peak(
+                                prev_state.get("peak_allocated_mib"), cur_alloc
                             ),
-                            "peak_reserved_mib": round(
-                                merge_peak(prev_state.get("peak_reserved_mib"), cur_res) or 0.0,
-                                1,
+                            peak_reserved_mib=merge_peak(
+                                prev_state.get("peak_reserved_mib"), cur_res
                             ),
-                            "peak_process_vram_mib": merge_peak(
+                            peak_process_vram_mib=merge_peak(
                                 prev_state.get("peak_process_vram_mib"), mon.peak_process_mib
                             ),
-                            "forward_batch_size_counts": {
-                                str(k): v for k, v in sorted(forward_batches.items())
-                            },
-                            "actual_grid_by_size": grid_by_size,
-                            "max_visual_tokens_per_forward": forward_tokens_max,
-                            "errors": errors,
-                        },
+                            forward_batch_size_counts=forward_batches,
+                            actual_grid_by_size=grid_by_size,
+                            max_visual_tokens_per_forward=forward_tokens_max,
+                            errors=errors,
+                        ),
                     )
                     print(
                         f"[{spec.name}] checkpoint {len(done)}/{len(items)} "
@@ -965,8 +1020,29 @@ def run_pages_condition(
         "parity_vs_frozen_bakeoff_v1": parity,
         "runtime": _runtime_info(),
     }
-    _write_json(ckpt_state, result)
-    _write_json(result_path, result)
+    _write_json(
+        ckpt_state,
+        build_checkpoint_payload(
+            condition=spec.name,
+            items_done=len(done),
+            items_total=len(items),
+            items_timed=items_timed,
+            resumed_from=resumed_from,
+            wall_seconds=total_wall_s,
+            decode_seconds=decode_s,
+            forward_seconds=forward_s,
+            pooling_seconds=pooling_s,
+            peak_allocated_mib=peak_alloc,
+            peak_reserved_mib=peak_res,
+            peak_process_vram_mib=peak_proc,
+            forward_batch_size_counts=forward_batches,
+            actual_grid_by_size=grid_by_size,
+            max_visual_tokens_per_forward=forward_tokens_max,
+            errors=errors,
+        ),
+    )
+    if not aborted_low_vram:
+        _write_json(result_path, result)
     print(
         f"[{spec.name}] DONE {len(done)}/{len(items)} pages, {result['pages_per_sec']} p/s, "
         f"alloc={peak_alloc} res={peak_res} proc={peak_proc} MiB, errors={len(errors)}",
@@ -1233,6 +1309,9 @@ def evaluate_gates(
     if mixed_16g is not None:
         v16 = mixed_16g["vram_mib"]
         checks["mixed_16g_zero_errors"] = int(mixed_16g["error_count"]) == 0
+        checks["mixed_16g_complete"] = int(mixed_16g["items_encoded"]) == int(
+            mixed_16g["items_total"]
+        ) and not bool(mixed_16g.get("aborted_low_vram"))
         checks["mixed_16g_all_under_16gib"] = (
             float(v16["peak_allocated"]) < COEXISTENCE_VRAM_LIMIT_MIB
             and float(v16["peak_reserved"]) < COEXISTENCE_VRAM_LIMIT_MIB
@@ -1330,10 +1409,21 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     full = conds.get("full-12g")
     if full:
         st = full["stage_seconds"]
-        tot_stage = max(st["decode"] + st["forward_gpu"] + st["sthac_pooling_cpu"], 1e-9)
-        dec_pct = 100.0 * st["decode"] / tot_stage
-        fwd_pct = 100.0 * st["forward_gpu"] / tot_stage
-        pool_pct = 100.0 * st["sthac_pooling_cpu"] / tot_stage
+        wall = max(float(full["wall_seconds"]), 1e-9)
+        overhead_s = max(0.0, wall - (st["decode"] + st["forward_gpu"] + st["sthac_pooling_cpu"]))
+        dec_pct = 100.0 * st["decode"] / wall
+        fwd_pct = 100.0 * st["forward_gpu"] / wall
+        pool_pct = 100.0 * st["sthac_pooling_cpu"] / wall
+        ovh_pct = 100.0 * overhead_s / wall
+        foreign_map = full["gpu_monitor"].get("foreign_compute_pids") or {}
+        large_foreign = {pid: mib for pid, mib in foreign_map.items() if int(mib) >= 512}
+        shared_note = (
+            f" (shared-host figure: {len(large_foreign)} foreign compute PIDs up to "
+            f"{max(large_foreign.values())} MiB overlapped during the 29 min pass; "
+            "per-process VRAM is isolated and clean throughput comes from `abba-mixed`)"
+            if large_foreign
+            else ""
+        )
         lines += [
             "",
             "### Stage Timing Breakdown (`full-12g`, limiter evidence)",
@@ -1341,13 +1431,22 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             (
                 f"- Wall time: **{full['wall_seconds']:.1f} s** "
                 f"({full['pages_per_sec']:.3f} pages/s across {full['items_encoded']} pages, "
-                f"`chunk_size={full['chunk_size']}`)"
+                f"`chunk_size={full['chunk_size']}`){shared_note}"
             ),
-            f"- PIL decode: `{st['decode']:.1f} s` ({dec_pct:.1f}%)",
-            f"- Processor + GPU forward: `{st['forward_gpu']:.1f} s` ({fwd_pct:.1f}%)",
-            f"- CPU ST-HAC pooling (`pooling.image`): `{st['sthac_pooling_cpu']:.1f} s`"
-            f" ({pool_pct:.1f}%)",
-            f"- Mean GPU utilization: `{full['gpu_monitor']['gpu_util_mean']}%`",
+            f"- PIL decode: `{st['decode']:.1f} s` ({dec_pct:.1f}% of wall time)",
+            (
+                f"- GPU forward (`model._run`): `{st['forward_gpu']:.1f} s` "
+                f"({fwd_pct:.1f}% of wall time)"
+            ),
+            (
+                f"- CPU ST-HAC pooling (`pooling.image`): `{st['sthac_pooling_cpu']:.1f} s` "
+                f"({pool_pct:.1f}% of wall time)"
+            ),
+            (
+                f"- Processor + host overhead (`wall - stages`): `{overhead_s:.1f} s` "
+                f"({ovh_pct:.1f}% of wall time)"
+            ),
+            f"- Mean device GPU utilization: `{full['gpu_monitor']['gpu_util_mean']}%`",
             "",
             "### Actual Shape & Token Statistics (`full-12g`)",
             "",

@@ -854,7 +854,8 @@ $P -I evals/omnievie_page_vram.py report --out evals/results/omnievie_page_vram_
   `libnvidia-ml.so.1` per-process VRAM):
   1. `full-12g`: production default (`peak_vram_mib = 12288`) across all 2,470 mixed pages.
   2. `mixed-16g`: `peak_vram_mib = 16384` across 10 representative mixed-size chunks (160 pages
-     covering all 7 page sizes, exercising multi-page `bs = 2–3` batches).
+     covering 6 of 7 pixel dimensions and all 4 distinct ViT grid shapes — `1387×1970` shares
+     `[1, 124, 86]` with `1386×1970`/`1386×1969` — exercising multi-page `bs = 2–3` batches).
   3. `mixed-legacy-16k`: uncapped baseline (`peak_vram_mib = 32768`, `max_batch_tokens = 16384`,
      `bs = 4–6`) on the same 160 mixed pages.
 - **Decoupled ABBA throughput** (`abba-mixed`, no VRAM claims from this shared-model process):
@@ -878,8 +879,9 @@ $P -I evals/omnievie_page_vram.py report --out evals/results/omnievie_page_vram_
 ### Result (2026-12-16)
 
 Reports: [`results/omnievie_page_vram_v1.md`](results/omnievie_page_vram_v1.md),
-[`results/omnievie_page_vram_v1.json`](results/omnievie_page_vram_v1.json). All 16 pre-registered
-gate checks pass (`0` errors, `resumed_from = 0`, commit `06ffe76`).
+[`results/omnievie_page_vram_v1.json`](results/omnievie_page_vram_v1.json). All 17 pre-registered
+gate checks pass (`0` errors, `resumed_from = 0`; executed on pre-rebase commit `06ffe76`,
+identical in OmniEVIE runtime code to the rebased commits).
 
 | Condition | Pages | `peak_vram_mib` | Token budget | Max batch | Peak allocated | Peak reserved | Peak NVML process | Pages/s |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -902,10 +904,12 @@ gate checks pass (`0` errors, `resumed_from = 0`, commit `06ffe76`).
 - **No throughput regression & photo batching preserved.** In decoupled 6-run balanced ABBA on 32
   mixed-size pages (`0` competing GPU processes), `vram_budgeted` (`1.774` pages/s, range
   `1.662–1.785`) vs `legacy_16k` (`1.757` pages/s, range `1.715–1.771`) shows no measurable
-  difference (`1.010×`, exact permutation `p = 0.2403`). Stage timing on `full-12g` (`68.9%` GPU
-  forward, `26.9%` serial CPU ST-HAC pooling, `4.2%` PIL decode, `64.5%` mean GPU util) shows each
-  ~3,700-token page already saturates the forward kernels while CPU pooling runs per page. On 64
-  Flickr30k photos, `vram_budgeted` preserves identical `max_batch_size = 8` batching.
+  difference (`1.010×`, exact permutation `p = 0.2403`). Stage timing on `full-12g` (`65.0%` GPU
+  forward `model._run`, `25.4%` serial CPU ST-HAC pooling, `4.0%` PIL decode, `5.6%` processor +
+  host overhead; `64.5%` mean device GPU util, shared-host figure as concurrent sibling GPU jobs
+  overlapped during the 29 min pass) shows each ~3,700-token page already saturates the forward
+  kernels while CPU pooling runs per page. On 64 Flickr30k photos, `vram_budgeted` preserves
+  identical `max_batch_size = 8` batching.
 - **Vector parity.** All 2,470 pages pass structural invariants (`0` errors) and agree closely
   with the frozen `#2` page centroids (reconstructed 64D mean cosine mean `0.99885`, p01
   `0.99703`, min `0.99435`; symmetric centroid self-MaxSim mean `0.98459`).

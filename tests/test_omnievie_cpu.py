@@ -207,6 +207,16 @@ def test_image_batch_limit_respects_vram_and_token_budget(
     assert backend._image_batch_limit(*size) == expected
 
 
+def test_default_constructor_pins_page_limit_to_12gib_budget() -> None:
+    """Default OmniEVIE4BBackend() enforces bs=1 on pages and bs=8 on small photos."""
+    backend = OmniEVIE4BBackend()
+    assert backend.peak_vram_mib == 12288
+    assert backend._image_batch_limit(1700, 2200) == 1
+    assert backend._image_batch_limit(1654, 2339) == 1
+    assert backend._image_batch_limit(1387, 1970) == 1
+    assert backend._image_batch_limit(500, 375) == 8
+
+
 def test_image_batch_limit_respects_lower_max_batch_tokens_and_clamps_inputs() -> None:
     # Explicit lower max_batch_tokens still caps even when peak_vram_mib is generous.
     capped = OmniEVIE4BBackend(

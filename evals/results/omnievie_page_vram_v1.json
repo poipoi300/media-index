@@ -15,6 +15,7 @@
    "full_12g_parity_mean_cos_ge_0995": true,
    "full_12g_parity_p01_cos_ge_099": true,
    "mixed_16g_zero_errors": true,
+   "mixed_16g_complete": true,
    "mixed_16g_all_under_16gib": true,
    "mixed_16g_exercises_multi_page_batches": true,
    "abba_zero_errors": true,

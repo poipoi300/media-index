@@ -116,6 +116,9 @@ def fp32_model() -> Iterator[Any]:
     backbone.cuda()
     model = omnievie.OmniEVIE(backbone, OmniEVIEProcessor(MODEL_ID), "cuda")
     yield model
+    # Move off CUDA before gc/empty_cache: pytest keeps yielded values in FixtureDef.cached_result
+    # until teardown returns, so deleting locals alone leaves GPU blocks allocated.
+    backbone.to("cpu")
     del model, backbone
     gc.collect()
     torch.cuda.empty_cache()
@@ -255,6 +258,8 @@ def bf16_localization_model() -> Iterator[tuple[Any, Any]]:
         gate = omnievie.QueryGate.from_pretrained(MODEL_ID)
         yield model, gate
     finally:
+        if model is not None and hasattr(model, "backbone"):
+            model.backbone.to("cpu")
         model = None
         gate = None
         gc.collect()
@@ -385,6 +390,8 @@ class TestOmniEVIELocalization:
 
 def _run_isolated_page_vram_probe(peak_vram_mib: int) -> dict[str, Any]:
     """Run a clean-process mixed-size page VRAM probe so prior fixtures cannot pollute memory."""
+    gc.collect()
+    torch.cuda.empty_cache()
     repo_root = str(Path(__file__).resolve().parents[1])
     code = f"""
 import gc, json, os, subprocess, sys
