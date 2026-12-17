@@ -17,6 +17,9 @@ Modifications from upstream 66326e6 (per Apache-2.0 section 4(b)):
 - Replaced ``AutoTokenizer.from_pretrained`` with direct ``Qwen2Tokenizer.from_pretrained`` so
   loading cached checkpoints never consults ``config.json`` ``auto_map`` or prompts for
   ``trust_remote_code``.
+- Fixed ``SinusoidsPositionEmbedding`` for ``transformers >= 5.0`` meta-device loading:
+  compute ``inv_timescales`` directly on the target device instead of relying on a
+  ``persistent=False`` buffer that ``from_pretrained`` leaves as uninitialized memory.
 - Defaulted ``MossAudioProcessor.from_pretrained(..., enable_time_marker=True)`` to match
   ``MossAudioProcessor.__init__`` and the released ``processor_config.json``.
 
@@ -182,17 +185,18 @@ class SinusoidsPositionEmbedding(nn.Module):
     def __init__(self, num_positions: int, embedding_dim: int):
         super().__init__()
         del num_positions
-        max_timescale = 10000.0
-        log_timescale_increment = math.log(max_timescale) / (embedding_dim // 2 - 1)
-        inv_timescales = torch.exp(
-            -log_timescale_increment * torch.arange(embedding_dim // 2).float()
-        )
-        self.register_buffer("inv_timescales", inv_timescales, persistent=False)
+        self.embedding_dim = int(embedding_dim)
 
     def forward(self, seq_len: int, device: torch.device):
-        scaled_time = torch.arange(
-            seq_len, device=device, dtype=self.inv_timescales.dtype
-        ).unsqueeze(1) * self.inv_timescales.unsqueeze(0)
+        half_dim = self.embedding_dim // 2
+        max_timescale = 10000.0
+        log_timescale_increment = math.log(max_timescale) / (half_dim - 1)
+        inv_timescales = torch.exp(
+            -log_timescale_increment * torch.arange(half_dim, device=device, dtype=torch.float32)
+        )
+        scaled_time = torch.arange(seq_len, device=device, dtype=torch.float32).unsqueeze(
+            1
+        ) * inv_timescales.unsqueeze(0)
         sin_emb = torch.sin(scaled_time)
         cos_emb = torch.cos(scaled_time)
         pos_emb = torch.cat([sin_emb, cos_emb], dim=1)
