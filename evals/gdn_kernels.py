@@ -10,6 +10,7 @@ from collections.abc import Callable
 from typing import Literal
 
 GdnKernel = Literal["torch", "fla"]
+GDN_PRECISION_ENV = {"FLA_TRIL_PRECISION": "ieee", "TRITON_F32_DEFAULT": "ieee"}
 _QWEN = "transformers.models.qwen3_5.modeling_qwen3_5"
 _PREFILL = (
     ("torch_chunk_gated_delta_rule", "fla.ops.gated_delta_rule", "chunk_gated_delta_rule"),
@@ -25,10 +26,16 @@ def select_gdn_kernel(mode: GdnKernel) -> None:
     """Configure local-only dispatch before Transformers freezes its Qwen3.5 kernels."""
     if _QWEN in sys.modules:
         raise RuntimeError("Select the GDN kernel before importing Qwen3.5 in a fresh process")
+    if mode == "fla" and sys.modules.get("fla") is not None:
+        raise RuntimeError("Select the GDN kernel before importing FLA in a fresh process")
     os.environ["USE_HUB_KERNELS"] = "NO"
     if mode == "torch":
         sys.modules["fla"] = None  # type: ignore[assignment]
         sys.modules["causal_conv1d"] = None  # type: ignore[assignment]
+    else:
+        # The package defaults miss OmniEVIE's FP32 batch parity and BF16 DK-row gates.
+        for name, value in GDN_PRECISION_ENV.items():
+            os.environ.setdefault(name, value)
 
     try:
         native = (

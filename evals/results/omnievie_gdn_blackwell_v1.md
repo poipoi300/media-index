@@ -49,6 +49,32 @@ arms compare the joint effect of FLA and causal-conv1d.
   Default promotion also requires held-out retrieval with existing Torch-built
   indexes. The trial uses an isolated optional environment.
 
+## Live acceptance
+
+On the RTX 5090 with driver `620.85.02`, the default-precision FLA suite
+finished with **6 passed, 3 failed, and 1 expected failure**. The BF16
+retrieval test traced both native CUDA kernels on real text and photos. The
+mixed-page memory probe and the positive control for padding leakage passed.
+
+| Existing check | FLA with causal-conv1d | Matched Torch control |
+| --- | --- | --- |
+| FP32 right-padded text, maximum batch-to-singleton absolute difference below 0.0001 | 0.00201336 | Passed |
+| FP32 same-geometry images, minimum batch-to-singleton token cosine above 0.9999 | 0.99987316 | Passed |
+| BF16 Denmark table, top localization centered on the DK row | Center at (0.404, 0.105), above the annotated row at y = 0.396–0.426 | Passed |
+
+The control used the same Torch 2.15.0, Transformers 5.24.1, weights, and
+dense attention. Its three targeted tests passed. This isolates the
+regressions to the joint FLA and causal-conv1d configuration at package
+default precision.
+
+Before any timed leg, a native FLA diagnostic set `FLA_TRIL_PRECISION=ieee`
+and `TRITON_F32_DEFAULT=ieee`. All three former failures and the BF16
+retrieval and dispatch check passed. The explicit FLA test mode uses those
+precision settings by default. The documented ABBA invocation fixes them
+in both arms and records the effective settings in each result. This compares the
+validated IEEE FLA and causal-conv1d configuration against Torch. The
+correctness thresholds and production default remain in effect.
+
 ## Reproduction
 
 Build a separate Python 3.12 environment with `UV_PROJECT_ENVIRONMENT`
@@ -94,6 +120,7 @@ serialized GPU window use a new run directory. Run only one block at a time.
 export HF_HUB_OFFLINE=1 USE_HUB_KERNELS=NO MEDIA_INDEX_GPU_TESTS=1
 export MEDIA_INDEX_OMNIEVIE_MODEL_PATH="$SNAPSHOT"
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4
+export FLA_TRIL_PRECISION=ieee TRITON_F32_DEFAULT=ieee
 python -m pytest -q -rxXs tests/test_omnievie_gpu.py --gdn-kernel fla
 python evals/omnievie_gdn.py --dataset "$DATASET" --snapshot "$SNAPSHOT" \
     --run-dir "$RUN_DIR" --block 0

@@ -4,17 +4,24 @@ import json
 import math
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from evals.gdn_kernels import check_gdn_launches
+from evals.gdn_kernels import check_gdn_launches, select_gdn_kernel
 from evals.omnievie_gdn import COUNTS, orders, paired_ratio, summarize, verify_forward_shapes
 
 GDN = "chunk_gated_delta_rule_fwd_kernel_h_blockdim64"
 CONV = "void causal_conv1d_channellast_fwd_kernel<params>()"
+
+
+def test_fla_precision_requires_fresh_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "fla", ModuleType("fla"))
+    with pytest.raises(RuntimeError, match="before importing FLA"):
+        select_gdn_kernel("fla")
 
 
 def test_fla_requires_both_cuda_kernels() -> None:
@@ -85,6 +92,7 @@ def test_summary_checks_dispatch_inputs_and_both_arms(tmp_path: Path) -> None:
                 "cuda": "cuda-version",
                 "gpu": "RTX 5090",
                 "packages": {},
+                "precision": {"FLA_TRIL_PRECISION": "ieee", "TRITON_F32_DEFAULT": "ieee"},
                 "dispatch": {
                     kind: [GDN, CONV] if arm == "fla" else ["torch_kernel"] for kind in COUNTS
                 },

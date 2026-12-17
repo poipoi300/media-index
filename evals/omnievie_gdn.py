@@ -29,6 +29,7 @@ _REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(_REPO), str(_REPO / "src")]
 
 from evals.gdn_kernels import (  # noqa: E402
+    GDN_PRECISION_ENV,
     GdnKernel,
     check_gdn_launches,
     select_gdn_kernel,
@@ -145,6 +146,9 @@ def run_leg(dataset: Path, snapshot: Path, mode: GdnKernel) -> dict[str, Any]:
     if set(baseline.foreign_compute_max_mib) - desktop:
         raise RuntimeError(f"Competing GPU compute before the trial: {baseline.summary()}")
 
+    precision = {
+        name: os.environ.setdefault(name, value) for name, value in GDN_PRECISION_ENV.items()
+    }
     select_gdn_kernel(mode)
     from omnievie import media  # type: ignore[import-not-found]
 
@@ -226,6 +230,7 @@ def run_leg(dataset: Path, snapshot: Path, mode: GdnKernel) -> dict[str, Any]:
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
         "gpu": torch.cuda.get_device_name(),
+        "precision": precision,
         "packages": {
             name: md.version(name)
             for name in (
@@ -304,6 +309,7 @@ def summarize(run_dir: Path) -> dict[str, Any]:
         "cuda",
         "gpu",
         "packages",
+        "precision",
     )
     manifest = {key: first[key] for key in environment_keys}
     if any(
