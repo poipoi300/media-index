@@ -1104,6 +1104,56 @@ switching GPU-enabled daemons to `"large-v3-turbo"` (explicitly reflected in
 `audio_pipeline_signature`). If **any** gate fails or is inconclusive, keep
 `DEFAULT_ASR_MODEL = "small"` and record why in `evals/results/asr_heldout_v1.md`.
 
+**Implementation notes after registration**
+
+The comparison, samples, seeds, production decode, and numerical decision thresholds
+are from the pre-registration in `44a820e`. Use the host's shared GPU lock with
+`flock --close` for the GPU commands above. Completed runs are reusable only if the
+manifest, model snapshot, and decoder versions match. For a different condition, set
+`MEDIA_INDEX_ASR_HELDOUT_RUNS` to a fresh directory. To provision a fresh manifest
+without replacing the original inputs, also set `MEDIA_INDEX_ASR_HELDOUT_DATA`.
+An interrupted seed restarts
+with its registered random seed and retains the previous partial JSONL. A full-call
+restart replays that seed because CTranslate2 does not expose sampler state.
+
+The source files used for the December run came from LibriSpeech revision
+`71cacbfb7e2354c4226d01e70d77d5fca3d04ba1` and Earnings-21 revision
+`5956ebd0b2ba89bbff20e6a001415b23b27fd4cb`. The builder pins those revisions for
+future provisioning.
+
+The scorer pairs B1 timestamps by seed. A B1 episode joins overlapping repeat,
+insertion, and suffix spans. Repetition spans come from above-reference local windows.
+Insertion bursts use a minimum-edit alignment with the longest optimal suffix followed
+by match/substitution, deletion, and insertion precedence. The `#17` diagnostic uses
+the same trailing count as before.
+
+The December 2026 inference files share a clean source revision and record decoder
+versions, model snapshots, and the manifest SHA-256. The original manifest does not
+bind individual audio bytes and the run metadata does not bind the production
+decoder source bytes. The report preserves the measurements but does not certify
+the original files against the stricter completeness gate. New runs bind both.
+
+The December 2026 run's raw ABBA data records process identities at the start and end of
+each timed pass and samples aggregate foreign VRAM within each pass. It bounds the relative
+RTF on this block, but cannot establish a clean block throughout. The profile measures
+VAD and timestamp effects without resolving a GPU-side resource bottleneck. The
+co-resident unload sample followed an ASR unload and a PyTorch cache flush. The observed
+peak still applies, and only the standalone measurement isolates ASR reclamation. The
+report generator preserves these limitations. Future ABBA runs sample process identities
+throughout each pass, and future co-resident checks sample after the ASR unload before
+flushing PyTorch's cache.
+
+### Result (2026-12-17)
+
+Keep `small`. Turbo lowered Whisper-normalized WER on both held-out sets, and the
+co-resident process peak exceeded the registered memory cap.
+[Full evaluation report](results/asr_heldout_v1.md)
+
+All 18 quality runs completed from `d00ac84` on the same dataset manifest. A
+post-run SHA-256 check matched all 615 cached recordings and reference strings to
+the pinned source files. All 16 synthetic probes matched deterministic
+regeneration byte for byte.
+
 ## Extending for `media-index#2` (Full 4-Modality Bakeoff)
 
 `#2` plugs multi-vector and 4-modality encoders (`tencent/OmniEVIE-4B` in 64D
