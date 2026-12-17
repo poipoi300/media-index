@@ -638,3 +638,41 @@ def test_deterministic_plus_moss_cli_runtime_works_cleanly(tmp_path: Path) -> No
         assert not isinstance(indexer.audio_options.captioner, DeterministicAcousticCaptioner)
     finally:
         store.close()
+
+
+def test_vendored_moss_audio_avoids_remote_code_and_uninitialized_meta_buffers() -> None:
+    """Guard against upstream auto_map stdin hangs and transformers-5 meta-buffer NaNs."""
+    import ast
+
+    vendor_path = (
+        Path(__file__).resolve().parents[1] / "src" / "media_index" / "vendor" / "moss_audio.py"
+    )
+    tree = ast.parse(vendor_path.read_text(encoding="utf-8"))
+
+    imported_names: set[str] = set()
+    used_names: set[str] = set()
+    used_attrs: set[str] = set()
+    sinusoids_attrs: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_names.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                imported_names.add(node.module.split(".")[0])
+            imported_names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.Name):
+            used_names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            used_attrs.add(node.attr)
+        elif isinstance(node, ast.ClassDef) and node.name == "SinusoidsPositionEmbedding":
+            for child in ast.walk(node):
+                if isinstance(child, ast.Attribute):
+                    sinusoids_attrs.add(child.attr)
+
+    assert "torchaudio" not in imported_names
+    assert "AutoTokenizer" not in imported_names
+    assert "AutoTokenizer" not in used_names
+    assert "exec_module" not in used_attrs
+    assert "register_buffer" not in sinusoids_attrs
+    assert "Qwen2Tokenizer" in imported_names and "Qwen2Tokenizer" in used_names

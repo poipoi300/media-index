@@ -36,8 +36,10 @@ MOSS_AUDIO_PROMPT = (
     "speed. Describe any background sounds, sound events or music."
 )
 
-# Initial calibration from #3 RTX 5090 run (10,259.9 MiB allocated + ~15% safety margin);
-# refined against live nvidia-smi process peak delta in evals/results/audio_sound_pass_v1.md.
+# Calibrated on RTX 5090 (bf16, vendored MOSS-Audio-4B-Instruct): 11,278 MiB nvidia-smi
+# process peak = 10,650 MiB above the 628 MiB CUDA context (torch allocated 10,315.3 MiB,
+# reserved 10,632.0 MiB), plus ~15% safety margin rounded to 256 MiB (12,288 MiB).
+# Co-resident ParaSpeechCLAP + MOSS-4B peaked at 14,064 MiB process VRAM (<= 16 GiB).
 MOSS_4B_PEAK_VRAM_MIB = 12288
 
 _SIGNATURE_FORBIDDEN_RE = re.compile(r"[;|\s]+")

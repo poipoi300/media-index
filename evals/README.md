@@ -743,6 +743,57 @@ so cached `#3` outputs match production. Like `#3`, Clotho retrieval sets `trans
    failure honestly in [`results/audio_sound_pass_v1.md`](results/audio_sound_pass_v1.md) and
    do not claim a passing sound pass.
 
+### Result (2026-12-16)
+
+Report: [`results/audio_sound_pass_v1.md`](results/audio_sound_pass_v1.md)
+([JSON](results/audio_sound_pass_v1.json)).
+
+| System | Qwen3-VL Clotho MRR | Δ vs `paraspeechclap` [95% CI] | OmniEVIE MRR | Dense Attr Primary (Δ vs CLAP) |
+|---|---:|---:|---:|---:|
+| `qwen3-omni-captioner` | **0.273** | +0.246 [+0.207, +0.286] | 0.301 | 0.592 (−0.041) |
+| `paraspeechclap+qwen3-omni-captioner` | **0.271** | +0.244 [+0.206, +0.285] | 0.287 | 0.600 (−0.033) |
+| `paraspeechclap+moss-8b` | **0.199** | +0.173 [+0.137, +0.210] | 0.196 | 0.617 (−0.015) |
+| `moss-8b` | **0.190** | +0.164 [+0.128, +0.201] | 0.200 | 0.600 (−0.033) |
+| `paraspeechclap+moss-4b` | **0.155** | +0.129 [+0.097, +0.162] | 0.155 | 0.622 (−0.010) |
+| `moss-4b` | **0.151** | +0.125 [+0.093, +0.159] | 0.170 | 0.609 (−0.024) |
+| `paraspeechclap` | **0.026** | — | 0.027 | 0.633 (—) |
+| `deterministic` | **0.020** | −0.006 [−0.019, +0.007] | 0.021 | 0.359 (−0.274) |
+
+- **Retrieval & combination dilution:** `paraspeechclap+moss-4b` clears the `+0.10` MRR bar
+  on both `Qwen/Qwen3-VL-Embedding-2B` (`+0.129 [+0.097, +0.162]`, R@10 `0.330` vs `0.030`)
+  and `OmniEVIE-4B` (`+0.128 [+0.098, +0.160]`, exact `0.000000` parity on all five `#3`
+  references). Adding ParaSpeechCLAP voice tags causes no Clotho MRR dilution on Qwen3-VL
+  (`+0.004 [−0.009, +0.017]` vs `moss-4b` alone; `−0.014` on OmniEVIE).
+- **Held-out out-of-sample Clotho (118 untouched clips, `Qwen3-VL-Embedding-2B`):**
+  `paraspeechclap+moss-4b` scores **0.269 MRR** (`R@10 0.500`, `All-5 MRR 0.277`) vs `0.079`
+  for `paraspeechclap` (`+0.190 [+0.119, +0.262]`; zero dilution vs `moss-4b`'s `0.264`).
+- **Voice-attribute preservation (CREMA-D + RAVDESS, dense `Qwen3-VL-Embedding-2B`):**
+  `paraspeechclap+moss-4b` scores `0.622` vs `0.633` for `paraspeechclap` (`−0.010 [−0.032, +0.011]`
+  clip-level, `[−0.029, +0.008]` actor-clustered — passes the `−0.02` bar; voice tags stay
+  verbatim at the start of every window document).
+- **VRAM & speed (RTX 5090, offline):** vendored `MossAudio4BCaptioner` peaks at `11,278 MiB`
+  (`10,650 MiB` above the `628 MiB` CUDA context -> `MOSS_4B_PEAK_VRAM_MIB = 12288`); the
+  co-resident `ParaSpeechCLAP + MOSS-4B` pair peaks at **`14,064 MiB`** (`<= 16,384 MiB`).
+  Timed Clotho RTF median is **`0.0714`** (5 runs × 8 clips, range `0.0709`–`0.0753`, `94.4`
+  tok/s; `<= 0.25` bar). Note that keeping the full daemon co-resident (`Qwen3-VL-2B` +
+  `Whisper small` + `ParaSpeechCLAP` + `MOSS-4B` + 2 GiB headroom) budgets `26,624 MiB` under
+  `device=auto` (fits 32 GiB cards; falls back to CPU on 16–24 GiB cards).
+- **Fidelity finding (`#3` cache bug exposed):** the pre-registered cache-cosine check against
+  `#3`'s `captions-moss-4b.jsonl` reported `median 0.7456` (`min 0.2611` on `clotho:5663`,
+  where `#3` hallucinated a male voice on a chiming tower bell while vendored `MOSS-4B`
+  accurately described a cast bronze bell tolling). A controlled check confirmed upstream
+  `MossAudioModel.from_pretrained(..., device_map="cuda:0")` under `transformers 5.17.0` left
+  `SinusoidsPositionEmbedding.inv_timescales` zeroed (`absmax = 0.0`, matching `#3`'s cache
+  `4/4`); once `inv_timescales` was restored, upstream matched our vendored
+  `MossAudio4BCaptioner` **`16/16`** (`100%` exact match). Because our vendored code fixes
+  that upstream bug and passes every retrieval, attribute, VRAM, RTF, and held-out bar,
+  `--audio-sound-captioner moss-4b` (`MEDIA_INDEX_AUDIO_SOUND_CAPTIONER`) is shipped as the
+  opt-in CLI sound pass (`--audio-sound-captioner none` remains the default).
+- **Rule 2 follow-up triggered:** `paraspeechclap+qwen3-omni-captioner` beats
+  `paraspeechclap+moss-4b` by `+0.115 [+0.077, +0.155]` MRR on `Qwen3-VL-Embedding-2B` (at
+  ~28.7 GiB in a separate vLLM venv), tracked in `poipoi300/media-index#39` (and the
+  upstream `#3` `audio_bakeoff.py` `inv_timescales` meta-buffer fix is tracked in `#40`).
+
 ## Extending for `media-index#2` (Full 4-Modality Bakeoff)
 
 `#2` plugs multi-vector and 4-modality encoders (`tencent/OmniEVIE-4B` in 64D

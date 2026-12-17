@@ -1,0 +1,817 @@
+{
+ "provenance": {
+  "git_head": "a65f6bfb9109fcf609c51e1c2f3b11e8a3ee0687",
+  "seed": 20261204,
+  "n_boot": 10000,
+  "clotho_manifest_sha256": "206f270d9fd982d168b767574013f0639ffde684f5172ae788adc6ad0c6df4f9",
+  "heldout_manifest_sha256": "6bb407b56c25ca547650c48b5fe912f1062e9f3c69d47b65038fd58cac9361cc",
+  "moss_4b_model_id": "OpenMOSS-Team/MOSS-Audio-4B-Instruct",
+  "moss_prompt": "Describe this audio in detail. If someone speaks, describe the speaker's gender, approximate age range, accent, emotion and tone, voice texture, pitch and speaking speed. Describe any background sounds, sound events or music.",
+  "doc_instruction": "Represent the user's input.",
+  "query_instruction": "Retrieve images relevant to the user's query.",
+  "cached_caption_sha256": {
+   "deterministic": "d91c7e76153ef206a73f93b7d2fe134718d2340a4ed4b7f783c07fc78baae9f3",
+   "paraspeechclap": "7d91657ce9453d0a0ad4ac5dc89c6748c6aeba3b357c97a09b21c838c3df5cad",
+   "moss-4b": "4c8508934bb0229505076e00a9cd0b42ecd1f7814b619f20fd91a50276a9146c",
+   "moss-8b": "f86a463acbea66b173e3e65343b8007920a69b5c9ac5142f882e2dedb0f20bb0",
+   "qwen3-omni-captioner": "a5b1162d925c3e496c513add240b75073655005841ee73f136202dfa41ad8e3e"
+  },
+  "omnievie_v1_parity_max_abs_diff": 0.0,
+  "omnievie_v1_parity_by_system": {
+   "deterministic": 0.0,
+   "paraspeechclap": 0.0,
+   "moss-4b": 0.0,
+   "moss-8b": 0.0,
+   "qwen3-omni-captioner": 0.0
+  }
+ },
+ "gates": {
+  "vram_pair_le_16384_mib": true,
+  "fidelity_zero_errors_and_cosine": false,
+  "rtf_le_0_25": true,
+  "clotho_mrr_qwen3_vl_ge_plus_0_10_and_ci_gt_0": true,
+  "clotho_mrr_omnievie_ge_plus_0_10_and_ci_gt_0": true,
+  "dense_attr_preserved": true,
+  "heldout_clotho_ci_gt_0": true,
+  "rule2_qwen_omni_followup_triggered": true,
+  "rule1_in_budget_moss_4b_passed": false
+ },
+ "selection_clotho_qwen3_vl": {
+  "deterministic": {
+   "mrr": 0.02035052205620822,
+   "r1": 0.0033333333333333335,
+   "r10": 0.03666666666666667,
+   "queries": 300,
+   "vs_paraspeechclap": {
+    "diff": -0.0059430210952633395,
+    "ci_low": -0.019462596777363717,
+    "ci_high": 0.0066853774831557465
+   },
+   "all5_mrr": 0.02300143561514882,
+   "all5_vs_paraspeechclap": {
+    "diff": -0.002406757338028664,
+    "ci_low": -0.008902100106869587,
+    "ci_high": 0.0038435891334582186
+   },
+   "symmetric_query_mrr": 0.021542788568531868,
+   "token_stats": {
+    "max_doc_tokens": 89,
+    "p95_doc_tokens": 80,
+    "truncated_at_2048": 0
+   }
+  },
+  "paraspeechclap": {
+   "mrr": 0.026293543151471564,
+   "r1": 0.01,
+   "r10": 0.03,
+   "queries": 300,
+   "vs_paraspeechclap": null,
+   "all5_mrr": 0.025408192953177484,
+   "all5_vs_paraspeechclap": null,
+   "symmetric_query_mrr": 0.022992465350782598,
+   "token_stats": {
+    "max_doc_tokens": 88,
+    "p95_doc_tokens": 85,
+    "truncated_at_2048": 0
+   }
+  },
+  "moss-4b": {
+   "mrr": 0.1514678616580236,
+   "r1": 0.07666666666666666,
+   "r10": 0.2966666666666667,
+   "queries": 300,
+   "vs_paraspeechclap": {
+    "diff": 0.12517431850655206,
+    "ci_low": 0.09284401191674105,
+    "ci_high": 0.1588057160506769
+   },
+   "all5_mrr": 0.1558248698034787,
+   "all5_vs_paraspeechclap": {
+    "diff": 0.13041667685030123,
+    "ci_low": 0.10277756417734833,
+    "ci_high": 0.15951224739953435
+   },
+   "symmetric_query_mrr": 0.13372377893791584,
+   "token_stats": {
+    "max_doc_tokens": 581,
+    "p95_doc_tokens": 345,
+    "truncated_at_2048": 0
+   }
+  },
+  "paraspeechclap+moss-4b": {
+   "mrr": 0.15540738244091223,
+   "r1": 0.06666666666666667,
+   "r10": 0.33,
+   "queries": 300,
+   "vs_paraspeechclap": {
+    "diff": 0.12911383928944067,
+    "ci_low": 0.09738043913013884,
+    "ci_high": 0.16179824579379612
+   },
+   "all5_mrr": 0.15913450048019112,
+   "all5_vs_paraspeechclap": {
+    "diff": 0.13372630752701362,
+    "ci_low": 0.10784757027715408,
+    "ci_high": 0.16112822911484256
+   },
+   "symmetric_query_mrr": 0.1523089429111539,
+   "token_stats": {
+    "max_doc_tokens": 601,
+    "p95_doc_tokens": 365,
+    "truncated_at_2048": 0
+   }
+  },
+  "moss-8b": {
+   "mrr": 0.18981662412591432,
+   "r1": 0.10666666666666667,
+   "r10": 0.36333333333333334,
+   "queries": 300,
+   "vs_paraspeechclap": {
+    "diff": 0.16352308097444274,
+    "ci_low": 0.1275322759327505,
+    "ci_high": 0.20065229873338483
+   },
+   "all5_mrr": 0.1715743087733061,
+   "all5_vs_paraspeechclap": {
+    "diff": 0.14616611582012864,
+    "ci_low": 0.11961635954117486,
+    "ci_high": 0.17324393005442465
+   },
+   "symmetric_query_mrr": 0.1609956393899994,
+   "token_stats": {
+    "max_doc_tokens": 581,
+    "p95_doc_tokens": 443,
+    "truncated_at_2048": 0
+   }
+  },
+  "paraspeechclap+moss-8b": {
+   "mrr": 0.19884029584954235,
+   "r1": 0.10666666666666667,
+   "r10": 0.41,
+   "queries": 300,
+   "vs_paraspeechclap": {
+    "diff": 0.17254675269807082,
+    "ci_low": 0.1365946019501778,
+    "ci_high": 0.21047454791244052
+   },
+   "all5_mrr": 0.1841846499859511,
+   "all5_vs_paraspeechclap": {
+    "diff": 0.15877645703277365,
+    "ci_low": 0.13178792551437157,
+    "ci_high": 0.1864280554880462
+   },
+   "symmetric_query_mrr": 0.19071818217290423,
+   "token_stats": {
+    "max_doc_tokens": 603,
+    "p95_doc_tokens": 463,
+    "truncated_at_2048": 0
+   }
+  },
+  "qwen3-omni-captioner": {
+   "mrr": 0.2727611302934751,
+   "r1": 0.16333333333333333,
+   "r10": 0.49333333333333335,
+   "queries": 300,
+   "vs_paraspeechclap": {
+    "diff": 0.2464675871420035,
+    "ci_low": 0.20697677560432778,
+    "ci_high": 0.28628663496710294
+   },
+   "all5_mrr": 0.25847696278219573,
+   "all5_vs_paraspeechclap": {
+    "diff": 0.23306876982901822,
+    "ci_low": 0.2021130875469168,
+    "ci_high": 0.26404847331679127
+   },
+   "symmetric_query_mrr": 0.2444611999031805,
+   "token_stats": {
+    "max_doc_tokens": 581,
+    "p95_doc_tokens": 580,
+    "truncated_at_2048": 0
+   }
+  },
+  "paraspeechclap+qwen3-omni-captioner": {
+   "mrr": 0.2707636783735517,
+   "r1": 0.15,
+   "r10": 0.5466666666666666,
+   "queries": 300,
+   "vs_paraspeechclap": {
+    "diff": 0.24447013522208014,
+    "ci_low": 0.2058968063666771,
+    "ci_high": 0.28453475521135735
+   },
+   "all5_mrr": 0.26567623095163906,
+   "all5_vs_paraspeechclap": {
+    "diff": 0.24026803799846155,
+    "ci_low": 0.20848563446335838,
+    "ci_high": 0.271822824168605
+   },
+   "symmetric_query_mrr": 0.25777193106345325,
+   "token_stats": {
+    "max_doc_tokens": 603,
+    "p95_doc_tokens": 600,
+    "truncated_at_2048": 0
+   }
+  }
+ },
+ "selection_clotho_omnievie": {
+  "deterministic": {
+   "mrr": 0.020999781219883933,
+   "r1": 0.0,
+   "r10": 0.05333333333333334,
+   "queries": 300,
+   "vs_paraspeechclap": {
+    "diff": -0.005947177909796467,
+    "ci_low": -0.015582209284503235,
+    "ci_high": 0.002208237127590299
+   }
+  },
+  "paraspeechclap": {
+   "mrr": 0.026946959129680394,
+   "r1": 0.0033333333333333335,
+   "r10": 0.056666666666666664,
+   "queries": 300,
+   "vs_paraspeechclap": null
+  },
+  "moss-4b": {
+   "mrr": 0.16962376474731483,
+   "r1": 0.08666666666666667,
+   "r10": 0.3233333333333333,
+   "queries": 300,
+   "vs_paraspeechclap": {
+    "diff": 0.14267680561763443,
+    "ci_low": 0.10978264459821135,
+    "ci_high": 0.17686352929046642
+   }
+  },
+  "paraspeechclap+moss-4b": {
+   "mrr": 0.15522204316707497,
+   "r1": 0.07,
+   "r10": 0.33,
+   "queries": 300,
+   "vs_paraspeechclap": {
+    "diff": 0.12827508403739457,
+    "ci_low": 0.09805797826086673,
+    "ci_high": 0.15971272110714552
+   }
+  },
+  "moss-8b": {
+   "mrr": 0.2001810339280408,
+   "r1": 0.09666666666666666,
+   "r10": 0.4066666666666667,
+   "queries": 300,
+   "vs_paraspeechclap": {
+    "diff": 0.1732340747983604,
+    "ci_low": 0.13959990860317267,
+    "ci_high": 0.20913323338602138
+   }
+  },
+  "paraspeechclap+moss-8b": {
+   "mrr": 0.19557745004010632,
+   "r1": 0.09666666666666666,
+   "r10": 0.41,
+   "queries": 300,
+   "vs_paraspeechclap": {
+    "diff": 0.16863049091042592,
+    "ci_low": 0.1345257684710366,
+    "ci_high": 0.20377228163264297
+   }
+  },
+  "qwen3-omni-captioner": {
+   "mrr": 0.3011001250841049,
+   "r1": 0.18666666666666668,
+   "r10": 0.5633333333333334,
+   "queries": 300,
+   "vs_paraspeechclap": {
+    "diff": 0.27415316595442446,
+    "ci_low": 0.2318635658510106,
+    "ci_high": 0.3165872389772445
+   }
+  },
+  "paraspeechclap+qwen3-omni-captioner": {
+   "mrr": 0.28745720916344536,
+   "r1": 0.17,
+   "r10": 0.56,
+   "queries": 300,
+   "vs_paraspeechclap": {
+    "diff": 0.260510250033765,
+    "ci_low": 0.21994806861778227,
+    "ci_high": 0.3020514773337908
+   }
+  }
+ },
+ "combination_dilution": {
+  "paraspeechclap+moss-4b": {
+   "qwen3_vl": {
+    "diff": 0.003939520782888627,
+    "ci_low": -0.009397915130036207,
+    "ci_high": 0.016925382770062863
+   },
+   "omnievie": {
+    "diff": -0.014401721580239878,
+    "ci_low": -0.02723755323602832,
+    "ci_high": -0.002369784184116114
+   }
+  },
+  "paraspeechclap+moss-8b": {
+   "qwen3_vl": {
+    "diff": 0.009023671723628073,
+    "ci_low": -0.007203582238985952,
+    "ci_high": 0.026014413073234273
+   },
+   "omnievie": {
+    "diff": -0.00460358388793447,
+    "ci_low": -0.020866026933273867,
+    "ci_high": 0.010953659659236786
+   }
+  },
+  "paraspeechclap+qwen3-omni-captioner": {
+   "qwen3_vl": {
+    "diff": -0.001997451919923372,
+    "ci_low": -0.024585957516682008,
+    "ci_high": 0.02024752327330983
+   },
+   "omnievie": {
+    "diff": -0.013642915920659474,
+    "ci_low": -0.02894044144775271,
+    "ci_high": 0.0012588289345318601
+   }
+  }
+ },
+ "qwen3_omni_vs_moss_4b_combined": {
+  "diff": 0.11535629593263948,
+  "ci_low": 0.0771717929414322,
+  "ci_high": 0.15545426752889943
+ },
+ "dense_attributes_qwen3_vl": {
+  "deterministic": {
+   "crema-d": {
+    "clips": 240,
+    "gender_balanced_acc": 0.5541666666666667,
+    "emotion_balanced_acc": 0.20833333333333334
+   },
+   "ravdess": {
+    "clips": 192,
+    "gender_balanced_acc": 0.5052083333333333,
+    "emotion_balanced_acc": 0.16666666666666669
+   },
+   "primary": 0.35859375000000004,
+   "vs_paraspeechclap_clip": {
+    "diff": -0.27421874999999996,
+    "ci_low": -0.3083327556291878,
+    "ci_high": -0.2401449824697781
+   },
+   "vs_paraspeechclap_actor": {
+    "diff": -0.27421874999999996,
+    "ci_low": -0.3117300212380282,
+    "ci_high": -0.24044902344633032
+   }
+  },
+  "paraspeechclap": {
+   "crema-d": {
+    "clips": 240,
+    "gender_balanced_acc": 0.9708333333333333,
+    "emotion_balanced_acc": 0.25833333333333336
+   },
+   "ravdess": {
+    "clips": 192,
+    "gender_balanced_acc": 0.9791666666666667,
+    "emotion_balanced_acc": 0.32291666666666663
+   },
+   "primary": 0.6328125,
+   "vs_paraspeechclap_clip": null,
+   "vs_paraspeechclap_actor": null
+  },
+  "moss-4b": {
+   "crema-d": {
+    "clips": 240,
+    "gender_balanced_acc": 0.9541666666666666,
+    "emotion_balanced_acc": 0.24166666666666667
+   },
+   "ravdess": {
+    "clips": 192,
+    "gender_balanced_acc": 1.0,
+    "emotion_balanced_acc": 0.23958333333333334
+   },
+   "primary": 0.6088541666666667,
+   "vs_paraspeechclap_clip": {
+    "diff": -0.023958333333333304,
+    "ci_low": -0.047435362368242515,
+    "ci_high": -0.0007105613313828226
+   },
+   "vs_paraspeechclap_actor": {
+    "diff": -0.023958333333333304,
+    "ci_low": -0.045336013804584095,
+    "ci_high": -0.0031007397122044585
+   }
+  },
+  "paraspeechclap+moss-4b": {
+   "crema-d": {
+    "clips": 240,
+    "gender_balanced_acc": 0.9541666666666666,
+    "emotion_balanced_acc": 0.27499999999999997
+   },
+   "ravdess": {
+    "clips": 192,
+    "gender_balanced_acc": 1.0,
+    "emotion_balanced_acc": 0.2604166666666667
+   },
+   "primary": 0.6223958333333333,
+   "vs_paraspeechclap_clip": {
+    "diff": -0.01041666666666674,
+    "ci_low": -0.031683070688781116,
+    "ci_high": 0.010695444323618911
+   },
+   "vs_paraspeechclap_actor": {
+    "diff": -0.01041666666666674,
+    "ci_low": -0.028929795676248045,
+    "ci_high": 0.00836313945628697
+   }
+  },
+  "moss-8b": {
+   "crema-d": {
+    "clips": 240,
+    "gender_balanced_acc": 0.95,
+    "emotion_balanced_acc": 0.21666666666666667
+   },
+   "ravdess": {
+    "clips": 192,
+    "gender_balanced_acc": 1.0,
+    "emotion_balanced_acc": 0.234375
+   },
+   "primary": 0.6002604166666666,
+   "vs_paraspeechclap_clip": {
+    "diff": -0.03255208333333337,
+    "ci_low": -0.05614232982693141,
+    "ci_high": -0.008448457761342454
+   },
+   "vs_paraspeechclap_actor": {
+    "diff": -0.03255208333333337,
+    "ci_low": -0.05729634696171059,
+    "ci_high": -0.009329724790024077
+   }
+  },
+  "paraspeechclap+moss-8b": {
+   "crema-d": {
+    "clips": 240,
+    "gender_balanced_acc": 0.9541666666666666,
+    "emotion_balanced_acc": 0.25
+   },
+   "ravdess": {
+    "clips": 192,
+    "gender_balanced_acc": 1.0,
+    "emotion_balanced_acc": 0.265625
+   },
+   "primary": 0.6174479166666667,
+   "vs_paraspeechclap_clip": {
+    "diff": -0.015364583333333348,
+    "ci_low": -0.03661142618517482,
+    "ci_high": 0.005863066516119124
+   },
+   "vs_paraspeechclap_actor": {
+    "diff": -0.015364583333333348,
+    "ci_low": -0.03932942658909311,
+    "ci_high": 0.006833111475401848
+   }
+  },
+  "qwen3-omni-captioner": {
+   "crema-d": {
+    "clips": 240,
+    "gender_balanced_acc": 0.9791666666666667,
+    "emotion_balanced_acc": 0.2125
+   },
+   "ravdess": {
+    "clips": 192,
+    "gender_balanced_acc": 0.9947916666666667,
+    "emotion_balanced_acc": 0.18229166666666669
+   },
+   "primary": 0.5921875000000001,
+   "vs_paraspeechclap_clip": {
+    "diff": -0.04062499999999991,
+    "ci_low": -0.0632947864510923,
+    "ci_high": -0.017961783965780378
+   },
+   "vs_paraspeechclap_actor": {
+    "diff": -0.04062499999999991,
+    "ci_low": -0.060713107125661005,
+    "ci_high": -0.020793936769497805
+   }
+  },
+  "paraspeechclap+qwen3-omni-captioner": {
+   "crema-d": {
+    "clips": 240,
+    "gender_balanced_acc": 0.9833333333333334,
+    "emotion_balanced_acc": 0.25416666666666665
+   },
+   "ravdess": {
+    "clips": 192,
+    "gender_balanced_acc": 0.9947916666666667,
+    "emotion_balanced_acc": 0.16666666666666669
+   },
+   "primary": 0.5997395833333334,
+   "vs_paraspeechclap_clip": {
+    "diff": -0.03307291666666656,
+    "ci_low": -0.05563960940693683,
+    "ci_high": -0.011744198461843535
+   },
+   "vs_paraspeechclap_actor": {
+    "diff": -0.03307291666666656,
+    "ci_low": -0.05417068287234476,
+    "ci_high": -0.012595491721683977
+   }
+  }
+ },
+ "lexicon_and_contradiction_diagnostics": {
+  "lexicon_primary": {
+   "deterministic": {
+    "primary_rendered_text": 0.0,
+    "age_mention_rate": 0.0,
+    "accent_mention_rate": 0.0
+   },
+   "paraspeechclap": {
+    "primary_rendered_text": 0.6335937500000001,
+    "age_mention_rate": 0.0,
+    "accent_mention_rate": 0.0
+   },
+   "moss-4b": {
+    "primary_rendered_text": 0.5932291666666667,
+    "age_mention_rate": 0.9768518518518519,
+    "accent_mention_rate": 0.5902777777777778
+   },
+   "paraspeechclap+moss-4b": {
+    "primary_rendered_text": 0.6335937500000001,
+    "age_mention_rate": 0.9768518518518519,
+    "accent_mention_rate": 0.5902777777777778
+   },
+   "moss-8b": {
+    "primary_rendered_text": 0.6020833333333333,
+    "age_mention_rate": 0.7268518518518519,
+    "accent_mention_rate": 0.18981481481481483
+   },
+   "paraspeechclap+moss-8b": {
+    "primary_rendered_text": 0.6335937500000001,
+    "age_mention_rate": 0.7268518518518519,
+    "accent_mention_rate": 0.18981481481481483
+   },
+   "qwen3-omni-captioner": {
+    "primary_rendered_text": 0.6026041666666667,
+    "age_mention_rate": 0.4652777777777778,
+    "accent_mention_rate": 0.75
+   },
+   "paraspeechclap+qwen3-omni-captioner": {
+    "primary_rendered_text": 0.6335937500000001,
+    "age_mention_rate": 0.4652777777777778,
+    "accent_mention_rate": 0.75
+   }
+  },
+  "span_contradictions": {
+   "paraspeechclap+moss-4b": {
+    "gender_both_named": 432,
+    "gender_contradiction_rate": 0.037037037037037035,
+    "emotion_both_named": 361,
+    "emotion_contradiction_rate": 0.7562326869806094
+   },
+   "paraspeechclap+moss-8b": {
+    "gender_both_named": 429,
+    "gender_contradiction_rate": 0.037296037296037296,
+    "emotion_both_named": 359,
+    "emotion_contradiction_rate": 0.7493036211699164
+   },
+   "paraspeechclap+qwen3-omni-captioner": {
+    "gender_both_named": 431,
+    "gender_contradiction_rate": 0.030162412993039442,
+    "emotion_both_named": 398,
+    "emotion_contradiction_rate": 0.7738693467336684
+   }
+  }
+ },
+ "heldout_clotho_qwen3_vl": {
+  "n_clips": 118,
+  "systems": {
+   "deterministic": {
+    "mrr": 0.08540111949953229,
+    "r1": 0.03389830508474576,
+    "r10": 0.16101694915254236,
+    "queries": 118,
+    "vs_paraspeechclap": {
+     "diff": 0.006075752281633161,
+     "ci_low": -0.03980909402471632,
+     "ci_high": 0.05159066967904002
+    },
+    "all5_mrr": 0.06193555546089358,
+    "all5_vs_paraspeechclap": {
+     "diff": 0.00700629602594752,
+     "ci_low": -0.012553327295603076,
+     "ci_high": 0.029633298540341683
+    }
+   },
+   "paraspeechclap": {
+    "mrr": 0.07932536721789915,
+    "r1": 0.03389830508474576,
+    "r10": 0.13559322033898305,
+    "queries": 118,
+    "vs_paraspeechclap": null,
+    "all5_mrr": 0.05492925943494604,
+    "all5_vs_paraspeechclap": null
+   },
+   "moss-4b": {
+    "mrr": 0.26442421584216835,
+    "r1": 0.1440677966101695,
+    "r10": 0.4576271186440678,
+    "queries": 118,
+    "vs_paraspeechclap": {
+     "diff": 0.18509884862426917,
+     "ci_low": 0.11520888069986407,
+     "ci_high": 0.254803278975834
+    },
+    "all5_mrr": 0.2617521821690428,
+    "all5_vs_paraspeechclap": {
+     "diff": 0.20682292273409672,
+     "ci_low": 0.1544439005478217,
+     "ci_high": 0.26227403293188306
+    }
+   },
+   "paraspeechclap+moss-4b": {
+    "mrr": 0.26931815734025377,
+    "r1": 0.1440677966101695,
+    "r10": 0.5,
+    "queries": 118,
+    "vs_paraspeechclap": {
+     "diff": 0.18999279012235465,
+     "ci_low": 0.11856359714450015,
+     "ci_high": 0.261782056195207
+    },
+    "all5_mrr": 0.2766935908206929,
+    "all5_vs_paraspeechclap": {
+     "diff": 0.22176433138574683,
+     "ci_low": 0.17020850662142248,
+     "ci_high": 0.27608037835649213
+    }
+   }
+  },
+  "dilution_moss_4b": {
+   "diff": 0.004893941498085449,
+   "ci_low": -0.030192934595419725,
+   "ci_high": 0.03827239951997184
+  }
+ },
+ "verify_prod": {
+  "seed": 20261204,
+  "git_head": "a65f6bfb9109fcf609c51e1c2f3b11e8a3ee0687",
+  "torch_version": "2.10.0+cu130",
+  "transformers_version": "5.17.0",
+  "cuda_device": "NVIDIA GeForce RTX 5090",
+  "cuda_context_baseline_mib": 628,
+  "clips": [
+   "clotho:5597",
+   "clotho:5663",
+   "clotho:5728",
+   "clotho:4903",
+   "clotho:5508",
+   "clotho:5009",
+   "clotho:5240",
+   "clotho:5203",
+   "crema-d:1009_IEO_SAD_MD",
+   "crema-d:1054_IEO_FEA_LO",
+   "crema-d:1083_IWW_HAP_XX",
+   "crema-d:1054_WSI_SAD_XX",
+   "ravdess:03-01-03-01-02-01-08",
+   "ravdess:03-01-04-02-02-02-14",
+   "ravdess:03-01-02-02-02-02-01",
+   "ravdess:03-01-06-02-02-02-11"
+  ],
+  "xid_before": null,
+  "errors": [],
+  "moss_4b_only": {
+   "load_seconds": 2.51,
+   "process_peak_vram_mib": 11278,
+   "delta_above_cuda_context_mib": 10650,
+   "recommended_peak_vram_mib_plus_15pct": 12288,
+   "torch_max_allocated_mib": 10315.3,
+   "torch_max_reserved_mib": 10632.0,
+   "empty_captions": 0,
+   "hit_token_cap_count": 0,
+   "exact_match_count": 1,
+   "total_clips": 16,
+   "live_vs_cached_qwen3_vl_cosine": {
+    "median": 0.7456,
+    "min": 0.26105,
+    "max": 1.0,
+    "per_clip": {
+     "clotho:5597": 0.86128,
+     "clotho:5663": 0.26105,
+     "clotho:5728": 0.78144,
+     "clotho:4903": 0.61369,
+     "clotho:5508": 0.54952,
+     "clotho:5009": 0.68909,
+     "clotho:5240": 0.78475,
+     "clotho:5203": 0.60899,
+     "crema-d:1009_IEO_SAD_MD": 0.74317,
+     "crema-d:1054_IEO_FEA_LO": 0.88712,
+     "crema-d:1083_IWW_HAP_XX": 0.72181,
+     "crema-d:1054_WSI_SAD_XX": 0.74804,
+     "ravdess:03-01-03-01-02-01-08": 1.0,
+     "ravdess:03-01-04-02-02-02-14": 0.94265,
+     "ravdess:03-01-02-02-02-02-01": 0.9161,
+     "ravdess:03-01-06-02-02-02-11": 0.71732
+    }
+   }
+  },
+  "pair_clap_plus_moss_4b": {
+   "process_peak_vram_mib": 14064,
+   "fits_16gib_process_peak": true,
+   "torch_max_allocated_mib": 13055.2,
+   "torch_max_reserved_mib": 13416.0,
+   "clap_exact_matches": 16,
+   "clap_worst_score_abs_diff": 0.0,
+   "longest_clip_id": "clotho:5597",
+   "longest_clip_duration_s": 29.9,
+   "longest_combined_len_chars": 489
+  },
+  "timed_clotho_8clips": {
+   "n_runs": 5,
+   "n_clips": 8,
+   "audio_seconds_per_run": 195.639,
+   "rtf_median": 0.07143,
+   "rtf_min": 0.07095,
+   "rtf_max": 0.07528,
+   "tokens_per_sec_median": 94.38,
+   "tokens_per_sec_min": 89.55,
+   "tokens_per_sec_max": 95.02,
+   "limiter_profile_gpu_util_pct": 85,
+   "limiter_note": "Batch-1 autoregressive KV-cache decode in MOSS-Audio-4B-Instruct (Qwen3-4B weights ~8 GB bf16; RTX 5090 ~1.79 TB/s HBM ceiling ~220 tok/s, observed median tok/s reflects Python/HF generate loop + DeepStack prefill + memory BW).",
+   "runs": [
+    {
+     "run": 1,
+     "wall_seconds": 13.8816,
+     "audio_seconds": 195.639,
+     "rtf": 0.07095,
+     "generated_tokens": 1319,
+     "tokens_per_sec": 95.02,
+     "competing_gpu_compute_samples": 0,
+     "gpu_util_median_pct": 85
+    },
+    {
+     "run": 2,
+     "wall_seconds": 13.9034,
+     "audio_seconds": 195.639,
+     "rtf": 0.07107,
+     "generated_tokens": 1319,
+     "tokens_per_sec": 94.87,
+     "competing_gpu_compute_samples": 0,
+     "gpu_util_median_pct": 85
+    },
+    {
+     "run": 3,
+     "wall_seconds": 14.0201,
+     "audio_seconds": 195.639,
+     "rtf": 0.07166,
+     "generated_tokens": 1319,
+     "tokens_per_sec": 94.08,
+     "competing_gpu_compute_samples": 0,
+     "gpu_util_median_pct": 85
+    },
+    {
+     "run": 4,
+     "wall_seconds": 14.7285,
+     "audio_seconds": 195.639,
+     "rtf": 0.07528,
+     "generated_tokens": 1319,
+     "tokens_per_sec": 89.55,
+     "competing_gpu_compute_samples": 0,
+     "gpu_util_median_pct": 81
+    },
+    {
+     "run": 5,
+     "wall_seconds": 13.9748,
+     "audio_seconds": 195.639,
+     "rtf": 0.07143,
+     "generated_tokens": 1319,
+     "tokens_per_sec": 94.38,
+     "competing_gpu_compute_samples": 0,
+     "gpu_util_median_pct": 84
+    }
+   ]
+  },
+  "decoder_parity_decode_audio_mono_16k_vs_librosa": {
+   "n_clips": 4,
+   "exact_matches": 0,
+   "cosine_median": 0.91929,
+   "cosine_min": 0.87343
+  },
+  "e2e_window_breakdown": {
+   "clip_id": "clotho:5597",
+   "audio_seconds": 29.9,
+   "decode_s": 0.0049,
+   "whisper_small_gpu_s": 2.9655,
+   "deterministic_features_s": 0.0077,
+   "paraspeechclap_gpu_s": 0.0589,
+   "moss_4b_gpu_s": 0.4967,
+   "moss_4b_new_tokens": 46,
+   "qwen3_vl_embed_gpu_s": 0.0104,
+   "total_s": 3.5441,
+   "moss_4b_share_pct": 14.0
+  },
+  "xid_after": null
+ }
+}
