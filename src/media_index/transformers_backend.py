@@ -366,6 +366,18 @@ def composite_to_rgb(image: Image.Image, background: RGB = NEUTRAL_FILL) -> Imag
     return canvas
 
 
+def decode_upright_rgb(raw_bytes: bytes, background: RGB = NEUTRAL_FILL) -> Image.Image:
+    """Decode image bytes into an upright RGB image for embedding.
+
+    The image is turned by its EXIF orientation, so a phone photo stored sideways with an
+    orientation tag embeds as it is shown, and its transparency is then composited over
+    ``background``.
+    """
+    with open_image_for_embedding(raw_bytes) as img:
+        ImageOps.exif_transpose(img, in_place=True)
+        return composite_to_rgb(img, background)
+
+
 def has_visible_transparency(image: Image.Image) -> bool:
     """Return whether ``composite_to_rgb`` blends any pixel on the active frame.
 
@@ -1295,10 +1307,7 @@ class TransformersLayoutBackend:
     def decode_image_rgb(self, raw_bytes: bytes) -> Image.Image:
         """Decode image bytes into an EXIF-oriented RGB image, flattening transparency."""
         recipe = self._vision_preprocess
-        background = recipe.fill if recipe is not None else NEUTRAL_FILL
-        with open_image_for_embedding(raw_bytes) as img:
-            oriented = ImageOps.exif_transpose(img)
-            return composite_to_rgb(oriented, background)
+        return decode_upright_rgb(raw_bytes, recipe.fill if recipe is not None else NEUTRAL_FILL)
 
     def _decode_image_for_model(self, raw_bytes: bytes) -> Image.Image:
         img = self.decode_image_rgb(raw_bytes)

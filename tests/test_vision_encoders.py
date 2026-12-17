@@ -1013,6 +1013,67 @@ def test_decode_composites_after_exif_rotation() -> None:
     assert out.getpixel((0, 0)) == NEUTRAL_FILL
 
 
+_UPRIGHT_SIZE = (48, 80)
+
+
+def _upright_portrait() -> Image.Image:
+    """A portrait picture whose quadrants differ, so any turn or flip changes its pixels."""
+    y, x = np.mgrid[0 : _UPRIGHT_SIZE[1], 0 : _UPRIGHT_SIZE[0]]
+    return Image.fromarray(
+        np.stack([x * 5, y * 3, np.where(x < y, 230, 20)], axis=-1).astype(np.uint8)
+    )
+
+
+def _jpeg(img: Image.Image, **save: Any) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=95, subsampling=0, **save)
+    return buf.getvalue()
+
+
+def _phone_portrait() -> tuple[bytes, Image.Image]:
+    """The portrait stored landscape, as phones save it, with EXIF orientation 6 (turn CW)."""
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    stored = _upright_portrait().transpose(Image.Transpose.ROTATE_90)
+    return _jpeg(stored, exif=exif), _upright_portrait()
+
+
+def _untagged_landscape() -> tuple[bytes, Image.Image]:
+    """The same stored pixels without an orientation tag, shown as stored."""
+    stored = _upright_portrait().transpose(Image.Transpose.ROTATE_90)
+    return _jpeg(stored), stored
+
+
+def _via_qwen(raw: bytes) -> Image.Image:
+    return _backend(QWEN, SimpleNamespace()).decode_image_rgb(raw)
+
+
+# The paths that decode the bytes of a file. Callers of ``encode_images_multi_vector`` hand it
+# images they opened themselves, so orienting those is theirs to do.
+_BYTE_DECODERS = pytest.mark.parametrize(
+    "decode",
+    [_via_qwen, _via_indexer, _via_omnievie_bytes],
+    ids=["qwen", "indexer", "omnievie-bytes"],
+)
+
+
+@_BYTE_DECODERS
+@pytest.mark.parametrize("photo", [_phone_portrait, _untagged_landscape])
+@pytest.mark.usefixtures("_stub_omnievie_pooling")
+def test_byte_decoders_embed_photos_as_shown(
+    decode: Callable[[bytes], Image.Image],
+    photo: Callable[[], tuple[bytes, Image.Image]],
+) -> None:
+    raw, shown = photo()
+    img = decode(raw)
+    assert img.mode == "RGB"
+    assert img.size == shown.size
+    error = np.abs(np.asarray(img, np.int16) - np.asarray(shown, np.int16))
+    assert error.mean() < 3
+    # Same pixels as the single-vector Qwen3-VL layout decode of the same bytes.
+    assert img.tobytes() == _via_qwen(raw).tobytes()
+
+
 # --------------------------------------------------------------------------- Qwen3-VL prompts
 
 

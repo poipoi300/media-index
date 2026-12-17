@@ -25,7 +25,6 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from media_index.imaging import open_image_for_embedding
 from media_index.multimodal_backends import QueryTarget, check_rtx5090_runtime
 from media_index.multivector import (
     DEFAULT_MV_DIM,
@@ -34,7 +33,7 @@ from media_index.multivector import (
     record_from_unit_vectors,
 )
 from media_index.protocol import DeviceUsed, PoolMode, make_layout_space_id
-from media_index.transformers_backend import composite_to_rgb
+from media_index.transformers_backend import composite_to_rgb, decode_upright_rgb
 
 DEFAULT_OMNIEVIE_MODEL_ID = "tencent/OmniEVIE-4B"
 TEXT_WINDOW_CHUNKS = 8  # matches omnievie.encoder.TEXT_WINDOW_CHUNKS (about 1K tokens)
@@ -165,7 +164,8 @@ class OmniEVIE4BBackend:
 
     @property
     def preprocess_version(self) -> str:
-        return f"omnievie-v1-d{self._head_dim}"
+        # v2: photos are turned upright by their EXIF orientation before embedding.
+        return f"omnievie-v2-d{self._head_dim}"
 
     @property
     def dim(self) -> int:
@@ -468,8 +468,7 @@ class OmniEVIE4BBackend:
         decoded: list[tuple[str, Image.Image]] = []
         for key, raw in items:
             try:
-                with open_image_for_embedding(raw) as img:
-                    decoded.append((key, composite_to_rgb(img)))
+                decoded.append((key, decode_upright_rgb(raw)))
             except Exception as exc:
                 errors[key] = str(exc)
         records = self.encode_images_multi_vector([img for _, img in decoded], device=device)

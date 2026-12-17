@@ -54,7 +54,7 @@ from media_index.documents import (
     extract_image_ocr_unit,
 )
 from media_index.gpu_manager import GpuResourceManager
-from media_index.imaging import image_size, open_image, open_image_for_embedding
+from media_index.imaging import image_size, open_image
 from media_index.manifold import (
     MAX_DENSE_GPU,
     align_modality_vectors,
@@ -105,7 +105,7 @@ from media_index.store import (
     is_skipped_dir,
     is_supported_image,
 )
-from media_index.transformers_backend import composite_to_rgb, has_visible_transparency
+from media_index.transformers_backend import decode_upright_rgb, has_visible_transparency
 
 logger = logging.getLogger(__name__)
 
@@ -157,11 +157,11 @@ _VISUAL_VIDEO_UNIT = re.compile(r"#vseg=\d+$")
 def _decode_rgb(raw: bytes) -> Image.Image | None:
     """Decode image bytes for multi-vector encoding; ``None`` if PIL cannot read them.
 
-    Transparency is composited over ``NEUTRAL_FILL``, the default layout background.
+    The image is turned upright by its EXIF orientation and its transparency composited over
+    ``NEUTRAL_FILL``, the default layout background.
     """
     try:
-        with open_image_for_embedding(raw) as img:
-            return composite_to_rgb(img)
+        return decode_upright_rgb(raw)
     except (OSError, ValueError, Image.DecompressionBombError):
         return None
 

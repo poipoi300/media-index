@@ -253,7 +253,6 @@ async def test_refresh_matches_fresh_index_and_skips_opaque(
     legacy_db = tmp_path / "legacy.db"
     with monkeypatch.context() as old:
         old.setattr(transformers_backend, "composite_to_rgb", _legacy_convert)
-        old.setattr(indexer_module, "composite_to_rgb", _legacy_convert)
         legacy_backend = MultiVectorPixelBackend()
         layout_id = legacy_backend.layout_space_id("mean")
         store, idx = _make_indexer(legacy_db, legacy_backend)
@@ -451,7 +450,6 @@ async def test_multi_layout_and_pure_single_vector_refresh(
 
     with monkeypatch.context() as old:
         old.setattr(transformers_backend, "composite_to_rgb", _legacy_convert)
-        old.setattr(indexer_module, "composite_to_rgb", _legacy_convert)
         store, idx_a = _make_indexer(db, SingleVectorPixelBackend())
         await idx_a.index_folders([str(root)])
         store.close()
@@ -522,7 +520,6 @@ async def test_embed_images_persist_does_not_strand_stale_unit_vectors_and_v2_sk
     db = tmp_path / "legacy.db"
     with monkeypatch.context() as old:
         old.setattr(transformers_backend, "composite_to_rgb", _legacy_convert)
-        old.setattr(indexer_module, "composite_to_rgb", _legacy_convert)
         backend = MultiVectorPixelBackend()
         layout_id = backend.layout_space_id("mean")
         store, idx = _make_indexer(db, backend)
@@ -600,7 +597,6 @@ async def test_mid_probe_pause_and_step_bounded_resume(
     db = tmp_path / "legacy.db"
     with monkeypatch.context() as old:
         old.setattr(transformers_backend, "composite_to_rgb", _legacy_convert)
-        old.setattr(indexer_module, "composite_to_rgb", _legacy_convert)
         backend = SingleVectorPixelBackend()
         layout_id = backend.layout_space_id("mean")
         store, idx = _make_indexer(db, backend)
@@ -708,7 +704,6 @@ async def test_failure_row_and_corrupt_legacy_png_handling(
     db = tmp_path / "legacy.db"
     with monkeypatch.context() as old:
         old.setattr(transformers_backend, "composite_to_rgb", _legacy_convert)
-        old.setattr(indexer_module, "composite_to_rgb", _legacy_convert)
         backend = FailingSingleVectorPixelBackend()
         layout_id = backend.layout_space_id("mean")
         store, idx = _make_indexer(db, backend)
@@ -787,7 +782,6 @@ async def test_snapshot_race_symlink_swap_and_overlapping_roots(
     db = tmp_path / "legacy.db"
     with monkeypatch.context() as old:
         old.setattr(transformers_backend, "composite_to_rgb", _legacy_convert)
-        old.setattr(indexer_module, "composite_to_rgb", _legacy_convert)
         backend = SingleVectorPixelBackend()
         layout_id = backend.layout_space_id("mean")
         store, idx = _make_indexer(db, backend)

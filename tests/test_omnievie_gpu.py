@@ -567,7 +567,7 @@ def test_daemon_runtime_indexes_searches_and_scores_with_omnievie(tmp_path: Path
     try:
         asyncio.run(indexer.index_folders([str(root)], device="gpu"))
         space = indexer.backend.layout_space_id()
-        assert space == "tencent/OmniEVIE-4B:multi_vector_int8:omnievie-v1-d64:mean"
+        assert space == "tencent/OmniEVIE-4B:multi_vector_int8:omnievie-v2-d64:mean"
         assert {"space_id": space, "dim": 64, "count": 9, "supports_text": True} in (
             indexer.list_spaces()["spaces"]
         )

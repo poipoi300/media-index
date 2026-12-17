@@ -425,7 +425,7 @@ def test_create_backend_serves_omnievie_model_id_without_loading_it() -> None:
     assert backend.model_id == "tencent/OmniEVIE-4B"
     assert backend.peak_vram_mib == 14336
     assert backend._max_batch_size == 4
-    assert backend.layout_space_id() == "tencent/OmniEVIE-4B:multi_vector_int8:omnievie-v1-d64:mean"
+    assert backend.layout_space_id() == "tencent/OmniEVIE-4B:multi_vector_int8:omnievie-v2-d64:mean"
     assert not backend.supports_cpu
     assert not backend.gpu_resident
     assert ("omnievie" in sys.modules) == loaded_before
