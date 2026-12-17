@@ -12,6 +12,7 @@ a difference; the retrieval check runs the production bf16 + flash-attn path.
 
 from __future__ import annotations
 
+import gc
 import importlib.metadata as md
 import os
 import sys
@@ -31,7 +32,17 @@ sys.modules.setdefault("fla", None)  # type: ignore[arg-type]
 
 torch = pytest.importorskip("torch")
 omnievie = pytest.importorskip("omnievie")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evals"))
+from evals.omnievie_localization_eval import (  # noqa: E402
+    DENMARK_QUERY,
+    FDA_EXPECTED_GRID,
+    FDA_OFFICIAL_BOX,
+    FDA_QUICKSTART_QUERY,
+    box_center_in,
+    check_box_tolerance,
+    sha256_file,
+)
 from image_layout_eval import (  # type: ignore[import-not-found]  # noqa: E402
     IMAGENETTE_SYNSET_METADATA,
 )
@@ -51,6 +62,24 @@ if not torch.cuda.is_available():
 
 MODEL_ID = "tencent/OmniEVIE-4B"
 IMAGENETTE = Path.home() / ".cache" / "media-index" / "evals" / "imagenette2-320" / "val"
+DEMO_DIR = Path(
+    os.environ.get(
+        "MEDIA_INDEX_OMNIEVIE_DEMO_DIR",
+        str(Path.home() / ".cache" / "media-index" / "evals" / "public" / "omnievie-demo"),
+    )
+)
+FDA_DEMO_PNG = DEMO_DIR / "fda_slide.png"
+FDA_DEMO_SHA256 = "138a7a3e6d997e5352eb21716b14e30e83a1b0be28e64e876585eb808b5fd6cf"
+DENMARK_DEMO_PNG = (
+    Path.home()
+    / ".cache"
+    / "media-index"
+    / "evals"
+    / "public-bakeoff-v1"
+    / "page"
+    / "vidore_v3_hr-414.png"
+)
+DENMARK_DEMO_SHA256 = "e550732216cee714c9f875e25224d7157ec54ef51e2e4ae28896f60d104240d1"
 
 TEXTS = [
     "Two television hosts discuss the news while sitting on a red couch.",
@@ -86,6 +115,7 @@ def fp32_model() -> Iterator[Any]:
     model = omnievie.OmniEVIE(backbone, OmniEVIEProcessor(MODEL_ID), "cuda")
     yield model
     del model, backbone
+    gc.collect()
     torch.cuda.empty_cache()
 
 
@@ -202,3 +232,140 @@ def test_gated_index_ranks_like_official_three_stage_index() -> None:
         )
         got = ours.search(q, top_k=10, shortlist_k=300, rerank_k=300, query_weights=w)
         assert [d for d, _ in got] == [d for d, _ in ref]
+
+
+@pytest.fixture(scope="module")
+def bf16_localization_model() -> Iterator[tuple[Any, Any]]:
+    """Shared bf16 OmniEVIE + QueryGate for localization checks; swap processor per token cap."""
+    model: Any = None
+    gate: Any = None
+    try:
+        model = omnievie.OmniEVIE.from_pretrained(
+            MODEL_ID, head_dim=64, max_image_tokens=1024, device="cuda"
+        )
+        gate = omnievie.QueryGate.from_pretrained(MODEL_ID)
+        yield model, gate
+    finally:
+        model = None
+        gate = None
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def _localize_with_cap(
+    model_and_gate: tuple[Any, Any],
+    image_path: Path,
+    query_text: str,
+    *,
+    max_image_tokens: int,
+) -> Any:
+    """Run official ``OmniEVIE.localize_image`` with a fresh processor for ``max_image_tokens``."""
+    model, gate = model_and_gate
+    model.processor = omnievie.processing.OmniEVIEProcessor(
+        MODEL_ID, max_image_tokens=max_image_tokens
+    )
+    encoded = model.encode_query(text=query_text, target="image")
+    weights = gate.weights(encoded.vectors, encoded.vision_mask, encoded.aug_mask, encoded.has_text)
+    with Image.open(image_path) as raw:
+        return model.localize_image(
+            encoded, raw.convert("RGB"), weights=weights, max_area_ratio=0.05
+        )
+
+
+@pytest.mark.skipif(
+    not FDA_DEMO_PNG.is_file(),
+    reason=(
+        "FDA demo slide not cached; fetch with "
+        "`python evals/omnievie_localization_eval.py --fetch-demo`"
+    ),
+)
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason=(
+        "Pinned omnievie 1.0.0 on vidore_v3_pharmaceuticals corpus_id=2206 at "
+        "max_image_tokens=1024 reproduces grid (23, 42) and exact target line rows [3, 5), "
+        "but returns Road/map (0.4048, 0.1304, 0.5, 0.2174) (IoU 0.133 < 0.60, "
+        "max_abs_diff 0.262 > 0.05) instead of README's (0.1429, 0.1304, 0.4524, 0.2174); "
+        "see evals/results/omnievie_localization_v1.md."
+    ),
+)
+def test_fda_demo_reproduces_readme_quickstart_box_within_tolerance(
+    bf16_localization_model: tuple[Any, Any],
+) -> None:
+    """Pre-registered exact-box tolerance check against OmniEVIE README Quick Start."""
+    if sha256_file(FDA_DEMO_PNG) != FDA_DEMO_SHA256:
+        raise RuntimeError(f"FDA demo SHA-256 mismatch for {FDA_DEMO_PNG}")
+    loc = _localize_with_cap(
+        bf16_localization_model, FDA_DEMO_PNG, FDA_QUICKSTART_QUERY, max_image_tokens=1024
+    )
+    if loc.grid_hw != FDA_EXPECTED_GRID or loc.top_box is None:
+        raise RuntimeError(
+            f"unexpected FDA precondition failure: grid={loc.grid_hw}, top_box={loc.top_box}"
+        )
+    winning_contrib = max((float(h["contribution"]) for h in loc.token_hits), default=0.0)
+    heat_sum = float(loc.heat_map.sum())
+    if winning_contrib <= 0.0 or heat_sum <= 0.0:
+        raise RuntimeError(f"zero localization signal: contrib={winning_contrib}, heat={heat_sum}")
+    check = check_box_tolerance(
+        loc.top_box,
+        FDA_OFFICIAL_BOX,
+        grid_hw=loc.grid_hw,
+        expected_grid=FDA_EXPECTED_GRID,
+        winning_contrib=winning_contrib,
+        heat_sum=heat_sum,
+    )
+    assert check["passed"], check
+
+
+@pytest.mark.skipif(
+    not FDA_DEMO_PNG.is_file(),
+    reason=(
+        "FDA demo slide not cached; fetch with "
+        "`python evals/omnievie_localization_eval.py --fetch-demo`"
+    ),
+)
+def test_fda_demo_localizes_target_line_at_1024_and_drops_to_none_at_4096(
+    bf16_localization_model: tuple[Any, Any],
+) -> None:
+    """Confirm default max_image_tokens=4096 returns None while 1024 hits the exact target line."""
+    assert sha256_file(FDA_DEMO_PNG) == FDA_DEMO_SHA256
+    loc_4096 = _localize_with_cap(
+        bf16_localization_model, FDA_DEMO_PNG, FDA_QUICKSTART_QUERY, max_image_tokens=4096
+    )
+    assert loc_4096.grid_hw == (47, 83)
+    assert loc_4096.top_box is None
+
+    loc_1024 = _localize_with_cap(
+        bf16_localization_model, FDA_DEMO_PNG, FDA_QUICKSTART_QUERY, max_image_tokens=1024
+    )
+    assert loc_1024.grid_hw == FDA_EXPECTED_GRID
+    assert loc_1024.top_box is not None
+    assert float(loc_1024.heat_map.sum()) > 0.0
+    assert max(float(h["contribution"]) for h in loc_1024.token_hits) > 0.0
+    # Vertical span matches the exact README rows [3, 5) ("FDA's 2018 Strategic Policy Roadmap").
+    assert loc_1024.top_box[1] == pytest.approx(FDA_OFFICIAL_BOX[1], abs=1e-3)
+    assert loc_1024.top_box[3] == pytest.approx(FDA_OFFICIAL_BOX[3], abs=1e-3)
+    # Center lies inside the annotated title/bullet box (qrel_boxes[1]).
+    assert box_center_in(loc_1024.top_box, (0.0251, 0.0307, 0.928, 0.2527))
+
+
+@pytest.mark.skipif(
+    not DENMARK_DEMO_PNG.is_file(),
+    reason="cached public-bakeoff-v1 ViDoRe HR page vidore_v3_hr-414.png missing",
+)
+def test_fig8a_denmark_table_localizes_dk_row_at_1024(
+    bf16_localization_model: tuple[Any, Any],
+) -> None:
+    """Official Fig 8(a) page: at 1024 tokens, top_box lands on Table 42's DK row."""
+    assert sha256_file(DENMARK_DEMO_PNG) == DENMARK_DEMO_SHA256
+    loc = _localize_with_cap(
+        bf16_localization_model, DENMARK_DEMO_PNG, DENMARK_QUERY, max_image_tokens=1024
+    )
+    assert loc.grid_hw == (38, 26)
+    assert loc.top_box is not None
+    assert float(loc.heat_map.sum()) > 0.0
+    assert max(float(h["contribution"]) for h in loc.token_hits) > 0.0
+    # ViDoRe V3 HR query 225 annotated DK-row bounding box (normalized on 1654x2339).
+    dk_row_gt = (219 / 1654, 927 / 2339, 1081 / 1654, 997 / 2339)
+    assert box_center_in(loc.top_box, dk_row_gt)

@@ -176,7 +176,15 @@ Reports: [`results/bakeoff_public_v1.md`](results/bakeoff_public_v1.md),
   photo and page MRR rise to 0.925 and 0.784 within kind.
 - **Localization.** OmniEVIE's page boxes did not work on ViDoRe V3: 81% of queries get no
   box at the official 5% area cap, mean IoU 0.019. That advantage from `#2`'s prior decision
-  does not hold here.
+  does not hold here. Follow-up diagnostic (`#11`, [`omnievie_localization_eval.py`](omnievie_localization_eval.py),
+  report [`results/omnievie_localization_v1.md`](results/omnievie_localization_v1.md)) verified
+  zero call-site divergence against `omnievie 1.0.0`, fetched the public FDA Quick Start slide
+  (`python evals/omnievie_localization_eval.py --fetch-demo`), and isolated the cause to
+  spatially non-contiguous ST-HAC Ward clusters inflating axis-aligned boxes past 5% (median
+  25 disconnected components, fill ratio 0.014 at `max_image_tokens=4096`), compounded by
+  `omnievie 1.0.0` overriding `processor_config.json`'s 1,024-token pixel cap with 4,096 tokens
+  (~29:1 vs ~8:1 compression). Even at 1,024 tokens, all official-API configs fail the
+  pre-registered usability gate and trail the page-center baseline.
 - **PCA gate (rule 2).** OmniEVIE alone would fail imagenette-test (best variant −0.076
   against WeMM) and need a hybrid index. Rule 2 was written for OmniEVIE keeping search;
   with Qwen3-VL selected, its own vectors are within 0.02 of WeMM, or above it, on all four
