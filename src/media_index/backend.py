@@ -284,6 +284,11 @@ class StubImageBackend:
         return "cosine", scores
 
 
+# Served by the multi-vector OmniEVIE backend instead of the transformers one. Kept equal to
+# omnievie_backend.DEFAULT_OMNIEVIE_MODEL_ID, which this module cannot import at load time.
+OMNIEVIE_MODEL_ID = "tencent/OmniEVIE-4B"
+
+
 def create_backend(
     kind: BackendKind = "transformers",
     *,
@@ -302,6 +307,33 @@ def create_backend(
             model_id=model_id or "stub-visual-v1",
             peak_vram_mib=peak_vram_mib or 0,
             simulate_gpu=False,
+        )
+    if kind == "transformers" and model_id == OMNIEVIE_MODEL_ID:
+        # Imported here: omnievie_backend -> multimodal_backends -> this module is a cycle.
+        from media_index.omnievie_backend import (
+            DEFAULT_OMNIEVIE_BATCH_SIZE,
+            DEFAULT_OMNIEVIE_PEAK_VRAM_MIB,
+            OmniEVIE4BBackend,
+            runtime_unavailable_reason,
+        )
+
+        # The official encoder takes neither dtypes nor a device index and loads on the
+        # default CUDA device.
+        if not allow_gpu:
+            raise ValueError(
+                f"{OMNIEVIE_MODEL_ID} runs only on CUDA; use a GPU device (enrich-audio: "
+                "--device gpu or auto) or index with another model"
+            )
+        reason = runtime_unavailable_reason()
+        if reason is not None:
+            raise RuntimeError(f"{OMNIEVIE_MODEL_ID} cannot run here: {reason}")
+        return OmniEVIE4BBackend(
+            model_id=OMNIEVIE_MODEL_ID,
+            peak_vram_mib=DEFAULT_OMNIEVIE_PEAK_VRAM_MIB
+            if peak_vram_mib is None
+            else peak_vram_mib,
+            max_batch_size=DEFAULT_OMNIEVIE_BATCH_SIZE if batch_size is None else batch_size,
+            local_files_only=local_files_only,
         )
     if kind == "transformers":
         return TransformersLayoutBackend(

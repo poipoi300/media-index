@@ -1455,7 +1455,7 @@ class _LeaseBeforeImageSlotGpu(GpuResourceManager):
 
     @contextlib.asynccontextmanager
     async def inference_slot(
-        self, requested: DeviceRequest, *, with_audio: bool = False
+        self, requested: DeviceRequest, *, with_audio: bool = False, embedding: bool = True
     ) -> AsyncIterator[DeviceUsed]:
         if not self.lease_ids and len(self.slots) == self.lease_at:
             lease = await self.evict_if_idle(client="test", wait_s=0)
@@ -1463,7 +1463,9 @@ class _LeaseBeforeImageSlotGpu(GpuResourceManager):
             self.lease_ids.append(str(lease["lease_id"]))
         granted = False
         try:
-            async with super().inference_slot(requested, with_audio=with_audio) as chosen:
+            async with super().inference_slot(
+                requested, with_audio=with_audio, embedding=embedding
+            ) as chosen:
                 granted = True
                 self.slots.append(chosen)
                 yield chosen

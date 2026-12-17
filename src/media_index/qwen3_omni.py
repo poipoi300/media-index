@@ -747,7 +747,15 @@ def _select_embed_device(
     if requested == "cpu" or not backend.supports_gpu:
         if requested == "gpu" and not backend.supports_gpu:
             raise RuntimeError("Active embedding backend does not support GPU inference.")
+        if not getattr(backend, "supports_cpu", True):
+            if not backend.supports_gpu:
+                raise RuntimeError(
+                    "Active embedding backend runs only on the GPU, and CUDA is unavailable."
+                )
+            raise RuntimeError("Active embedding backend runs only on the GPU; use --device gpu.")
         return "cpu"
+    if not getattr(backend, "supports_cpu", True):
+        return "gpu"  # it cannot fall back to the CPU; loading reports a real shortage
     need_mib = (
         DEFAULT_HEADROOM_MIB
         if backend.gpu_resident

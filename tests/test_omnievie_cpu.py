@@ -403,3 +403,148 @@ def test_text_token_vectors_not_throttled_by_tight_peak_vram_mib(
     vecs = backend.text_token_vectors([f"doc {i}" for i in range(8)], device="gpu")
     assert len(vecs) == 8
     assert seen_batch_sizes == [8]
+
+
+@pytest.fixture
+def omnievie_runtime_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("media_index.omnievie_backend.runtime_unavailable_reason", lambda: None)
+
+
+@pytest.mark.usefixtures("omnievie_runtime_ok")
+def test_create_backend_serves_omnievie_model_id_without_loading_it() -> None:
+    import sys
+
+    from media_index.backend import create_backend
+
+    loaded_before = "omnievie" in sys.modules
+    backend = create_backend(
+        "transformers", model_id="tencent/OmniEVIE-4B", peak_vram_mib=14336, batch_size=4
+    )
+
+    assert isinstance(backend, OmniEVIE4BBackend)
+    assert backend.model_id == "tencent/OmniEVIE-4B"
+    assert backend.peak_vram_mib == 14336
+    assert backend._max_batch_size == 4
+    assert backend.layout_space_id() == "tencent/OmniEVIE-4B:multi_vector_int8:omnievie-v1-d64:mean"
+    assert not backend.supports_cpu
+    assert not backend.gpu_resident
+    assert ("omnievie" in sys.modules) == loaded_before
+
+
+@pytest.mark.usefixtures("omnievie_runtime_ok")
+def test_create_backend_omnievie_defaults() -> None:
+    from media_index.backend import OMNIEVIE_MODEL_ID, create_backend
+    from media_index.omnievie_backend import DEFAULT_OMNIEVIE_MODEL_ID
+
+    backend = create_backend("transformers", model_id="tencent/OmniEVIE-4B")
+
+    assert OMNIEVIE_MODEL_ID == DEFAULT_OMNIEVIE_MODEL_ID
+    assert isinstance(backend, OmniEVIE4BBackend)
+    assert backend.peak_vram_mib == 12288
+    assert backend._max_batch_size == 8
+
+
+@pytest.mark.usefixtures("omnievie_runtime_ok")
+def test_create_backend_refuses_omnievie_without_gpu() -> None:
+    from media_index.backend import create_backend
+
+    with pytest.raises(ValueError, match="only on CUDA"):
+        create_backend("transformers", model_id="tencent/OmniEVIE-4B", allow_gpu=False)
+
+
+def test_create_backend_refuses_omnievie_when_runtime_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from media_index.backend import create_backend
+
+    monkeypatch.setattr(
+        "media_index.omnievie_backend.runtime_unavailable_reason", lambda: "no omnievie here"
+    )
+    with pytest.raises(RuntimeError, match="cannot run here: no omnievie here"):
+        create_backend("transformers", model_id="tencent/OmniEVIE-4B")
+
+
+@pytest.mark.parametrize("module", ["omnievie", "flash_attn"])
+def test_runtime_unavailable_reason_names_an_unimportable_module(
+    monkeypatch: pytest.MonkeyPatch, module: str
+) -> None:
+    import sys
+
+    from media_index.omnievie_backend import runtime_unavailable_reason
+
+    for name in ("omnievie", "flash_attn"):
+        monkeypatch.setitem(sys.modules, name, None if name == module else SimpleNamespace())
+    reason = runtime_unavailable_reason()
+    assert reason is not None and f"cannot import {module}" in reason
+
+
+def test_gpu_only_backend_never_picks_the_cpu_for_audio_enrichment() -> None:
+    from media_index.qwen3_omni import _select_embed_device
+
+    class Probe:
+        def driver_vram_free_bytes(self) -> int:
+            return 0  # far below the backend's budget
+
+    backend = OmniEVIE4BBackend()
+    backend.__class__ = type(
+        "_CudaOmniEVIE", (OmniEVIE4BBackend,), {"supports_gpu": property(lambda self: True)}
+    )
+    assert _select_embed_device(backend, "auto", Probe()) == "gpu"
+    with pytest.raises(RuntimeError, match="only on the GPU"):
+        _select_embed_device(backend, "cpu", Probe())
+    backend.__class__ = OmniEVIE4BBackend  # CUDA gone: no device would work
+    with pytest.raises(RuntimeError, match="CUDA is unavailable"):
+        _select_embed_device(backend, "auto", Probe())
+
+
+@pytest.mark.usefixtures("omnievie_runtime_ok")
+def test_omnievie_local_files_only_loads_from_the_cache_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    import sys
+
+    from media_index.backend import create_backend
+
+    calls: list[tuple[str, bool]] = []
+
+    def snapshot_download(repo_id: str, *, local_files_only: bool = False) -> str:
+        calls.append((repo_id, local_files_only))
+        return str(tmp_path)
+
+    # The project venv lacks huggingface_hub; the omnievie extra brings it.
+    monkeypatch.setitem(
+        sys.modules, "huggingface_hub", SimpleNamespace(snapshot_download=snapshot_download)
+    )
+    offline = create_backend("transformers", model_id="tencent/OmniEVIE-4B", local_files_only=True)
+    assert isinstance(offline, OmniEVIE4BBackend)
+    assert offline._checkpoint_source() == str(tmp_path)
+    assert calls == [("tencent/OmniEVIE-4B", True)]
+    assert offline.model_id == "tencent/OmniEVIE-4B"  # the space keeps the Hub ID
+    online = create_backend("transformers", model_id="tencent/OmniEVIE-4B")
+    assert isinstance(online, OmniEVIE4BBackend)
+    assert online._checkpoint_source() == "tencent/OmniEVIE-4B"
+    assert len(calls) == 1
+
+
+def test_cli_exits_cleanly_when_omnievie_cannot_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from media_index import cli
+
+    monkeypatch.setattr(
+        "media_index.omnievie_backend.runtime_unavailable_reason", lambda: "no CUDA"
+    )
+    code = cli.main(
+        [
+            "--db",
+            str(tmp_path / "i.db"),
+            "index",
+            str(tmp_path),
+            "--model",
+            "tencent/OmniEVIE-4B",
+            "--asr",
+            "none",
+        ]
+    )
+    assert code == 2
+    assert "cannot run here: no CUDA" in capsys.readouterr().err

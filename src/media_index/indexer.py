@@ -216,6 +216,29 @@ def _image_multi_vectors(
     return out
 
 
+def _image_vectors_and_records(
+    backend: Any,
+    items: Sequence[tuple[str, bytes]],
+    *,
+    pool: PoolMode,
+    device: DeviceUsed,
+    records: bool,
+) -> tuple[dict[str, np.ndarray], dict[str, str], list[MultiVectorRecord | None]]:
+    """File vectors, errors and, with ``records``, visual multi-vector records aligned with
+    ``items``. A backend whose file vector is its record's mean (OmniEVIE-4B) does both in one
+    model pass through ``encode_image_bytes_with_records``."""
+    single_pass = getattr(backend, "encode_image_bytes_with_records", None)
+    if callable(single_pass):
+        by_key, errors = single_pass(items, device=device)
+        vectors = {key: rec.mean_f32 for key, rec in by_key.items()}
+        return vectors, errors, [by_key.get(key) if records else None for key, _ in items]
+    vectors, errors = backend.encode_image_bytes(items, pool=pool, device=device)
+    mvs: list[MultiVectorRecord | None] = [None] * len(items)
+    if records:
+        mvs = _image_multi_vectors(backend, [raw for _, raw in items], device)
+    return vectors, errors, mvs
+
+
 async def _run_in_thread_shielded[T](fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
     """Run ``fn`` on a worker thread and never return before the thread finishes.
 
@@ -2637,7 +2660,7 @@ class MediaIndexer:
     ) -> tuple[DeviceUsed, DeviceUsed]:
         if req.job.device == "cpu" or not self.gpu.supports_gpu:
             return ("cpu", "cpu")
-        if req.job.device == "gpu":
+        if req.job.device == "gpu" or not self.gpu.supports_cpu:
             return ("gpu", "gpu")
         if auto_devices is not None:
             return auto_devices
@@ -3124,23 +3147,19 @@ class MediaIndexer:
                 for u in extracted
                 if u.page_image_bytes is not None
             ]
+            # Rendered pages get the backend's visual multi-vector record when it has one
+            # (OmniEVIE indexes document pages as images); text-only units fall back to text.
             page_img_vecs: dict[str, np.ndarray] = {}
+            page_mvs: list[MultiVectorRecord | None] = []
             if page_img_items:
-                page_img_vecs, _ = await _run_in_thread_shielded(
-                    self.backend.encode_image_bytes,
+                page_img_vecs, _, page_mvs = await _run_in_thread_shielded(
+                    _image_vectors_and_records,
+                    self.backend,
                     page_img_items,
                     pool=use_pool,
                     device=device_used,
+                    records=True,
                 )
-
-            # Rendered pages get the backend's visual multi-vector record when it has one
-            # (OmniEVIE indexes document pages as images); text-only units fall back to text.
-            page_mvs = await _run_in_thread_shielded(
-                _image_multi_vectors,
-                self.backend,
-                [u.page_image_bytes for u in extracted if u.page_image_bytes is not None],
-                device_used,
-            )
             page_mv_iter = iter(page_mvs)
             unit_records: list[UnitRecord] = []
             unit_vecs: list[np.ndarray] = []
@@ -3437,6 +3456,7 @@ class MediaIndexer:
         ``confirmed_roots`` gives; both need ``wait=False``.
         """
         self._admit()
+        self.gpu.validate_device_capability(device)
         if wait and (confirm_above_bytes is not None or confirmed_roots is not None):
             raise ProtocolError(
                 "invalid_request", "'confirm' and 'confirmed_roots' need \"wait\": false"
@@ -4049,20 +4069,25 @@ class MediaIndexer:
                                             rw.prepared,
                                             device=device_used,
                                         )
-                                    else:
-                                        vectors, batch_errors = self.backend.encode_image_bytes(
-                                            [(item[1], item[4]) for item in rw.read_images],
-                                            pool=use_pool,
-                                            device=device_used,
-                                        )
-                                    if has_image_mv:
-                                        image_mvs = _image_multi_vectors(
-                                            self.backend,
-                                            [item[4] for item in rw.read_images],
-                                            device_used,
+                                        image_mvs = (
+                                            _image_multi_vectors(
+                                                self.backend,
+                                                [item[4] for item in rw.read_images],
+                                                device_used,
+                                            )
+                                            if has_image_mv
+                                            else [None] * len(rw.read_images)
                                         )
                                     else:
-                                        image_mvs = [None] * len(rw.read_images)
+                                        vectors, batch_errors, image_mvs = (
+                                            _image_vectors_and_records(
+                                                self.backend,
+                                                [(item[1], item[4]) for item in rw.read_images],
+                                                pool=use_pool,
+                                                device=device_used,
+                                                records=has_image_mv,
+                                            )
+                                        )
                                     gpu_elapsed_s = max(0.0, self.clock() - gpu_t0)
                                     res_after = self._residency_snapshot(
                                         device_used, kinds=("image",), with_audio=False
@@ -4467,22 +4492,29 @@ class MediaIndexer:
                                     read_window.prepared,
                                     device=device_used,
                                 )
+                                image_mvs = (
+                                    await _run_in_thread_shielded(
+                                        _image_multi_vectors,
+                                        self.backend,
+                                        [item[4] for item in read_images],
+                                        device_used,
+                                    )
+                                    if has_image_mv
+                                    else [None] * len(read_images)
+                                )
                             else:
-                                vectors, batch_errors = await _run_in_thread_shielded(
-                                    self.backend.encode_image_bytes,
+                                (
+                                    vectors,
+                                    batch_errors,
+                                    image_mvs,
+                                ) = await _run_in_thread_shielded(
+                                    _image_vectors_and_records,
+                                    self.backend,
                                     [(item[1], item[4]) for item in read_images],
                                     pool=use_pool,
                                     device=device_used,
+                                    records=has_image_mv,
                                 )
-                            if has_image_mv:
-                                image_mvs = await _run_in_thread_shielded(
-                                    _image_multi_vectors,
-                                    self.backend,
-                                    [item[4] for item in read_images],
-                                    device_used,
-                                )
-                            else:
-                                image_mvs = [None] * len(read_images)
                             img_res_after = self._residency_snapshot(
                                 device_used, kinds=("image",), with_audio=False
                             )
@@ -4963,11 +4995,12 @@ class MediaIndexer:
     async def _chunk_device(self, device: DeviceRequest) -> DeviceRequest | None:
         """The device the next chunk runs on, or ``None`` once indexing is paused. While a GPU
         yield lease is active, ``auto`` runs on the CPU and a ``gpu`` run holds in place,
-        checking again about once a second, until the lease ends or indexing is paused."""
+        checking again about once a second, until the lease ends or indexing is paused. A
+        GPU-only backend holds under ``auto`` too, since it cannot run on the CPU."""
         while self._pause_event.is_set():
             if device == "cpu" or not await self.gpu.has_active_yield_block():
                 return device
-            if device == "auto":
+            if device == "auto" and self.gpu.supports_cpu:
                 return "cpu"
             await asyncio.sleep(_LEASE_RECHECK_S)
         return None
@@ -5444,7 +5477,7 @@ class MediaIndexer:
                     device_index=getattr(self.backend, "_device_index", 0),
                 )
 
-            async with self.gpu.inference_slot(request) as chosen:
+            async with self.gpu.inference_slot(request, embedding=False) as chosen:
                 start = time.perf_counter()
                 coords, scale, used = await _run_in_thread_shielded(_fit_sync, chosen)
                 seconds = time.perf_counter() - start
@@ -6781,23 +6814,14 @@ class MediaIndexer:
                 try:
                     async with self.gpu.inference_slot(device) as chosen:
                         device_used = chosen
-                        encoded, enc_errors = await _run_in_thread_shielded(
-                            self.backend.encode_image_bytes,
+                        encoded, enc_errors, image_mvs = await _run_in_thread_shielded(
+                            _image_vectors_and_records,
+                            self.backend,
                             batch_items,
                             pool=use_pool,
                             device=chosen,
+                            records=build_image_units,
                         )
-                        if build_image_units and callable(
-                            getattr(self.backend, "encode_images_multi_vector", None)
-                        ):
-                            image_mvs = await _run_in_thread_shielded(
-                                _image_multi_vectors,
-                                self.backend,
-                                [raw_b for _, raw_b in batch_items],
-                                chosen,
-                            )
-                        else:
-                            image_mvs = [None] * len(batch_items)
                     for (key, group, snap), mv in zip(active, image_mvs, strict=True):
                         _, rep = group[0]
                         assert rep.resolved is not None

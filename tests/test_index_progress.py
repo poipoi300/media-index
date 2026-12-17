@@ -33,13 +33,14 @@ class _PlentyOfVram:
         return 64 * 1024**3
 
 
-def _indexer(store: MediaIndexStore, *, gpu: bool = False) -> MediaIndexer:
+def _indexer(store: MediaIndexStore, *, gpu: bool = False, gpu_only: bool = False) -> MediaIndexer:
     backend = StubImageBackend(dim=32, peak_vram_mib=1024 if gpu else 0, simulate_gpu=gpu)
     manager = GpuResourceManager(
         peak_vram_mib=backend.peak_vram_mib,
         unload_callback=backend.unload_gpu,
         is_gpu_resident=lambda: backend.gpu_resident,
         supports_gpu=gpu,
+        supports_cpu=not gpu_only,
         vram_probe=_PlentyOfVram(),
     )
     return MediaIndexer(store=store, backend=backend, gpu=manager)
@@ -1553,6 +1554,28 @@ async def test_a_gpu_request_holds_through_a_lease_then_the_next_one_runs(
         assert ((await first)["state"], (await first)["indexed"]) == ("idle", 1)
         assert ((await second)["state"], (await second)["indexed"]) == ("idle", 1)
         assert (await indexer.status())["indexing"]["state"] == "idle"
+    finally:
+        store.close()
+
+
+async def test_under_a_lease_auto_holds_on_a_gpu_only_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(indexer_module, "_LEASE_RECHECK_S", 0.01)
+    root = tmp_path / "notes"
+    _notes(root, [10])
+    store = MediaIndexStore(tmp_path / "index.db")
+    try:
+        indexer = _indexer(store, gpu=True, gpu_only=True)
+        checks = _lease_checks(indexer, monkeypatch)
+        lease = await indexer.gpu.evict_if_idle(client="test", wait_s=0)
+        run = asyncio.ensure_future(indexer.index_folders([str(root)], device="auto"))
+        # It cannot fall back to the CPU, so it holds as a gpu run does.
+        await _until(lambda: checks.count(True) >= 3)
+        assert not run.done()
+        await indexer.gpu.release_lease(lease["lease_id"])
+        res = await run
+        assert (res["state"], res["indexed"], res["errors"]) == ("idle", 1, {})
     finally:
         store.close()
 

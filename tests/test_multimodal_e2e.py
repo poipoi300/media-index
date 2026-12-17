@@ -525,12 +525,14 @@ class _LeaseArrivesGpu(GpuResourceManager):
 
     @contextlib.asynccontextmanager
     async def inference_slot(
-        self, requested: DeviceRequest, *, with_audio: bool = False
+        self, requested: DeviceRequest, *, with_audio: bool = False, embedding: bool = True
     ) -> AsyncIterator[DeviceUsed]:
         if not self.blocked_once:
             self.blocked_once = True
             raise ProtocolError("gpu_yield_blocked", "GPU is reserved by an active lease")
-        async with super().inference_slot(requested, with_audio=with_audio) as chosen:
+        async with super().inference_slot(
+            requested, with_audio=with_audio, embedding=embedding
+        ) as chosen:
             yield chosen
 
 

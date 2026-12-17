@@ -3434,6 +3434,49 @@ async def test_projection_respects_gpu_lease_and_refit(
         sock_dir.cleanup()
 
 
+async def test_gpu_only_backend_still_fits_layouts_on_the_cpu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fit(
+        x: np.ndarray, method: str, params: dict[str, Any], device: DeviceUsed, *, device_index: int
+    ) -> tuple[np.ndarray, float, DeviceUsed]:
+        return np.zeros((len(x), 3)), 1.0, device
+
+    monkeypatch.setattr(indexer_mod, "project_manifold", fit)
+
+    class Probe:
+        def driver_vram_free_bytes(self) -> int:
+            return 10 << 30
+
+    store, indexer, _, sock_dir, _ = _make_server(tmp_path, StubImageBackend(simulate_gpu=True))
+    gpu = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=lambda: None,
+        is_gpu_resident=lambda: False,
+        supports_cpu=False,
+        vram_probe=Probe(),
+    )
+    indexer.gpu = gpu
+    try:
+        root = tmp_path / "data"
+        for i in range(3):
+            _write_png(root / f"{i}.png", (10, i, 1))
+        await indexer.index_folders([str(root)])
+        # A layout fit never runs the embedding model, so PCA stays on the CPU and t-SNE may
+        # fall back to it under a lease.
+        assert (await indexer.project_manifold(method="pca_3d"))["device_used"] == "cpu"
+        await gpu.evict_if_idle(client="test", wait_s=1, ttl_s=30)
+        assert (await indexer.project_manifold(force_refit=True))["device_used"] == "cpu"
+        # Indexing on the CPU is refused before anything is queued or recorded as failed.
+        with pytest.raises(ProtocolError) as error:
+            await indexer.index_folders([str(root)], device="cpu")
+        assert error.value.code == "invalid_request"
+        assert store.list_file_failures() == {}
+    finally:
+        store.close()
+        sock_dir.cleanup()
+
+
 async def test_selected_embedding_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     backend = StubImageBackend(dim=16)
     store, indexer, _, sock_dir, _ = _make_server(tmp_path, backend)

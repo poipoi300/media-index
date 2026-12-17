@@ -20,6 +20,7 @@ import itertools
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -37,6 +38,8 @@ from media_index.transformers_backend import composite_to_rgb
 
 DEFAULT_OMNIEVIE_MODEL_ID = "tencent/OmniEVIE-4B"
 TEXT_WINDOW_CHUNKS = 8  # matches omnievie.encoder.TEXT_WINDOW_CHUNKS (about 1K tokens)
+DEFAULT_OMNIEVIE_BATCH_SIZE = 8
+DEFAULT_OMNIEVIE_PEAK_VRAM_MIB = 12288
 # Empirically measured on RTX 5090 (bf16 weights ~8,765 MiB + active CUDA context ~648 MiB
 # + ~315 MiB driver margin = 9,728 MiB; ~0.305 MiB/token live activations + up to ~0.32 MiB/token
 # mixed-shape PyTorch caching-allocator retention, padded to 0.80 MiB/token for diverse shapes).
@@ -55,6 +58,26 @@ def image_batch_token_budget(peak_vram_mib: int, *, max_batch_tokens: int = 1638
     headroom_mib = max(0, int(peak_vram_mib) - OMNIEVIE_BASE_VRAM_MIB)
     vram_budget = int(headroom_mib / OMNIEVIE_VISUAL_MIB_PER_TOKEN)
     return max(1, min(cap, vram_budget))
+
+
+def runtime_unavailable_reason() -> str | None:
+    """Why this process cannot run OmniEVIE-4B, or None. Imports ``omnievie`` and flash-attn
+    (no weights), so a missing package or a flash-attn build that does not match torch shows
+    here at startup instead of failing every file later."""
+    import importlib
+
+    for module in ("omnievie", "flash_attn"):
+        try:
+            importlib.import_module(module)
+        except (ImportError, OSError) as exc:
+            return (
+                f"cannot import {module} ({exc}); install the `omnievie` extra with the "
+                "flash-attn wheel matching your torch build (evals/README.md 'GPU environment')"
+            )
+    runtime = check_rtx5090_runtime()
+    if not runtime["cuda_available"]:
+        return f"CUDA is unavailable (cuda_error={runtime.get('cuda_error')!r})"
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,17 +122,19 @@ class OmniEVIE4BBackend:
         *,
         model_id: str = DEFAULT_OMNIEVIE_MODEL_ID,
         head_dim: int = DEFAULT_MV_DIM,
-        max_batch_size: int = 8,
+        max_batch_size: int = DEFAULT_OMNIEVIE_BATCH_SIZE,
         max_batch_tokens: int = 16384,
         max_image_tokens: int = 4096,
-        peak_vram_mib: int = 12288,
+        peak_vram_mib: int = DEFAULT_OMNIEVIE_PEAK_VRAM_MIB,
         allow_gpu: bool = True,
+        local_files_only: bool = False,
     ) -> None:
         """Configure OmniEVIE-4B batching and VRAM budget.
 
         ``peak_vram_mib`` bounds the visual/page batch token budget via
         :func:`image_batch_token_budget` (with ``max_batch_tokens`` as the upper ceiling).
         Text batches in :meth:`text_token_vectors` continue using ``max_batch_tokens`` directly.
+        ``local_files_only`` loads a Hub ID from the local cache and fails if it is not there.
         """
         self._model_id = model_id
         self._head_dim = int(head_dim)
@@ -118,6 +143,7 @@ class OmniEVIE4BBackend:
         self._max_image_tokens = max(1, int(max_image_tokens))
         self._peak_vram_mib = max(0, int(peak_vram_mib))
         self._allow_gpu = allow_gpu
+        self._local_files_only = local_files_only
         self._model: Any = None
         self._gate: Any = None
         self._device_loaded: DeviceUsed | None = None
@@ -148,6 +174,11 @@ class OmniEVIE4BBackend:
     @property
     def peak_vram_mib(self) -> int:
         return self._peak_vram_mib
+
+    @property
+    def supports_cpu(self) -> bool:
+        """The official encoder needs CUDA (flash-attn), so the daemon never falls back to CPU."""
+        return False
 
     @property
     def supports_gpu(self) -> bool:
@@ -183,15 +214,27 @@ class OmniEVIE4BBackend:
                 )
             from omnievie import OmniEVIE, QueryGate  # type: ignore[import-not-found]
 
+            source = self._checkpoint_source()
             self._model = OmniEVIE.from_pretrained(
-                self._model_id,
+                source,
                 head_dim=self._head_dim,
                 max_image_tokens=self._max_image_tokens,
                 device="cuda",
             )
-            self._gate = QueryGate.from_pretrained(self._model_id)
+            self._gate = QueryGate.from_pretrained(source)
             self._device_loaded = device
             return self._model
+
+    def _checkpoint_source(self) -> str:
+        """Where to load from: the model ID, or its cached snapshot with ``local_files_only``.
+
+        The official loaders take a Hub ID or a local directory, but no offline flag.
+        """
+        if not self._local_files_only or Path(self._model_id).is_dir():
+            return self._model_id
+        from huggingface_hub import snapshot_download  # type: ignore[import-not-found]
+
+        return str(snapshot_download(self._model_id, local_files_only=True))
 
     def unload_gpu(self) -> None:
         with self._lock:
@@ -410,6 +453,13 @@ class OmniEVIE4BBackend:
         device: DeviceUsed = "gpu",
     ) -> tuple[dict[str, np.ndarray], dict[str, str]]:
         _ = pool
+        records, errors = self.encode_image_bytes_with_records(items, device=device)
+        return {key: rec.mean_f32 for key, rec in records.items()}, errors
+
+    def encode_image_bytes_with_records(
+        self, items: Sequence[tuple[str, bytes]], *, device: DeviceUsed = "gpu"
+    ) -> tuple[dict[str, MultiVectorRecord], dict[str, str]]:
+        """One pass over raw images: each record, whose ``mean_f32`` is the file vector."""
         errors: dict[str, str] = {}
         decoded: list[tuple[str, Image.Image]] = []
         for key, raw in items:
@@ -419,8 +469,7 @@ class OmniEVIE4BBackend:
             except Exception as exc:
                 errors[key] = str(exc)
         records = self.encode_images_multi_vector([img for _, img in decoded], device=device)
-        vectors = {key: rec.mean_f32 for (key, _), rec in zip(decoded, records, strict=True)}
-        return vectors, errors
+        return {key: rec for (key, _), rec in zip(decoded, records, strict=True)}, errors
 
     def score_texts_against_vectors(
         self,

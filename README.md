@@ -21,6 +21,14 @@ them needs to run anything in the background.
   `google/siglip2-so400m-patch14-384` (`3840 MiB`) and `google/siglip2-base-patch16-224`
   (`2048 MiB`) remain available via `--model` for a lighter image-only layout; their
   evaluation is in [evals/results/image_layout_eval_v1.md](evals/results/image_layout_eval_v1.md).
+- `--model tencent/OmniEVIE-4B` (`12288 MiB`) indexes into OmniEVIE-4B's multi-vector space
+  (at most 128 x 64D int8 vectors per image, page or video segment). Search ranks with its
+  gated MaxSim; the 64D mean vector is the layout vector, and text axes score against it by
+  cosine (`scoring_mode` `cosine_mu_avg`). It runs only on CUDA: `auto` never falls back to
+  the CPU (indexing holds under a yield lease; short VRAM gives the retryable
+  `insufficient_vram`), layout fits still may, and it needs the `omnievie` extra with a
+  flash-attn wheel matching your torch build (see [evals/README.md](evals/README.md) "GPU
+  environment").
 - Vision-only layout encoders, also via `--model`: `facebook/dinov2-with-registers-large`
   (`2304 MiB`) and the gated DINOv3 checkpoints (`facebook/dinov3-vitb16-pretrain-lvd1689m`,
   `facebook/dinov3-vitl16-pretrain-lvd1689m`, `facebook/dinov3-vith16plus-pretrain-lvd1689m`,

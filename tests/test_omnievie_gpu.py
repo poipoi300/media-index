@@ -541,3 +541,48 @@ def test_mixed_size_page_indexing_stays_within_vram_budget(gdn_kernel: GdnKernel
     if res_16g["page_proc_mib"] is not None:
         assert res_16g["page_proc_mib"] < 16384, res_16g
     assert res_16g["max_mean_diff_vs_bs1"] < 0.04, res_16g
+
+
+@pytest.mark.skipif(not IMAGENETTE.is_dir(), reason="imagenette2-320 not cached")
+def test_daemon_runtime_indexes_searches_and_scores_with_omnievie(tmp_path: Path) -> None:
+    """``--model tencent/OmniEVIE-4B`` runs the daemon's index, search and text-axis paths.
+
+    ``create_backend`` routes only the hub ID, so this test ignores
+    ``MEDIA_INDEX_OMNIEVIE_MODEL_PATH``."""
+    import asyncio
+    import shutil
+
+    from media_index.cli import _build_runtime
+
+    classes = {"tench": "n01440764", "springer": "n02102040", "cassette": "n02979186"}
+    root = tmp_path / "photos"
+    root.mkdir()
+    for name, synset in classes.items():
+        for i, src in enumerate(sorted((IMAGENETTE / synset).glob("*.JPEG"))[:3]):
+            shutil.copy(src, root / f"{name}_{i}.jpg")
+
+    store, indexer = _build_runtime(
+        tmp_path / "index.db", model_id="tencent/OmniEVIE-4B", idle_unload_s=None
+    )
+    try:
+        asyncio.run(indexer.index_folders([str(root)], device="gpu"))
+        space = indexer.backend.layout_space_id()
+        assert space == "tencent/OmniEVIE-4B:multi_vector_int8:omnievie-v1-d64:mean"
+        assert {"space_id": space, "dim": 64, "count": 9, "supports_text": True} in (
+            indexer.list_spaces()["spaces"]
+        )
+
+        hits = asyncio.run(
+            indexer.search(query="a fisherman holding a large fish", kinds=["image"], device="gpu")
+        )["hits"]
+        assert [Path(h["path"]).name.split("_")[0] for h in hits[:3]] == ["tench"] * 3
+
+        res = asyncio.run(indexer.score_texts(roots=[str(root)], texts=["a dog"], device="gpu"))
+        assert res["scoring_mode"] == "cosine_mu_avg"
+        by_class: dict[str, list[float]] = {}
+        for path, (score,) in res["scores"].items():
+            by_class.setdefault(Path(path).name.split("_")[0], []).append(score)
+        assert min(by_class["springer"]) > max(by_class["tench"] + by_class["cassette"])
+    finally:
+        indexer.backend.unload_gpu()
+        store.close()

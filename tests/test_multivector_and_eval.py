@@ -32,6 +32,7 @@ from media_index.multivector import (
     l2_normalize_rows,
     muvera_fde,
     normalized_maxsim,
+    record_from_unit_vectors,
     verify_right_padding_equivalence,
 )
 from media_index.protocol import DeviceUsed, PoolMode
@@ -199,6 +200,69 @@ async def test_hybrid_backend_persists_multi_vector_blobs_and_searches_three_sta
         sem = await indexer.search(query="aurora magnetic sky", mode="semantic")
         assert sem["hits"][0]["path"] == str(doc_a)
         assert 0.0 <= sem["hits"][0]["score"] <= 1.0
+    finally:
+        store.close()
+
+
+class _SinglePassImageBackend(MultiVectorStubBackend):
+    """Gives image records and file vectors from one call, as OmniEVIE-4B does."""
+
+    def __init__(self) -> None:
+        super().__init__(dim=64)
+        self.single_pass_calls = 0
+
+    def encode_image_bytes_with_records(
+        self, items: Sequence[tuple[str, bytes]], *, device: DeviceUsed = "cpu"
+    ) -> tuple[dict[str, MultiVectorRecord], dict[str, str]]:
+        self.single_pass_calls += 1
+        vectors, errors = super().encode_image_bytes(items, device=device)
+        return {key: record_from_unit_vectors(vec[None, :]) for key, vec in vectors.items()}, errors
+
+    def encode_image_bytes(
+        self, *args: object, **kwargs: object
+    ) -> tuple[dict[str, np.ndarray], dict[str, str]]:
+        raise AssertionError("a second model pass over the same images")
+
+    def encode_images_multi_vector(
+        self, *args: object, **kwargs: object
+    ) -> list[MultiVectorRecord]:
+        raise AssertionError("a second model pass over the same images")
+
+
+@pytest.mark.parametrize("batch_size", [1, 4])
+async def test_single_pass_image_backend_encodes_each_batch_once(
+    tmp_path: Path, batch_size: int
+) -> None:
+    from PIL import Image
+
+    root = tmp_path / "photos"
+    root.mkdir()
+    for i, color in enumerate([(200, 30, 30), (30, 200, 30), (30, 30, 200)]):
+        Image.new("RGB", (48, 32), color).save(root / f"p{i}.png")
+    (root / "broken.png").write_bytes(b"not a png")
+
+    store = MediaIndexStore(tmp_path / "index.db")
+    backend = _SinglePassImageBackend()
+    gpu = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: False,
+        supports_gpu=False,
+    )
+    indexer = MediaIndexer(store=store, backend=backend, gpu=gpu)
+    try:
+        res = await indexer.index_folders([str(root)], batch_size=batch_size)
+        assert res["indexed"] == 3
+        assert list(res["errors"]) == [str(root / "broken.png")]
+        assert backend.single_pass_calls >= 1
+        space = backend.layout_space_id("mean")
+        files = {row.path: row.vector for row in store.load_vectors(layout_space_id=space)}
+        units = store.load_unit_vectors(layout_space_id=space)
+        assert len(files) == len(units) == 3
+        for unit in units:
+            assert unit.multi_vector_blob is not None
+            record = MultiVectorRecord.from_bytes(unit.multi_vector_blob, dim=64)
+            np.testing.assert_allclose(files[unit.path], record.mean_f32, atol=1e-6)
     finally:
         store.close()
 

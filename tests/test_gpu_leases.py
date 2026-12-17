@@ -75,6 +75,43 @@ async def test_cpu_only_backend_rejects_explicit_gpu_and_routes_auto_to_cpu() ->
     assert exc_info.value.code == "gpu_unavailable"
 
 
+async def test_gpu_only_backend_never_falls_back_to_cpu() -> None:
+    probe = FakeVramProbe(free_mib=1000)  # needs 512 + 2048 MiB
+    mgr = GpuResourceManager(
+        peak_vram_mib=512,
+        unload_callback=lambda: None,
+        is_gpu_resident=lambda: False,
+        supports_cpu=False,
+        vram_probe=probe,
+    )
+    with pytest.raises(ProtocolError) as exc_info:
+        async with mgr.inference_slot("auto"):
+            pass
+    assert exc_info.value.code == "insufficient_vram"
+
+    with pytest.raises(ProtocolError) as exc_info:
+        async with mgr.inference_slot("cpu"):
+            pass
+    assert exc_info.value.code == "invalid_request"
+    with pytest.raises(ProtocolError):
+        mgr.validate_device_capability("cpu")
+    with pytest.raises(ProtocolError):
+        await mgr.predict_devices("cpu")
+
+    probe.free_mib = 24000
+    assert await mgr.predict_devices("auto") == ("gpu", "gpu")
+    async with mgr.inference_slot("auto") as dev:
+        assert dev == "gpu"
+
+    lease = await mgr.evict_if_idle(client="renderer", wait_s=1.0, ttl_s=30.0)
+    assert lease["lease_id"] is not None
+    with pytest.raises(ProtocolError) as exc_info:
+        async with mgr.inference_slot("auto"):
+            pass
+    assert exc_info.value.code == "gpu_yield_blocked"
+    await mgr.release_lease(lease["lease_id"])
+
+
 async def test_evict_if_idle_waits_for_in_flight_strata_rpc() -> None:
     resident = True
     unloaded = 0

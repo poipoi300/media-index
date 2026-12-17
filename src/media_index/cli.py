@@ -210,6 +210,7 @@ def _build_runtime(
         unload_callback=unload_all,
         is_gpu_resident=lambda: backend.gpu_resident or any(m.gpu_resident for m in audio_gpu),
         supports_gpu=backend.supports_gpu,
+        supports_cpu=getattr(backend, "supports_cpu", True),
         unloaded_vram_mib=unloaded_vram_mib,
         idle_unload_s=idle_unload_s,
     )
@@ -260,8 +261,8 @@ def _add_embedding_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--model",
         default=None,
-        help="Hugging Face model ID for the transformers backend "
-        f"(default: {DEFAULT_EMBEDDING_MODEL_ID})",
+        help="Hugging Face model ID: a transformers layout model, or tencent/OmniEVIE-4B for "
+        f"its multi-vector backend (default: {DEFAULT_EMBEDDING_MODEL_ID})",
     )
     parser.add_argument(
         "--peak-vram-mib",

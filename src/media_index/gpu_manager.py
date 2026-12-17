@@ -114,6 +114,7 @@ class GpuResourceManager:
         unload_callback: Callable[[], None],
         is_gpu_resident: Callable[[], bool],
         supports_gpu: bool = True,
+        supports_cpu: bool = True,
         vram_probe: VramProbe | None = None,
         headroom_mib: int = DEFAULT_HEADROOM_MIB,
         clock: Callable[[], float] | None = None,
@@ -131,6 +132,7 @@ class GpuResourceManager:
         self._unload_callback = unload_callback
         self._is_gpu_resident = is_gpu_resident
         self._supports_gpu = supports_gpu
+        self._supports_cpu = supports_cpu
         self._vram_probe: VramProbe = vram_probe or NvidiaSmiVramProbe()
         self._clock: Callable[[], float] = clock or time.monotonic
         self._idle_unload_s: float | None = (
@@ -152,6 +154,11 @@ class GpuResourceManager:
         self._active_gpu_rpcs = 0
         self._eviction_waiters = 0
         self._leases: dict[str, YieldLease] = {}
+
+    @property
+    def supports_cpu(self) -> bool:
+        """Whether the backend can run on the CPU; when False, ``auto`` always means the GPU."""
+        return self._supports_cpu
 
     @property
     def supports_gpu(self) -> bool:
@@ -232,12 +239,26 @@ class GpuResourceManager:
         self._idle_unload_task = loop.create_task(_unload_when_idle(float(effective_delay)))
 
     def validate_device_capability(self, requested: DeviceRequest) -> None:
-        """Reject explicit ``gpu`` requests on CPU-only backends regardless of cache hits."""
+        """Reject explicit ``gpu`` requests on CPU-only backends and explicit ``cpu`` requests on
+        GPU-only ones, regardless of cache hits."""
         if requested == "gpu" and not self._supports_gpu:
             raise ProtocolError(
                 "gpu_unavailable",
                 "Active embedding backend is CPU-only and does not support GPU inference.",
             )
+        if requested == "cpu" and not self._supports_cpu:
+            raise ProtocolError(
+                "invalid_request",
+                "Active embedding backend runs only on the GPU; request device 'gpu' or 'auto'.",
+            )
+
+    def _effective_request(self, requested: DeviceRequest) -> DeviceRequest:
+        """A GPU-only backend cannot fall back to the CPU, so ``auto`` means ``gpu`` there: a
+        yield lease or short VRAM then raises the usual retryable errors instead."""
+        if self._supports_cpu:
+            return requested
+        self.validate_device_capability(requested)
+        return "gpu"
 
     def _required_vram_mib(self, with_audio: bool) -> int:
         if self._unloaded_vram_mib is not None:
@@ -286,6 +307,7 @@ class GpuResourceManager:
         or when GPU admission is already ruled out. Captures admission budgets before probing so
         residency changes during the probe stay conservative.
         """
+        requested = self._effective_request(requested)
         if requested == "cpu" or not self._supports_gpu:
             return ("cpu", "cpu")
         if requested == "gpu":
@@ -331,11 +353,15 @@ class GpuResourceManager:
 
     @asynccontextmanager
     async def inference_slot(
-        self, requested: DeviceRequest, *, with_audio: bool = False
+        self, requested: DeviceRequest, *, with_audio: bool = False, embedding: bool = True
     ) -> AsyncIterator[DeviceUsed]:
         """Choose CPU vs GPU with NVML self-admission and automatic refcounting.
 
-        ``with_audio`` marks a slot that may also load the audio models."""
+        ``with_audio`` marks a slot that may also load the audio models. ``embedding=False``
+        marks one that never runs the embedding backend (a layout fit), which may use the CPU
+        even when that backend cannot."""
+        if embedding:
+            requested = self._effective_request(requested)
         chosen: DeviceUsed = "cpu"
         counted_gpu = False
         async with self._lock:
@@ -570,6 +596,8 @@ class GpuResourceManager:
             if predict_auto:
                 if not self._supports_gpu:
                     auto_devices = ("cpu", "cpu")
+                elif not self._supports_cpu:
+                    auto_devices = ("gpu", "gpu")
                 else:
                     # Always evaluate both embed and audio admission budgets from the shared
                     # off-loop sample so a run starting mid-probe never inherits the other tier.
