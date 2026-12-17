@@ -280,6 +280,8 @@ mixed runner and `retrieval` subcommand replay the historical Ovis conditions. T
 mixed condition publishes ranks with completion metadata in its `result.json`. The corrected
 native command does not read or rewrite the archived captioner or ASR caches.
 
+See the [NSynth reproduction result](results/ovis_last_token_v1.md).
+
 ## `media-index#10` Calibrated Mixed-Corpus Rerun (pre-registered 2026-12-16)
 
 `#2` ranked every query against one mixed corpus, and OmniEVIE-4B lost mainly because its
