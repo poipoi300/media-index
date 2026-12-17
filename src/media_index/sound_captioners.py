@@ -13,6 +13,7 @@ import gc
 import hashlib
 import re
 import threading
+import traceback
 from collections.abc import Iterator
 from contextlib import suppress
 from typing import Any, Literal
@@ -188,7 +189,11 @@ class MossAudio4BCaptioner:
         try:
             import torch
 
-            from media_index.vendor.moss_audio import MossAudioModel, MossAudioProcessor
+            from media_index.vendor.moss_audio import (
+                MelConfig,
+                MossAudioModel,
+                MossAudioProcessor,
+            )
         except ModuleNotFoundError as exc:
             raise RuntimeError(
                 "MossAudio4BCaptioner requires PyTorch and Transformers; install media-index[gpu]."
@@ -209,20 +214,18 @@ class MossAudio4BCaptioner:
             model = model.to(target).eval()
             processor: Any = MossAudioProcessor.from_pretrained(  # type: ignore[no-untyped-call]
                 self.model_id,
+                mel_config=MelConfig(mel_dtype=target_dtype),
                 enable_time_marker=True,
                 local_files_only=self.local_files_only,
             )
-            if int(processor.config.mel_sr) != TARGET_SAMPLE_RATE:
-                raise RuntimeError(
-                    f"Unexpected MOSS-Audio sample rate {processor.config.mel_sr}; "
-                    f"expected {TARGET_SAMPLE_RATE}"
-                )
             return _MossState(model, processor)
-        except BaseException:
+        except BaseException as exc:
             # Release any partially allocated tensors immediately on OOM/error so the GPU
-            # allocator cache is not held when gpu_resident remains False.
+            # allocator cache is not held when gpu_resident remains False. Clear traceback
+            # frames too because nn.Module.to/_apply frames otherwise keep `model` alive.
             if model is not None:
                 del model
+            traceback.clear_frames(exc.__traceback__)
             if device == "gpu":
                 gc.collect()
                 with suppress(Exception):
@@ -297,10 +300,6 @@ class CompositeAudioCaptioner:
     ) -> None:
         self.voice_captioner = voice_captioner
         self.sound_captioner = sound_captioner
-
-    @property
-    def component_captioners(self) -> tuple[AudioCaptioner, AudioCaptioner]:
-        return (self.voice_captioner, self.sound_captioner)
 
     @property
     def gpu_models(self) -> tuple[GpuAudioModel, ...]:

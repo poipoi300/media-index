@@ -25,7 +25,8 @@ Modifications from upstream 66326e6 (per Apache-2.0 section 4(b)):
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
+A full copy of the License is provided in ``src/media_index/vendor/LICENSE-APACHE``
+and at:
 
     http://www.apache.org/licenses/LICENSE-2.0
 

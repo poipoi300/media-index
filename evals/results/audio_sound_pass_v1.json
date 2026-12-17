@@ -1,6 +1,6 @@
 {
  "provenance": {
-  "git_head": "a65f6bfb9109fcf609c51e1c2f3b11e8a3ee0687",
+  "git_head": "e5503bfdbb5e0ccf08d855eecb629bd3885d5f4e",
   "seed": 20261204,
   "n_boot": 10000,
   "clotho_manifest_sha256": "206f270d9fd982d168b767574013f0639ffde684f5172ae788adc6ad0c6df4f9",
@@ -9,6 +9,20 @@
   "moss_prompt": "Describe this audio in detail. If someone speaks, describe the speaker's gender, approximate age range, accent, emotion and tone, voice texture, pitch and speaking speed. Describe any background sounds, sound events or music.",
   "doc_instruction": "Represent the user's input.",
   "query_instruction": "Retrieve images relevant to the user's query.",
+  "attr_gender_prompts": {
+   "female": "A female voice is speaking.",
+   "male": "A male voice is speaking."
+  },
+  "attr_emotion_prompts": {
+   "anger": "A speaker with an angry tone.",
+   "disgust": "A speaker with a disgusted tone.",
+   "fear": "A speaker with a fearful or scared tone.",
+   "happy": "A speaker with a happy or joyful tone.",
+   "neutral": "A speaker with a neutral or matter-of-fact tone.",
+   "sad": "A speaker with a sad or saddened tone.",
+   "calm": "A speaker with a calm or relaxed tone.",
+   "surprise": "A speaker with a surprised tone."
+  },
   "cached_caption_sha256": {
    "deterministic": "d91c7e76153ef206a73f93b7d2fe134718d2340a4ed4b7f783c07fc78baae9f3",
    "paraspeechclap": "7d91657ce9453d0a0ad4ac5dc89c6748c6aeba3b357c97a09b21c838c3df5cad",
@@ -16,6 +30,8 @@
    "moss-8b": "f86a463acbea66b173e3e65343b8007920a69b5c9ac5142f882e2dedb0f20bb0",
    "qwen3-omni-captioner": "a5b1162d925c3e496c513add240b75073655005841ee73f136202dfa41ad8e3e"
   },
+  "voice_prefix_verbatim_selection_count": 732,
+  "voice_prefix_verbatim_selection_total": 732,
   "omnievie_v1_parity_max_abs_diff": 0.0,
   "omnievie_v1_parity_by_system": {
    "deterministic": 0.0,
@@ -32,8 +48,10 @@
   "clotho_mrr_qwen3_vl_ge_plus_0_10_and_ci_gt_0": true,
   "clotho_mrr_omnievie_ge_plus_0_10_and_ci_gt_0": true,
   "dense_attr_preserved": true,
+  "voice_prefix_verbatim_all_selection_clips": true,
   "heldout_clotho_ci_gt_0": true,
   "rule2_qwen_omni_followup_triggered": true,
+  "fixed_model_dense_attr_preserved": true,
   "rule1_in_budget_moss_4b_passed": false
  },
  "selection_clotho_qwen3_vl": {
@@ -649,6 +667,11 @@
     }
    }
   },
+  "moss_4b_token_cap_hits": 1,
+  "moss_4b_token_cap_clip_ids": [
+   "clotho:5336"
+  ],
+  "moss_4b_empty_captions": 0,
   "dilution_moss_4b": {
    "diff": 0.004893941498085449,
    "ci_low": -0.030192934595419725,
@@ -813,5 +836,248 @@
    "moss_4b_share_pct": 14.0
   },
   "xid_after": null
+ },
+ "fixed_model_dense_attributes_qwen3_vl": {
+  "n_clips": 432,
+  "empty_captions": 0,
+  "hit_token_cap_count": 0,
+  "voice_prefix_verbatim_count": 432,
+  "token_stats": {
+   "paraspeechclap": {
+    "max_doc_tokens": 57,
+    "p95_doc_tokens": 50,
+    "truncated_at_2048": 0
+   },
+   "moss-4b-fixed": {
+    "max_doc_tokens": 220,
+    "p95_doc_tokens": 173,
+    "truncated_at_2048": 0
+   },
+   "paraspeechclap+moss-4b-fixed": {
+    "max_doc_tokens": 240,
+    "p95_doc_tokens": 193,
+    "truncated_at_2048": 0
+   }
+  },
+  "span_contradictions": {
+   "gender_both_named": 432,
+   "gender_contradiction_rate": 0.041666666666666664,
+   "emotion_both_named": 353,
+   "emotion_contradiction_rate": 0.7138810198300283
+  },
+  "systems": {
+   "paraspeechclap": {
+    "crema-d": {
+     "clips": 240,
+     "gender_balanced_acc": 0.9708333333333333,
+     "emotion_balanced_acc": 0.25833333333333336
+    },
+    "ravdess": {
+     "clips": 192,
+     "gender_balanced_acc": 0.9791666666666667,
+     "emotion_balanced_acc": 0.32291666666666663
+    },
+    "primary": 0.6328125,
+    "vs_paraspeechclap_clip": null,
+    "vs_paraspeechclap_actor": null
+   },
+   "moss-4b-fixed": {
+    "crema-d": {
+     "clips": 240,
+     "gender_balanced_acc": 0.9625,
+     "emotion_balanced_acc": 0.2041666666666667
+    },
+    "ravdess": {
+     "clips": 192,
+     "gender_balanced_acc": 1.0,
+     "emotion_balanced_acc": 0.25
+    },
+    "primary": 0.6041666666666667,
+    "vs_paraspeechclap_clip": {
+     "diff": -0.02864583333333326,
+     "ci_low": -0.052565029926863335,
+     "ci_high": -0.005122841221437715
+    },
+    "vs_paraspeechclap_actor": {
+     "diff": -0.02864583333333326,
+     "ci_low": -0.05051397256783746,
+     "ci_high": -0.006814817189823403
+    }
+   },
+   "paraspeechclap+moss-4b-fixed": {
+    "crema-d": {
+     "clips": 240,
+     "gender_balanced_acc": 0.9666666666666667,
+     "emotion_balanced_acc": 0.2791666666666667
+    },
+    "ravdess": {
+     "clips": 192,
+     "gender_balanced_acc": 1.0,
+     "emotion_balanced_acc": 0.22916666666666669
+    },
+    "primary": 0.61875,
+    "vs_paraspeechclap_clip": {
+     "diff": -0.014062499999999978,
+     "ci_low": -0.03577016872137661,
+     "ci_high": 0.007924634683390296
+    },
+    "vs_paraspeechclap_actor": {
+     "diff": -0.014062499999999978,
+     "ci_low": -0.035483033728535694,
+     "ci_high": 0.0070357320895953045
+    }
+   }
+  }
+ },
+ "warmed_e2e_8clips": {
+  "n_clips": 8,
+  "total_audio_seconds": 195.639,
+  "corpus_totals": {
+   "decode_s": 0.034,
+   "whisper_small_gpu_s": 0.4348,
+   "deterministic_features_s": 0.0339,
+   "paraspeechclap_gpu_s": 0.3711,
+   "moss_4b_gpu_s": 10.7846,
+   "qwen3_vl_embed_gpu_s": 0.0776,
+   "total_s": 11.736,
+   "moss_4b_share_pct": 91.9
+  },
+  "median_clip_moss_4b_share_pct": 92.7,
+  "median_clip_moss_4b_tokens": 125,
+  "competing_gpu_compute_samples": 0,
+  "gpu_util_median_pct": 94,
+  "cpu_loadavg_before": [
+   11.71,
+   17.14,
+   15.6
+  ],
+  "cpu_loadavg_after": [
+   10.51,
+   16.52,
+   15.43
+  ],
+  "dmesg_readable": false,
+  "xid_before": null,
+  "xid_after": null,
+  "per_clip": [
+   {
+    "clip_id": "clotho:5597",
+    "audio_seconds": 29.9,
+    "decode_s": 0.0051,
+    "whisper_small_gpu_s": 0.0321,
+    "deterministic_features_s": 0.0047,
+    "paraspeechclap_gpu_s": 0.0637,
+    "moss_4b_gpu_s": 0.4506,
+    "moss_4b_new_tokens": 46,
+    "qwen3_vl_embed_gpu_s": 0.0097,
+    "total_s": 0.5659,
+    "moss_4b_share_pct": 79.6
+   },
+   {
+    "clip_id": "clotho:5663",
+    "audio_seconds": 29.9,
+    "decode_s": 0.0053,
+    "whisper_small_gpu_s": 0.0335,
+    "deterministic_features_s": 0.0057,
+    "paraspeechclap_gpu_s": 0.0608,
+    "moss_4b_gpu_s": 1.5161,
+    "moss_4b_new_tokens": 164,
+    "qwen3_vl_embed_gpu_s": 0.0098,
+    "total_s": 1.6312,
+    "moss_4b_share_pct": 92.9
+   },
+   {
+    "clip_id": "clotho:5728",
+    "audio_seconds": 22.86,
+    "decode_s": 0.0041,
+    "whisper_small_gpu_s": 0.0287,
+    "deterministic_features_s": 0.0036,
+    "paraspeechclap_gpu_s": 0.0382,
+    "moss_4b_gpu_s": 1.1132,
+    "moss_4b_new_tokens": 117,
+    "qwen3_vl_embed_gpu_s": 0.0095,
+    "total_s": 1.1973,
+    "moss_4b_share_pct": 93.0
+   },
+   {
+    "clip_id": "clotho:4903",
+    "audio_seconds": 15.779,
+    "decode_s": 0.0029,
+    "whisper_small_gpu_s": 0.0213,
+    "deterministic_features_s": 0.0024,
+    "paraspeechclap_gpu_s": 0.0241,
+    "moss_4b_gpu_s": 2.1391,
+    "moss_4b_new_tokens": 241,
+    "qwen3_vl_embed_gpu_s": 0.0118,
+    "total_s": 2.2016,
+    "moss_4b_share_pct": 97.2
+   },
+   {
+    "clip_id": "clotho:5508",
+    "audio_seconds": 18.8,
+    "decode_s": 0.0031,
+    "whisper_small_gpu_s": 0.2295,
+    "deterministic_features_s": 0.0036,
+    "paraspeechclap_gpu_s": 0.0307,
+    "moss_4b_gpu_s": 1.0965,
+    "moss_4b_new_tokens": 121,
+    "qwen3_vl_embed_gpu_s": 0.0099,
+    "total_s": 1.3733,
+    "moss_4b_share_pct": 79.8
+   },
+   {
+    "clip_id": "clotho:5009",
+    "audio_seconds": 27.9,
+    "decode_s": 0.0049,
+    "whisper_small_gpu_s": 0.0306,
+    "deterministic_features_s": 0.0046,
+    "paraspeechclap_gpu_s": 0.0575,
+    "moss_4b_gpu_s": 1.2386,
+    "moss_4b_new_tokens": 129,
+    "qwen3_vl_embed_gpu_s": 0.0083,
+    "total_s": 1.3445,
+    "moss_4b_share_pct": 92.1
+   },
+   {
+    "clip_id": "clotho:5240",
+    "audio_seconds": 27.25,
+    "decode_s": 0.0045,
+    "whisper_small_gpu_s": 0.0322,
+    "deterministic_features_s": 0.0056,
+    "paraspeechclap_gpu_s": 0.0554,
+    "moss_4b_gpu_s": 2.2093,
+    "moss_4b_new_tokens": 243,
+    "qwen3_vl_embed_gpu_s": 0.0102,
+    "total_s": 2.3172,
+    "moss_4b_share_pct": 95.3
+   },
+   {
+    "clip_id": "clotho:5203",
+    "audio_seconds": 23.25,
+    "decode_s": 0.0041,
+    "whisper_small_gpu_s": 0.0269,
+    "deterministic_features_s": 0.0037,
+    "paraspeechclap_gpu_s": 0.0407,
+    "moss_4b_gpu_s": 1.0212,
+    "moss_4b_new_tokens": 112,
+    "qwen3_vl_embed_gpu_s": 0.0084,
+    "total_s": 1.105,
+    "moss_4b_share_pct": 92.4
+   }
+  ]
+ },
+ "upstream_inv_timescales_parity": {
+  "upstream_src_dir": "/home/tommy/.cache/media-index/src/MOSS-Audio",
+  "zeroed_inv_timescales_absmax": 0.0,
+  "zeroed_vs_issue3_cache_checked_ids": [
+   "clotho:5597",
+   "clotho:5663",
+   "crema-d:1009_IEO_SAD_MD",
+   "ravdess:03-01-03-01-02-01-08"
+  ],
+  "zeroed_vs_issue3_cache_exact_matches": 4,
+  "restored_inv_timescales_absmax": 1.0,
+  "restored_vs_vendored_exact_matches": 16,
+  "restored_vs_vendored_total_clips": 16
  }
 }

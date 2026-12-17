@@ -42,11 +42,11 @@ Zero overlap with `#3`'s 300 Clotho clips. Random chance expectation: MRR `0.045
 | `deterministic` | **0.085** | +0.006 [-0.040, +0.052] | 0.034 | 0.161 | 0.062 |
 | `paraspeechclap` | **0.079** | — | 0.034 | 0.136 | 0.055 |
 
-Held-out dilution (`paraspeechclap+moss-4b` vs `moss-4b`): `+0.005 [-0.030, +0.038]`.
+Held-out dilution (`paraspeechclap+moss-4b` vs `moss-4b`): `+0.005 [-0.030, +0.038]`. Held-out `MOSS-4B` empty=`0`, token-cap hits=`1/118` (clotho:5336).
 
-## 3. Voice-attribute preservation (CREMA-D 240 + RAVDESS 192, dense `Qwen3-VL-Embedding-2B`)
+## 3. Voice-attribute preservation — `#3` cache (CREMA-D 240 + RAVDESS 192, dense `Qwen3-VL-Embedding-2B`)
 
-Falsifiable dense-space zero-shot scoring of the full rendered window document against fixed attribute prompts. `#3` structured ParaSpeechCLAP argmax (`0.627`) is unchanged by construction; rendered-text lexicon score is shown as a diagnostic only.
+Falsifiable dense-space zero-shot scoring of the full rendered window document against fixed attribute prompts (evaluated here on `#3`'s cached captions; note `#3`'s `moss-4b`/`moss-8b` caches had zeroed `inv_timescales`, so Section 6 separately scores the shipped fixed vendored `MossAudio4BCaptioner` on all 432 clips). `#3` structured ParaSpeechCLAP argmax (`0.627`) is unchanged by construction; rendered-text lexicon score is shown as a diagnostic only.
 
 | System | Dense Primary | Δ vs `paraspeechclap` (clip 95% CI) | Δ (actor-clustered 95% CI) | CREMA-D g / e | RAVDESS g / e | Lexicon diag |
 |---|---:|---:|---:|---:|---:|---:|
@@ -74,8 +74,9 @@ Span-level `{voice}` vs `{sound}` contradiction diagnostics (CREMA-D + RAVDESS):
 - **Co-resident pair (`ParaSpeechCLAP + MOSS-4B`):** `nvidia-smi` process peak `14064 MiB` (<= 16,384 MiB audio-pair bar: `True`), torch allocated `13055.2 MiB`, reserved `13416.0 MiB`.
 - **Full co-resident daemon note:** keeping `Qwen3-VL-Embedding-2B` (7,168 MiB) + `Whisper small` (1,536 MiB) + `ParaSpeechCLAP` (3,584 MiB) + `MOSS-4B` (`12288 MiB`) + 2,048 MiB headroom co-resident requires `26624 MiB` driver-free VRAM under `device=auto` (fits 32 GiB RTX 5090; falls back to CPU on 16-24 GiB cards).
 - **Fidelity (16 stratified clips):** `ParaSpeechCLAP` exact match `16/16` (max abs score diff `0.00e+00`); `MOSS-4B` empty=`0`, token-cap hits=`0`, exact match vs `#3` cache `1/16`, `Qwen3-VL-Embedding-2B` cosine median `0.7456` (min `0.2611`, max `1.0000`). Decoder parity (`decode_audio_mono_16k` vs `librosa`, 4 clips): exact `0/4`, cosine median `0.9193` (min `0.8734`).
-- **Timed Clotho speed (descriptive, 5 runs x 8 clips = 195.639 s audio/run, warmup excluded):** RTF median **`0.0714`** (range `0.0709` to `0.0753`), `94.4` tok/s (range `89.5` to `95.0`), Xid before/after `None`/`None`. Limiter: Batch-1 autoregressive KV-cache decode in MOSS-Audio-4B-Instruct (Qwen3-4B weights ~8 GB bf16; RTX 5090 ~1.79 TB/s HBM ceiling ~220 tok/s, observed median tok/s reflects Python/HF generate loop + DeepStack prefill + memory BW).
-- **End-to-end 30 s window share (`clotho:5597`, 29.9 s):** decode `0.0049 s`, Whisper small GPU `2.9655 s`, deterministic `0.0077 s`, ParaSpeechCLAP `0.0589 s`, MOSS-4B `0.4967 s` (**14.0%** of `3.5441 s`), Qwen3-VL embed `0.0104 s`.
+- **Timed Clotho speed (descriptive, 5 runs x 8 clips = 195.639 s audio/run, warmup excluded):** RTF median **`0.0714`** (range `0.0709` to `0.0753`), `94.4` tok/s (range `89.5` to `95.0`), GPU util median `85%` (separate limiter profile `85%`), Xid before/after `unreadable (unprivileged dmesg)` / `unreadable (unprivileged dmesg)`. Limiter: Batch-1 autoregressive KV-cache decode in MOSS-Audio-4B-Instruct (Qwen3-4B weights ~8 GB bf16; RTX 5090 ~1.79 TB/s HBM ceiling ~220 tok/s, observed median tok/s reflects Python/HF generate loop + DeepStack prefill + memory BW).
+- **Original `verify-prod` single-clip Step D (`clotho:5597`, 29.9 s, unwarmed Whisper first call + short 46-token MOSS output):** decode `0.0049 s`, Whisper small GPU `2.9655 s` (cold first call), deterministic `0.0077 s`, ParaSpeechCLAP `0.0589 s`, MOSS-4B `0.4967 s` (14.0% of `3.5441 s`), Qwen3-VL embed `0.0104 s`.
+- **Warmed 8-clip E2E window breakdown (8 stratified Clotho clips, 195.639 s audio, explicit untimed warmup on Whisper + ParaSpeechCLAP + MOSS-4B + Qwen3-VL):** corpus totals: decode `0.034 s`, Whisper small GPU `0.4348 s`, deterministic `0.0339 s`, ParaSpeechCLAP `0.3711 s`, MOSS-4B `10.7846 s` (**91.9%** of `11.736 s`; per-clip median MOSS-4B share **92.7%**, median `125` tokens/clip), Qwen3-VL embed `0.0776 s`; CPU loadavg before/after `[11.71, 17.14, 15.6]` / `[10.51, 16.52, 15.43]`, competing GPU compute samples `0`, dmesg readable `False`.
 
 ## 5. Pre-registered gate summary
 
@@ -85,17 +86,29 @@ Span-level `{voice}` vs `{sound}` contradiction diagnostics (CREMA-D + RAVDESS):
 - `clotho_mrr_qwen3_vl_ge_plus_0_10_and_ci_gt_0`: **True**
 - `clotho_mrr_omnievie_ge_plus_0_10_and_ci_gt_0`: **True**
 - `dense_attr_preserved`: **True**
+- `voice_prefix_verbatim_all_selection_clips`: **True**
 - `heldout_clotho_ci_gt_0`: **True**
 - `rule2_qwen_omni_followup_triggered`: **True**
+- `fixed_model_dense_attr_preserved`: **True**
 - `rule1_in_budget_moss_4b_passed`: **False**
 
-### Root-cause note on `fidelity_zero_errors_and_cosine` (post-hoc controlled check)
+## 6. Post-hoc shipped fixed-model verification & `#3` cache root cause
 
-The pre-registered gate `fidelity_zero_errors_and_cosine` compared live vendored `MossAudio4BCaptioner` outputs against `#3`'s cached `captions-moss-4b.jsonl` and failed (`median cosine = 0.7456`, `min = 0.2611` on `clotho:5663`). Inspection showed the live model was *more* accurate than `#3`'s cache (e.g., on `clotho:5663`, reference `"a tower bell chiming while birds chirp in the background."`, `#3` hallucinated a male speaker while vendored `MOSS-4B` accurately described a cast bronze bell tolling 12 times).
+Disclosure: Sections 1, 3, and Rule 2 above scored `#3`'s cached `captions-moss-4b.jsonl` and `captions-moss-8b.jsonl` (which were generated with zeroed sinusoidal `inv_timescales`, so Rule 2's `+0.115` Qwen3-Omni lead over `moss-4b` compares working Qwen3-Omni against zeroed-PE MOSS-4B and is likely overstated). Section 2 (118 held-out Clotho clips) and the checks below evaluate the shipped fixed vendored `MossAudio4BCaptioner`.
 
-A controlled check against upstream `OpenMOSS-Team/MOSS-Audio@66326e6` on the RTX 5090 (`transformers 5.17.0`) isolated the exact cause:
+### Controlled upstream `inv_timescales` parity check (RTX 5090, `transformers 5.17.0`)
 
-- Upstream `MossAudioModel.from_pretrained(..., device_map="cuda:0")` (the `#3` bakeoff loader) left `SinusoidsPositionEmbedding`'s `persistent=False` buffer `inv_timescales` at **`absmax = 0.0`** under `transformers 5.x` meta-device initialization, and matched `#3`'s cached `captions-moss-4b.jsonl` **`4/4`** on the checked clips.
-- Restoring `inv_timescales` in upstream `MossAudioModel` to its intended sinusoidal formula matched our vendored `MossAudio4BCaptioner` **`16/16`** (`100%` exact text match across all 16 stratified clips).
+- Upstream `MossAudioModel.from_pretrained(..., device_map="cuda:0")` (`#3`'s loader) left `SinusoidsPositionEmbedding.inv_timescales` at **`absmax = 0.0`**, reproducing `#3`'s cached `captions-moss-4b.jsonl` **`4/4`** (`clotho:5597, clotho:5663, crema-d:1009_IEO_SAD_MD, ravdess:03-01-03-01-02-01-08`, including `clotho:5663` where `#3` hallucinated a male speaker on a chiming tower bell).
+- Restoring `inv_timescales` (`absmax = 1.0`) in upstream `MossAudioModel` matched our shipped vendored `MossAudio4BCaptioner` **`16/16`** (`100%` exact match across all 16 stratified clips).
 
-All remaining pre-registered bars passed (`14,064 MiB <= 16,384 MiB` audio-pair VRAM, `RTF 0.0714 <= 0.25`, `+0.129` Qwen3-VL / `+0.128` OmniEVIE Clotho MRR, `-0.010` dense voice-attribute delta, and `+0.190` MRR on 118 untouched held-out Clotho clips with real sinusoidal positions). Because the sole pre-registered gate failure was caused by fixing that upstream `#3` cache defect, `moss-4b` is shipped as the opt-in CLI sound pass (`--audio-sound-captioner moss-4b`) with the pre-registered cache-mismatch flag preserved unmodified above.
+### Shipped fixed vendored `MossAudio4BCaptioner` dense voice-attribute preservation (all 432 CREMA-D + RAVDESS clips, `Qwen3-VL-Embedding-2B`)
+
+Empty captions: `0`, token-cap hits: `0`, verbatim ParaSpeechCLAP voice prefix preserved: `432/432`.
+
+| System | Dense Primary | Δ vs `paraspeechclap` (clip 95% CI) | Δ (actor-clustered 95% CI) | CREMA-D g / e | RAVDESS g / e |
+|---|---:|---:|---:|---:|---:|
+| `paraspeechclap` | **0.633** | — | — | 0.971 / 0.258 | 0.979 / 0.323 |
+| `paraspeechclap+moss-4b-fixed` | **0.619** | -0.014 [-0.036, +0.008] | -0.014 [-0.035, +0.007] | 0.967 / 0.279 | 1.000 / 0.229 |
+| `moss-4b-fixed` | **0.604** | -0.029 [-0.053, -0.005] | -0.029 [-0.051, -0.007] | 0.963 / 0.204 | 1.000 / 0.250 |
+
+Span-level `{voice}` vs `{sound}` contradiction diagnostics (fixed vendored MOSS-4B): gender `0.042` (n=432), emotion `0.714` (n=353).

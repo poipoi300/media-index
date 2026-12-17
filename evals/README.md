@@ -745,10 +745,22 @@ so cached `#3` outputs match production. Like `#3`, Clotho retrieval sets `trans
 
 ### Result (2026-12-16)
 
+**Pre-registered Rule 1 verdict: `FAIL` (sole failing bar: `fidelity_zero_errors_and_cosine`
+against `#3`'s zeroed-PE cache; all retrieval, attribute, VRAM, RTF, and held-out bars pass).**
+
 Report: [`results/audio_sound_pass_v1.md`](results/audio_sound_pass_v1.md)
 ([JSON](results/audio_sound_pass_v1.json)).
 
-| System | Qwen3-VL Clotho MRR | Δ vs `paraspeechclap` [95% CI] | OmniEVIE MRR | Dense Attr Primary (Δ vs CLAP) |
+> **Cache provenance disclosure:** The selection table below (300 Clotho clips, `#3`-cache dense
+> attributes, and Rule 2's `+0.115` Qwen3-Omni gap) scored `#3`'s cached `captions-moss-4b.jsonl`
+> and `captions-moss-8b.jsonl`, which were generated with zeroed `SinusoidsPositionEmbedding`
+> (`inv_timescales = 0` under `transformers 5.17.0`). Rule 2's `+0.115` lead therefore compares
+> working Qwen3-Omni against zeroed-PE MOSS-4B and is likely overstated. Out-of-sample Clotho
+> (118 held-out clips), dense voice-attribute preservation (all 432 CREMA-D + RAVDESS clips),
+> VRAM, RTF, warmed E2E share, and `16/16` upstream parity are measured directly on the shipped
+> fixed vendored `MossAudio4BCaptioner` below.
+
+| System (`#3` cache) | Qwen3-VL Clotho MRR | Δ vs `paraspeechclap` [95% CI] | OmniEVIE MRR | Dense Attr Primary (Δ vs CLAP) |
 |---|---:|---:|---:|---:|
 | `qwen3-omni-captioner` | **0.273** | +0.246 [+0.207, +0.286] | 0.301 | 0.592 (−0.041) |
 | `paraspeechclap+qwen3-omni-captioner` | **0.271** | +0.244 [+0.206, +0.285] | 0.287 | 0.600 (−0.033) |
@@ -759,40 +771,53 @@ Report: [`results/audio_sound_pass_v1.md`](results/audio_sound_pass_v1.md)
 | `paraspeechclap` | **0.026** | — | 0.027 | 0.633 (—) |
 | `deterministic` | **0.020** | −0.006 [−0.019, +0.007] | 0.021 | 0.359 (−0.274) |
 
-- **Retrieval & combination dilution:** `paraspeechclap+moss-4b` clears the `+0.10` MRR bar
-  on both `Qwen/Qwen3-VL-Embedding-2B` (`+0.129 [+0.097, +0.162]`, R@10 `0.330` vs `0.030`)
-  and `OmniEVIE-4B` (`+0.128 [+0.098, +0.160]`, exact `0.000000` parity on all five `#3`
-  references). Adding ParaSpeechCLAP voice tags causes no Clotho MRR dilution on Qwen3-VL
-  (`+0.004 [−0.009, +0.017]` vs `moss-4b` alone; `−0.014` on OmniEVIE).
-- **Held-out out-of-sample Clotho (118 untouched clips, `Qwen3-VL-Embedding-2B`):**
+- **Selection-set retrieval & combination dilution (`#3` cache):** `paraspeechclap+moss-4b` clears
+  the `+0.10` MRR bar on both `Qwen/Qwen3-VL-Embedding-2B` (`+0.129 [+0.097, +0.162]`, R@10
+  `0.330` vs `0.030`) and `OmniEVIE-4B` (`+0.128 [+0.098, +0.160]`, exact `0.000000` parity on
+  all five `#3` references). Adding ParaSpeechCLAP voice tags causes no Clotho MRR dilution on
+  Qwen3-VL (`+0.004 [−0.009, +0.017]` vs `moss-4b` alone; `−0.014` on OmniEVIE).
+- **Shipped fixed-model held-out Clotho (118 untouched clips, `Qwen3-VL-Embedding-2B`):**
   `paraspeechclap+moss-4b` scores **0.269 MRR** (`R@10 0.500`, `All-5 MRR 0.277`) vs `0.079`
-  for `paraspeechclap` (`+0.190 [+0.119, +0.262]`; zero dilution vs `moss-4b`'s `0.264`).
-- **Voice-attribute preservation (CREMA-D + RAVDESS, dense `Qwen3-VL-Embedding-2B`):**
-  `paraspeechclap+moss-4b` scores `0.622` vs `0.633` for `paraspeechclap` (`−0.010 [−0.032, +0.011]`
-  clip-level, `[−0.029, +0.008]` actor-clustered — passes the `−0.02` bar; voice tags stay
-  verbatim at the start of every window document).
-- **VRAM & speed (RTX 5090, offline):** vendored `MossAudio4BCaptioner` peaks at `11,278 MiB`
-  (`10,650 MiB` above the `628 MiB` CUDA context -> `MOSS_4B_PEAK_VRAM_MIB = 12288`); the
-  co-resident `ParaSpeechCLAP + MOSS-4B` pair peaks at **`14,064 MiB`** (`<= 16,384 MiB`).
-  Timed Clotho RTF median is **`0.0714`** (5 runs × 8 clips, range `0.0709`–`0.0753`, `94.4`
-  tok/s; `<= 0.25` bar). Note that keeping the full daemon co-resident (`Qwen3-VL-2B` +
+  for `paraspeechclap` (`+0.190 [+0.119, +0.262]`; zero dilution `+0.005 [−0.030, +0.038]` vs
+  `moss-4b`'s `0.264`; `0` empty captions, `1/118` token-cap hit on `clotho:5336`).
+- **Shipped fixed-model voice-attribute preservation (all 432 CREMA-D + RAVDESS clips, dense
+  `Qwen3-VL-Embedding-2B`):** `paraspeechclap+moss-4b-fixed` scores **`0.619`** vs `0.633` for
+  `paraspeechclap` (`−0.014 [−0.036, +0.008]` clip-level, `[−0.035, +0.007]` actor-clustered —
+  passes the `<= −0.02` bar; `0` empty captions, `0` token-cap hits, `432/432` verbatim voice
+  prefix, and `+0.015` above fixed `moss-4b-fixed` alone at `0.604`). Exact emotion prompts
+  used in `evals/audio_sound_pass.py`: `anger` (`"A speaker with an angry tone."`), `disgust`
+  (`"A speaker with a disgusted tone."`), `fear` (`"A speaker with a fearful or scared tone."`),
+  `happy` (`"A speaker with a happy or joyful tone."`), `neutral` (`"A speaker with a neutral or
+  matter-of-fact tone."`), `sad` (`"A speaker with a sad or saddened tone."`), `calm` (`"A speaker
+  with a calm or relaxed tone."`), `surprise` (`"A speaker with a surprised tone."`).
+- **VRAM, speed & warmed E2E share (RTX 5090, offline):** vendored `MossAudio4BCaptioner` peaks
+  at `11,278 MiB` (`10,650 MiB` above the `628 MiB` CUDA context -> `MOSS_4B_PEAK_VRAM_MIB =
+  12288`); the co-resident `ParaSpeechCLAP + MOSS-4B` pair peaks at **`14,064 MiB`** (`<= 16,384
+  MiB`). Timed Clotho RTF median is **`0.0714`** (5 runs × 8 clips, range `0.0709`–`0.0753`,
+  `94.4` tok/s, `85%` GPU util; `<= 0.25` bar). In a warmed 8-clip E2E breakdown (explicit
+  untimed warmup on Whisper, ParaSpeechCLAP, MOSS-4B, and Qwen3-VL; `0` competing GPU compute
+  samples; `94%` GPU util), `MOSS-4B` takes `10.785 s` (**`91.9%`** of `11.736 s` total; per-clip
+  median **`92.7%`** at median `125` tokens/clip), superseding `verify-prod` Step D's initial
+  single-clip `14.0%` figure which had an unwarmed Whisper first call (`2.97 s`) and a short
+  46-token clip (`clotho:5597`). Keeping the full daemon co-resident (`Qwen3-VL-2B` +
   `Whisper small` + `ParaSpeechCLAP` + `MOSS-4B` + 2 GiB headroom) budgets `26,624 MiB` under
   `device=auto` (fits 32 GiB cards; falls back to CPU on 16–24 GiB cards).
-- **Fidelity finding (`#3` cache bug exposed):** the pre-registered cache-cosine check against
-  `#3`'s `captions-moss-4b.jsonl` reported `median 0.7456` (`min 0.2611` on `clotho:5663`,
-  where `#3` hallucinated a male voice on a chiming tower bell while vendored `MOSS-4B`
-  accurately described a cast bronze bell tolling). A controlled check confirmed upstream
-  `MossAudioModel.from_pretrained(..., device_map="cuda:0")` under `transformers 5.17.0` left
-  `SinusoidsPositionEmbedding.inv_timescales` zeroed (`absmax = 0.0`, matching `#3`'s cache
-  `4/4`); once `inv_timescales` was restored, upstream matched our vendored
-  `MossAudio4BCaptioner` **`16/16`** (`100%` exact match). Because our vendored code fixes
-  that upstream bug and passes every retrieval, attribute, VRAM, RTF, and held-out bar,
-  `--audio-sound-captioner moss-4b` (`MEDIA_INDEX_AUDIO_SOUND_CAPTIONER`) is shipped as the
-  opt-in CLI sound pass (`--audio-sound-captioner none` remains the default).
-- **Rule 2 follow-up triggered:** `paraspeechclap+qwen3-omni-captioner` beats
-  `paraspeechclap+moss-4b` by `+0.115 [+0.077, +0.155]` MRR on `Qwen3-VL-Embedding-2B` (at
-  ~28.7 GiB in a separate vLLM venv), tracked in `poipoi300/media-index#39` (and the
-  upstream `#3` `audio_bakeoff.py` `inv_timescales` meta-buffer fix is tracked in `#40`).
+- **Fidelity gate failure & `#3` cache root cause:** the pre-registered cache-cosine check
+  (`fidelity_zero_errors_and_cosine`) failed (`median 0.7456`, `min 0.2611` on `clotho:5663`,
+  where `#3` hallucinated a male speaker on a chiming tower bell while vendored `MOSS-4B`
+  described a cast bronze bell tolling). A controlled check on RTX 5090 (`transformers 5.17.0`)
+  confirmed upstream `MossAudioModel.from_pretrained(..., device_map="cuda:0")` left
+  `SinusoidsPositionEmbedding.inv_timescales` at `absmax = 0.0` (matching `#3`'s cache **`4/4`**);
+  restoring `inv_timescales` (`absmax = 1.0`) matched our vendored `MossAudio4BCaptioner`
+  **`16/16`** (`100%` exact match). Because the sole pre-registered Rule 1 failure was caused by
+  fixing that upstream `#3` cache defect and the shipped fixed model passes every retrieval,
+  432-clip attribute, VRAM, RTF, and 118-clip held-out bar, `--audio-sound-captioner moss-4b`
+  (`MEDIA_INDEX_AUDIO_SOUND_CAPTIONER`) is shipped as the opt-in CLI sound pass (`none` remains
+  the default), with Rule 1's `FAIL` verdict preserved unmodified.
+- **Rule 2 follow-up triggered (`#3` cache):** `paraspeechclap+qwen3-omni-captioner` beat
+  `#3`-cached `paraspeechclap+moss-4b` by `+0.115 [+0.077, +0.155]` MRR on `Qwen3-VL-Embedding-2B`
+  (at ~28.7 GiB in a separate vLLM venv), tracked in `poipoi300/media-index#39`; the upstream
+  `#3` `audio_bakeoff.py` `inv_timescales` meta-buffer fix is tracked in `#40`.
 
 ## Extending for `media-index#2` (Full 4-Modality Bakeoff)
 

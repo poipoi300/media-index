@@ -1,7 +1,8 @@
 """Live GPU check: vendored MOSS-Audio-4B + ParaSpeechCLAP offline on cached public clips.
 
-Opt-in (``MEDIA_INDEX_GPU_TESTS=1``); runs strictly offline (``local_files_only=True``)
-against cached weights and ``~/.cache/media-index/evals/runs/audio-bakeoff-v1``.
+Opt-in (``MEDIA_INDEX_GPU_TESTS=1``); runs strictly offline (``HF_HUB_OFFLINE=1`` and
+``local_files_only=True``) against cached weights and
+``~/.cache/media-index/evals/runs/audio-bakeoff-v1``.
 """
 
 from __future__ import annotations
@@ -20,10 +21,11 @@ if not torch.cuda.is_available():
     pytest.skip("CUDA unavailable", allow_module_level=True)
 
 RUNS = Path.home() / ".cache/media-index/evals/runs/audio-bakeoff-v1"
-RECORDED_MOSS = RUNS / "captions-moss-4b.jsonl"
 RECORDED_CLAP = RUNS / "captions-paraspeechclap.jsonl"
-if not RECORDED_MOSS.exists() or not RECORDED_CLAP.exists():
-    pytest.skip(f"recorded bakeoff captions missing under {RUNS}", allow_module_level=True)
+if not RECORDED_CLAP.exists():
+    pytest.skip(
+        f"recorded ParaSpeechCLAP captions missing: {RECORDED_CLAP}", allow_module_level=True
+    )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evals"))
 from audio_bakeoff import decode, load_dataset  # type: ignore[import-not-found]  # noqa: E402
@@ -36,12 +38,14 @@ from media_index.sound_captioners import (  # noqa: E402
 )
 
 
-def test_live_composite_window_carries_voice_tags_and_moss_sound_description() -> None:
-    recorded_moss = {r["id"]: r for r in map(json.loads, RECORDED_MOSS.read_text().splitlines())}
+def test_live_composite_window_carries_voice_tags_and_moss_sound_description(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     recorded_clap = {r["id"]: r for r in map(json.loads, RECORDED_CLAP.read_text().splitlines())}
     data = load_dataset()
-    clotho_clip = next(c for c in data["clotho"] if c["id"] in recorded_moss)
-    speech_clip = next(c for c in data["attributes"] if c["id"] in recorded_moss)
+    clotho_clip = next(c for c in data["clotho"] if c["id"] in recorded_clap)
+    speech_clip = next(c for c in data["attributes"] if c["id"] in recorded_clap)
 
     clap = ParaSpeechClapCaptioner()
     moss = MossAudio4BCaptioner(local_files_only=True)
@@ -65,6 +69,8 @@ def test_live_composite_window_carries_voice_tags_and_moss_sound_description() -
             assert "Audio description:" in doc
             sound_part = cap.split("Audio description:", 1)[1].strip()
             assert len(sound_part) >= 20
+            assert sound_part in doc
+            assert doc.index(expected_voice) < doc.index("Audio description:")
         assert clap.gpu_resident and moss.gpu_resident
     finally:
         composite.unload_gpu()

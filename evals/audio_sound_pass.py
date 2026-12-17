@@ -736,6 +736,8 @@ def run_verify_prod() -> None:
 
     asr = FasterWhisperAsrBackend("small")
     asr._ensure_loaded("gpu")
+    # Untimed warmup so Step D reflects steady-state GPU transcription rather than first-call init.
+    _ = asr.transcribe(e2e_wav[:16000], device="gpu")
     t_asr0 = time.perf_counter()
     asr_res = asr.transcribe(e2e_wav, device="gpu")
     t_asr = time.perf_counter() - t_asr0
@@ -1024,6 +1026,418 @@ def run_heldout() -> None:
         torch.cuda.empty_cache()
 
     (SOUND_PASS_RUNS / "heldout-eval.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- verify-fixed
+
+
+def run_verify_fixed() -> None:
+    """Measure the shipped fixed vendored MOSS-4B on 432 voice-attribute clips, warmed 8-clip E2E,
+    and controlled upstream ``inv_timescales`` parity (all offline, checkpointed).
+    """
+    import math
+
+    import torch
+    from transformers import Qwen2Tokenizer
+
+    from media_index.audio import FasterWhisperAsrBackend
+    from media_index.audio_captioners import ParaSpeechClapCaptioner
+    from media_index.sound_captioners import CompositeAudioCaptioner, MossAudio4BCaptioner
+    from media_index.transformers_backend import TransformersLayoutBackend
+
+    SOUND_PASS_RUNS.mkdir(parents=True, exist_ok=True)
+    data = load_dataset()
+    cached = _load_cached_captions()
+    attr_clips = data["attributes"]
+    stratified_16 = _select_stratified_16(data)
+    clotho_8 = [c for c in stratified_16 if c["dataset"] == "clotho"]
+
+    # --- 1. Fixed vendored MOSS-4B on all 432 CREMA-D + RAVDESS attribute clips (checkpointed) ---
+    fixed_sink = JsonlSink(SOUND_PASS_RUNS / "fixed-captions-moss-4b.jsonl")
+    todo_attr = [c for c in attr_clips if c["id"] not in fixed_sink.done]
+    if todo_attr:
+        moss = MossAudio4BCaptioner(local_files_only=True)
+        try:
+            moss.warm("gpu")
+            last = time.monotonic()
+            for c in todo_attr:
+                wav = decode(c["path"])
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                cap, n_tok = moss.generate_caption(wav, device="gpu")
+                torch.cuda.synchronize()
+                dt = time.perf_counter() - t0
+                fixed_sink.write(
+                    {
+                        "id": c["id"],
+                        "caption": cap,
+                        "new_tokens": n_tok,
+                        "seconds": round(dt, 4),
+                        "audio_seconds": round(wav.size / 16000.0, 3),
+                        "hit_token_cap": n_tok >= moss.max_new_tokens,
+                    }
+                )
+                if time.monotonic() - last > 30:
+                    print(
+                        f"[verify-fixed/attrs] {len(fixed_sink.done)}/{len(attr_clips)}",
+                        flush=True,
+                    )
+                    last = time.monotonic()
+        finally:
+            moss.unload_gpu()
+            gc.collect()
+            torch.cuda.empty_cache()
+    fixed_attr_rows = dict(fixed_sink.done)
+    fixed_sink.close()
+
+    fixed_attr_path = SOUND_PASS_RUNS / "fixed-attributes-eval.json"
+    if not fixed_attr_path.exists():
+        attr_feats = [compute_deterministic_features(decode(c["path"]), 16000) for c in attr_clips]
+        clap_caps = {c["id"]: str(cached["paraspeechclap"][c["id"]]["caption"]) for c in attr_clips}
+        fixed_moss_caps = {c["id"]: str(fixed_attr_rows[c["id"]]["caption"]) for c in attr_clips}
+        fixed_comb_caps = {
+            c["id"]: combine_voice_and_sound_caption(clap_caps[c["id"]], fixed_moss_caps[c["id"]])
+            for c in attr_clips
+        }
+        sys_caps = {
+            "paraspeechclap": clap_caps,
+            "moss-4b-fixed": fixed_moss_caps,
+            "paraspeechclap+moss-4b-fixed": fixed_comb_caps,
+        }
+        qwen = TransformersLayoutBackend(
+            model_id="Qwen/Qwen3-VL-Embedding-2B", local_files_only=True
+        )
+        try:
+            gender_keys = list(ATTR_GENDER_PROMPTS)
+            gender_q_vecs = qwen.encode_texts(
+                [ATTR_GENDER_PROMPTS[k] for k in gender_keys],
+                instruction=QWEN3_VL_QUERY_INSTRUCTION,
+                device="gpu",
+            )
+            emo_keys = list(ATTR_EMOTION_PROMPTS)
+            emo_q_vecs = qwen.encode_texts(
+                [ATTR_EMOTION_PROMPTS[k] for k in emo_keys],
+                instruction=QWEN3_VL_QUERY_INSTRUCTION,
+                device="gpu",
+            )
+            tok = qwen._get_processor().tokenizer
+            fixed_out: dict[str, Any] = {
+                "n_clips": len(attr_clips),
+                "empty_captions": sum(
+                    1 for c in attr_clips if not fixed_moss_caps[c["id"]].strip()
+                ),
+                "hit_token_cap_count": sum(
+                    1 for c in attr_clips if fixed_attr_rows[c["id"]].get("hit_token_cap")
+                ),
+                "dense_attributes": {},
+                "token_stats": {},
+            }
+            for sname, cmap in sys_caps.items():
+                docs = [
+                    format_audio_window_document(transcript="", features=f, caption=cmap[c["id"]])
+                    for c, f in zip(attr_clips, attr_feats, strict=True)
+                ]
+                lens = [len(tok.encode(d, add_special_tokens=True)) for d in docs]
+                fixed_out["token_stats"][sname] = {
+                    "max_doc_tokens": max(lens),
+                    "p95_doc_tokens": int(np.percentile(lens, 95)),
+                    "truncated_at_2048": sum(1 for n in lens if n > 2048),
+                }
+                a_vecs = qwen.encode_texts(
+                    docs, instruction=DOCUMENT_TEXT_INSTRUCTION, device="gpu"
+                )
+                g_sims = a_vecs @ gender_q_vecs.T
+                e_sims = a_vecs @ emo_q_vecs.T
+                g_preds = [gender_keys[int(np.argmax(row))] for row in g_sims]
+                e_preds: list[str] = []
+                for clip, row in zip(attr_clips, e_sims, strict=True):
+                    allowed = DATASET_EMOTIONS[clip["dataset"]]
+                    e_preds.append(max(allowed, key=lambda k: float(row[emo_keys.index(k)])))
+                fixed_out["dense_attributes"][sname] = {
+                    "gender_pred": g_preds,
+                    "emotion_pred": e_preds,
+                }
+            # Span-level contradiction & verbatim voice-prefix checks on fixed MOSS-4B.
+            g_both = g_disagree = e_both = e_disagree = 0
+            verbatim_ok = 0
+            for c in attr_clips:
+                ds = c["dataset"]
+                vt = clap_caps[c["id"]].strip()
+                st = fixed_moss_caps[c["id"]].strip()
+                comb = fixed_comb_caps[c["id"]]
+                if comb.startswith(" ".join(vt.split())):
+                    verbatim_ok += 1
+                vg, sg = first_gender(vt), first_gender(st)
+                if vg is not None and sg is not None:
+                    g_both += 1
+                    if vg != sg:
+                        g_disagree += 1
+                ve, se = first_emotion(vt, ds), first_emotion(st, ds)
+                if ve is not None and se is not None:
+                    e_both += 1
+                    if ve != se:
+                        e_disagree += 1
+            fixed_out["voice_prefix_verbatim_count"] = verbatim_ok
+            fixed_out["span_contradictions"] = {
+                "gender_both_named": g_both,
+                "gender_contradiction_rate": g_disagree / max(g_both, 1),
+                "emotion_both_named": e_both,
+                "emotion_contradiction_rate": e_disagree / max(e_both, 1),
+            }
+        finally:
+            qwen.unload_gpu()
+            gc.collect()
+            torch.cuda.empty_cache()
+        fixed_attr_path.write_text(json.dumps(fixed_out, indent=1), encoding="utf-8")
+        print("[verify-fixed/attrs] saved fixed-attributes-eval.json", flush=True)
+
+    # --- 2. Warmed 8-clip E2E window breakdown (benchmark-checklist Q5/Q6) ---
+    warmed_e2e_path = SOUND_PASS_RUNS / "warmed-e2e.json"
+    if not warmed_e2e_path.exists():
+        xid_before = _dmesg_xid_count()
+        loadavg_before = [round(x, 2) for x in os.getloadavg()]
+        asr = FasterWhisperAsrBackend("small")
+        clap = ParaSpeechClapCaptioner()
+        moss = MossAudio4BCaptioner(local_files_only=True)
+        composite = CompositeAudioCaptioner(clap, moss)
+        per_clip: list[dict[str, Any]] = []
+        docs: list[str] = []
+        try:
+            asr._ensure_loaded("gpu")
+            clap.warm("gpu")
+            moss.warm("gpu")
+            # Explicit untimed warmup for all three audio stages on clip 0.
+            warm_wav, _ = decode_audio_mono_16k(Path(clotho_8[0]["path"]))
+            warm_asr = asr.transcribe(warm_wav, device="gpu")
+            warm_feats = compute_deterministic_features(warm_wav, 16000, asr_result=warm_asr)
+            _ = clap.caption(warm_wav, 16000, warm_feats, device="gpu")
+            _ = moss.generate_caption(warm_wav, device="gpu")
+            torch.cuda.synchronize()
+
+            with _ContentionMonitor(interval_s=0.25) as mon:
+                for c in clotho_8:
+                    t0 = time.perf_counter()
+                    wav, _ = decode_audio_mono_16k(Path(c["path"]))
+                    t_dec = time.perf_counter() - t0
+
+                    torch.cuda.synchronize()
+                    t0 = time.perf_counter()
+                    asr_res = asr.transcribe(wav, device="gpu")
+                    torch.cuda.synchronize()
+                    t_asr = time.perf_counter() - t0
+
+                    t0 = time.perf_counter()
+                    feats = compute_deterministic_features(wav, 16000, asr_result=asr_res)
+                    t_feat = time.perf_counter() - t0
+
+                    torch.cuda.synchronize()
+                    t0 = time.perf_counter()
+                    voice = clap.caption(wav, 16000, feats, device="gpu")
+                    torch.cuda.synchronize()
+                    t_clap = time.perf_counter() - t0
+
+                    torch.cuda.synchronize()
+                    t0 = time.perf_counter()
+                    sound, n_tok = moss.generate_caption(wav, device="gpu")
+                    torch.cuda.synchronize()
+                    t_moss = time.perf_counter() - t0
+
+                    docs.append(
+                        format_audio_window_document(
+                            transcript=asr_res.text,
+                            features=feats,
+                            caption=combine_voice_and_sound_caption(voice, sound),
+                            language=asr_res.language,
+                        )
+                    )
+                    per_clip.append(
+                        {
+                            "clip_id": c["id"],
+                            "audio_seconds": round(wav.size / 16000.0, 3),
+                            "decode_s": round(t_dec, 4),
+                            "whisper_small_gpu_s": round(t_asr, 4),
+                            "deterministic_features_s": round(t_feat, 4),
+                            "paraspeechclap_gpu_s": round(t_clap, 4),
+                            "moss_4b_gpu_s": round(t_moss, 4),
+                            "moss_4b_new_tokens": n_tok,
+                        }
+                    )
+            competing_samples = len(mon.other_compute_seen)
+            gpu_util_med = int(statistics.median(mon.gpu_utils)) if mon.gpu_utils else None
+        finally:
+            asr.unload_gpu()
+            composite.unload_gpu()
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        qwen = TransformersLayoutBackend(
+            model_id="Qwen/Qwen3-VL-Embedding-2B", local_files_only=True
+        )
+        try:
+            qwen.encode_texts(["warmup"], instruction=DOCUMENT_TEXT_INSTRUCTION, device="gpu")
+            for row, doc in zip(per_clip, docs, strict=True):
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                _ = qwen.encode_texts([doc], instruction=DOCUMENT_TEXT_INSTRUCTION, device="gpu")
+                torch.cuda.synchronize()
+                t_emb = time.perf_counter() - t0
+                row["qwen3_vl_embed_gpu_s"] = round(t_emb, 4)
+                tot = (
+                    row["decode_s"]
+                    + row["whisper_small_gpu_s"]
+                    + row["deterministic_features_s"]
+                    + row["paraspeechclap_gpu_s"]
+                    + row["moss_4b_gpu_s"]
+                    + row["qwen3_vl_embed_gpu_s"]
+                )
+                row["total_s"] = round(tot, 4)
+                row["moss_4b_share_pct"] = round(100.0 * row["moss_4b_gpu_s"] / max(tot, 1e-6), 1)
+        finally:
+            qwen.unload_gpu()
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        tot_audio = sum(r["audio_seconds"] for r in per_clip)
+        tot_stage = {
+            k: round(sum(r[k] for r in per_clip), 4)
+            for k in (
+                "decode_s",
+                "whisper_small_gpu_s",
+                "deterministic_features_s",
+                "paraspeechclap_gpu_s",
+                "moss_4b_gpu_s",
+                "qwen3_vl_embed_gpu_s",
+                "total_s",
+            )
+        }
+        tot_stage["moss_4b_share_pct"] = round(
+            100.0 * tot_stage["moss_4b_gpu_s"] / max(tot_stage["total_s"], 1e-6), 1
+        )
+        warmed_out = {
+            "n_clips": len(per_clip),
+            "total_audio_seconds": round(tot_audio, 3),
+            "corpus_totals": tot_stage,
+            "median_clip_moss_4b_share_pct": round(
+                statistics.median(r["moss_4b_share_pct"] for r in per_clip), 1
+            ),
+            "median_clip_moss_4b_tokens": int(
+                statistics.median(r["moss_4b_new_tokens"] for r in per_clip)
+            ),
+            "competing_gpu_compute_samples": competing_samples,
+            "gpu_util_median_pct": gpu_util_med,
+            "cpu_loadavg_before": loadavg_before,
+            "cpu_loadavg_after": [round(x, 2) for x in os.getloadavg()],
+            "dmesg_readable": xid_before is not None,
+            "xid_before": xid_before,
+            "xid_after": _dmesg_xid_count(),
+            "per_clip": per_clip,
+        }
+        warmed_e2e_path.write_text(json.dumps(warmed_out, indent=1), encoding="utf-8")
+        print(
+            f"[verify-fixed/e2e] corpus MOSS share={tot_stage['moss_4b_share_pct']}% "
+            f"(median clip {warmed_out['median_clip_moss_4b_share_pct']}%)",
+            flush=True,
+        )
+
+    # --- 3. Controlled upstream inv_timescales parity check (4/4 zeroed, 16/16 restored) ---
+    parity_path = SOUND_PASS_RUNS / "upstream-parity.json"
+    if not parity_path.exists():
+        from audio_bakeoff import MOSS_SRC
+
+        verify_data = json.loads((SOUND_PASS_RUNS / "verify-prod.json").read_text(encoding="utf-8"))
+        live_caps = verify_data["live_captions"]
+        if str(MOSS_SRC) not in sys.path:
+            sys.path.insert(0, str(MOSS_SRC))
+        from src.modeling_moss_audio import (  # type: ignore[import-not-found]
+            MossAudioModel as OrigMossModel,
+        )
+        from src.processing_moss_audio import (  # type: ignore[import-not-found]
+            MossAudioProcessor as OrigMossProcessor,
+        )
+
+        tok = Qwen2Tokenizer.from_pretrained(MOSS_4B_MODEL_ID, local_files_only=True)
+        orig_proc = OrigMossProcessor(tok, enable_time_marker=True)
+
+        def _gen_orig(model: Any, wav: np.ndarray) -> str:
+            inp = orig_proc(
+                text=MOSS_AUDIO_PROMPT,
+                audios=[np.asarray(wav, dtype=np.float32)],
+                return_tensors="pt",
+            ).to("cuda")
+            if "audio_data" in inp:
+                inp["audio_data"] = inp["audio_data"].to(dtype=model.dtype)
+            inp["audio_input_mask"] = inp["input_ids"] == orig_proc.audio_token_id
+            with torch.inference_mode():
+                out = model.generate(
+                    **inp,
+                    max_new_tokens=512,
+                    do_sample=False,
+                    num_beams=1,
+                    use_cache=True,
+                )
+            return str(
+                orig_proc.decode(out[0, inp["input_ids"].shape[1] :], skip_special_tokens=True)
+            ).strip()
+
+        orig_model = OrigMossModel.from_pretrained(
+            MOSS_4B_MODEL_ID,
+            dtype=torch.bfloat16,
+            device_map="cuda:0",
+            local_files_only=True,
+        ).eval()
+        try:
+            pe = orig_model.audio_encoder.embed_positions
+            zeroed_absmax = float(pe.inv_timescales.detach().abs().max().item())
+            check_4_ids = [
+                stratified_16[0]["id"],
+                "clotho:5663"
+                if any(c["id"] == "clotho:5663" for c in stratified_16)
+                else stratified_16[1]["id"],
+                stratified_16[8]["id"],
+                stratified_16[12]["id"],
+            ]
+            clip_by_id = {c["id"]: c for c in stratified_16}
+            zeroed_matches = 0
+            for cid in check_4_ids:
+                txt = _gen_orig(orig_model, decode(clip_by_id[cid]["path"]))
+                if txt == str(cached["moss-4b"][cid]["caption"]).strip():
+                    zeroed_matches += 1
+
+            # Restore inv_timescales to its sinusoidal formula and compare 16/16 vs vendored.
+            n_ch = int(pe.inv_timescales.shape[0])
+            log_inc = math.log(10000.0) / max(n_ch - 1, 1)
+            restored = torch.exp(
+                -log_inc * torch.arange(n_ch, device=pe.inv_timescales.device, dtype=torch.float32)
+            )
+            pe.inv_timescales.copy_(restored.to(dtype=pe.inv_timescales.dtype))
+            restored_absmax = float(pe.inv_timescales.detach().abs().max().item())
+
+            restored_matches = 0
+            for c in stratified_16:
+                txt = _gen_orig(orig_model, decode(c["path"]))
+                if txt == str(live_caps[c["id"]]["caption"]).strip():
+                    restored_matches += 1
+        finally:
+            del orig_model
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        parity_out = {
+            "upstream_src_dir": str(MOSS_SRC),
+            "zeroed_inv_timescales_absmax": zeroed_absmax,
+            "zeroed_vs_issue3_cache_checked_ids": check_4_ids,
+            "zeroed_vs_issue3_cache_exact_matches": zeroed_matches,
+            "restored_inv_timescales_absmax": round(restored_absmax, 6),
+            "restored_vs_vendored_exact_matches": restored_matches,
+            "restored_vs_vendored_total_clips": len(stratified_16),
+        }
+        parity_path.write_text(json.dumps(parity_out, indent=1), encoding="utf-8")
+        print(
+            f"[verify-fixed/parity] zeroed={zeroed_matches}/{len(check_4_ids)} vs #3 cache "
+            f"(absmax={zeroed_absmax}), restored={restored_matches}/{len(stratified_16)} "
+            "vs vendored",
+            flush=True,
+        )
 
 
 # --------------------------------------------------------------------------- statistics & report
@@ -1378,8 +1792,21 @@ def run_report(out_stem: Path) -> None:
                 dense_arrays[sys_name], dense_arrays["paraspeechclap"], actor_clustered=True
             )
 
-    # Held-out 118-clip Clotho check.
+    # Held-out 118-clip Clotho check (including token-cap audit from raw JSONL).
     heldout_summary: dict[str, Any] = {"n_clips": heldout_data["n_clips"], "systems": {}}
+    ho_moss_jsonl = SOUND_PASS_RUNS / "heldout-captions-moss-4b.jsonl"
+    if ho_moss_jsonl.exists():
+        ho_rows = [
+            json.loads(line)
+            for line in ho_moss_jsonl.read_text(encoding="utf-8").splitlines()
+            if line
+        ]
+        ho_cap_ids = [r["id"] for r in ho_rows if int(r.get("new_tokens", 0)) >= 512]
+        heldout_summary["moss_4b_token_cap_hits"] = len(ho_cap_ids)
+        heldout_summary["moss_4b_token_cap_clip_ids"] = ho_cap_ids
+        heldout_summary["moss_4b_empty_captions"] = sum(
+            1 for r in ho_rows if not str(r.get("caption", "")).strip()
+        )
     ho_base = heldout_data["systems"]["paraspeechclap"]["ranks"]
     ho_base_all5 = heldout_data["systems_all5"]["paraspeechclap"]["ranks"]
     ho_t_all5 = heldout_data["systems_all5"]["paraspeechclap"]["targets"]
@@ -1401,18 +1828,76 @@ def run_report(out_stem: Path) -> None:
         heldout_data["systems"]["moss-4b"]["ranks"],
     )
 
+    # Programmatic verbatim voice-prefix check across all 732 selection clips.
+    all_sel_ids = [c["id"] for c in data["clotho"] + attr_clips]
+    sel_caps = _system_captions(cached, all_sel_ids)
+    voice_prefix_verbatim_count = sum(
+        1
+        for cid in all_sel_ids
+        if sel_caps["paraspeechclap+moss-4b"][cid].startswith(
+            " ".join(str(cached["paraspeechclap"][cid]["caption"]).split())
+        )
+    )
+
+    # Optional shipped fixed-model verification artifacts (from verify-fixed).
+    fixed_attr_path = SOUND_PASS_RUNS / "fixed-attributes-eval.json"
+    fixed_attr_summary: dict[str, Any] | None = None
+    if fixed_attr_path.exists():
+        fa_raw = json.loads(fixed_attr_path.read_text(encoding="utf-8"))
+        fa_systems: dict[str, Any] = {}
+        fa_arrays: dict[str, dict[str, dict[str, Any]]] = {}
+        for sname in ("paraspeechclap", "moss-4b-fixed", "paraspeechclap+moss-4b-fixed"):
+            entry = fa_raw["dense_attributes"][sname]
+            summ, arrs = _dense_attr_summary(
+                attr_clips, entry["gender_pred"], entry["emotion_pred"]
+            )
+            fa_systems[sname] = summ
+            fa_arrays[sname] = arrs
+        for sname in ("paraspeechclap", "moss-4b-fixed", "paraspeechclap+moss-4b-fixed"):
+            if sname == "paraspeechclap":
+                fa_systems[sname]["vs_paraspeechclap_clip"] = None
+                fa_systems[sname]["vs_paraspeechclap_actor"] = None
+            else:
+                fa_systems[sname]["vs_paraspeechclap_clip"] = _paired_boot_attr(
+                    fa_arrays[sname], fa_arrays["paraspeechclap"], actor_clustered=False
+                )
+                fa_systems[sname]["vs_paraspeechclap_actor"] = _paired_boot_attr(
+                    fa_arrays[sname], fa_arrays["paraspeechclap"], actor_clustered=True
+                )
+        fixed_attr_summary = {
+            "n_clips": fa_raw["n_clips"],
+            "empty_captions": fa_raw["empty_captions"],
+            "hit_token_cap_count": fa_raw["hit_token_cap_count"],
+            "voice_prefix_verbatim_count": fa_raw["voice_prefix_verbatim_count"],
+            "token_stats": fa_raw["token_stats"],
+            "span_contradictions": fa_raw["span_contradictions"],
+            "systems": fa_systems,
+        }
+
+    warmed_e2e_path = SOUND_PASS_RUNS / "warmed-e2e.json"
+    warmed_e2e_data: dict[str, Any] | None = (
+        json.loads(warmed_e2e_path.read_text(encoding="utf-8"))
+        if warmed_e2e_path.exists()
+        else None
+    )
+    parity_path = SOUND_PASS_RUNS / "upstream-parity.json"
+    parity_data: dict[str, Any] | None = (
+        json.loads(parity_path.read_text(encoding="utf-8")) if parity_path.exists() else None
+    )
+
     # Pre-registered gate evaluation for paraspeechclap+moss-4b.
     m4_q = qwen_clotho["paraspeechclap+moss-4b"]["vs_paraspeechclap"]
     m4_o = omni_clotho["paraspeechclap+moss-4b"]["vs_paraspeechclap"]
     m4_attr = dense_attrs["paraspeechclap+moss-4b"]["vs_paraspeechclap_clip"]
     m4_ho = heldout_summary["systems"]["paraspeechclap+moss-4b"]["vs_paraspeechclap"]
     m4_cos = verify_data["moss_4b_only"]["live_vs_cached_qwen3_vl_cosine"]
-    gates = {
+    gates: dict[str, bool] = {
         "vram_pair_le_16384_mib": bool(
             verify_data["pair_clap_plus_moss_4b"]["fits_16gib_process_peak"]
         ),
         "fidelity_zero_errors_and_cosine": bool(
-            verify_data["moss_4b_only"]["empty_captions"] == 0
+            not verify_data.get("errors")
+            and verify_data["moss_4b_only"]["empty_captions"] == 0
             and verify_data["pair_clap_plus_moss_4b"]["clap_exact_matches"]
             == verify_data["moss_4b_only"]["total_clips"]
             and verify_data["pair_clap_plus_moss_4b"]["clap_worst_score_abs_diff"] < 1e-4
@@ -1427,11 +1912,22 @@ def run_report(out_stem: Path) -> None:
             m4_o["diff"] >= 0.10 and m4_o["ci_low"] > 0.0
         ),
         "dense_attr_preserved": bool(m4_attr["diff"] >= -0.02 or m4_attr["ci_low"] >= -0.03),
+        "voice_prefix_verbatim_all_selection_clips": bool(
+            voice_prefix_verbatim_count == len(all_sel_ids)
+        ),
         "heldout_clotho_ci_gt_0": bool(m4_ho["ci_low"] > 0.0),
         "rule2_qwen_omni_followup_triggered": bool(
             qwen_omni_vs_moss4b["diff"] >= 0.05 and qwen_omni_vs_moss4b["ci_low"] > 0.0
         ),
     }
+    if fixed_attr_summary is not None:
+        fm_attr = fixed_attr_summary["systems"]["paraspeechclap+moss-4b-fixed"][
+            "vs_paraspeechclap_clip"
+        ]
+        gates["fixed_model_dense_attr_preserved"] = bool(
+            (fm_attr["diff"] >= -0.02 or fm_attr["ci_low"] >= -0.03)
+            and fixed_attr_summary["voice_prefix_verbatim_count"] == fixed_attr_summary["n_clips"]
+        )
     gates["rule1_in_budget_moss_4b_passed"] = all(
         gates[k]
         for k in (
@@ -1441,6 +1937,7 @@ def run_report(out_stem: Path) -> None:
             "clotho_mrr_qwen3_vl_ge_plus_0_10_and_ci_gt_0",
             "clotho_mrr_omnievie_ge_plus_0_10_and_ci_gt_0",
             "dense_attr_preserved",
+            "voice_prefix_verbatim_all_selection_clips",
             "heldout_clotho_ci_gt_0",
         )
     )
@@ -1455,14 +1952,18 @@ def run_report(out_stem: Path) -> None:
         "moss_prompt": MOSS_AUDIO_PROMPT,
         "doc_instruction": DOCUMENT_TEXT_INSTRUCTION,
         "query_instruction": QWEN3_VL_QUERY_INSTRUCTION,
+        "attr_gender_prompts": ATTR_GENDER_PROMPTS,
+        "attr_emotion_prompts": ATTR_EMOTION_PROMPTS,
         "cached_caption_sha256": {
             name: _sha256_file(BAKEOFF_RUNS / f"captions-{name}.jsonl") for name in BASE_CAPTIONERS
         },
+        "voice_prefix_verbatim_selection_count": voice_prefix_verbatim_count,
+        "voice_prefix_verbatim_selection_total": len(all_sel_ids),
         "omnievie_v1_parity_max_abs_diff": max(omni_parity.values()),
         "omnievie_v1_parity_by_system": omni_parity,
     }
 
-    report = {
+    report: dict[str, Any] = {
         "provenance": provenance,
         "gates": gates,
         "selection_clotho_qwen3_vl": qwen_clotho,
@@ -1476,6 +1977,12 @@ def run_report(out_stem: Path) -> None:
         "heldout_clotho_qwen3_vl": heldout_summary,
         "verify_prod": {k: v for k, v in verify_data.items() if k != "live_captions"},
     }
+    if fixed_attr_summary is not None:
+        report["fixed_model_dense_attributes_qwen3_vl"] = fixed_attr_summary
+    if warmed_e2e_data is not None:
+        report["warmed_e2e_8clips"] = warmed_e2e_data
+    if parity_data is not None:
+        report["upstream_inv_timescales_parity"] = parity_data
 
     out_stem.parent.mkdir(parents=True, exist_ok=True)
     out_stem.with_suffix(".json").write_text(json.dumps(report, indent=1), encoding="utf-8")
@@ -1564,19 +2071,31 @@ def run_report(out_stem: Path) -> None:
             f"{h['r1']:.3f} | {h['r10']:.3f} | {h['all5_mrr']:.3f} |"
         )
     lines.append("")
+    ho_cap_note = ""
+    if "moss_4b_token_cap_hits" in heldout_summary:
+        cap_hits = heldout_summary["moss_4b_token_cap_hits"]
+        cap_ids = heldout_summary["moss_4b_token_cap_clip_ids"]
+        id_str = f" ({', '.join(cap_ids)})" if cap_ids else ""
+        ho_cap_note = (
+            f" Held-out `MOSS-4B` empty=`{heldout_summary['moss_4b_empty_captions']}`, "
+            f"token-cap hits=`{cap_hits}/{heldout_summary['n_clips']}`{id_str}."
+        )
     lines.append(
         f"Held-out dilution (`paraspeechclap+moss-4b` vs `moss-4b`): "
-        f"`{fmt_ci(heldout_summary['dilution_moss_4b'])}`."
+        f"`{fmt_ci(heldout_summary['dilution_moss_4b'])}`.{ho_cap_note}"
     )
 
     lines += [
         "",
-        "## 3. Voice-attribute preservation "
+        "## 3. Voice-attribute preservation — `#3` cache "
         "(CREMA-D 240 + RAVDESS 192, dense `Qwen3-VL-Embedding-2B`)",
         "",
         "Falsifiable dense-space zero-shot scoring of the full rendered window document against "
-        "fixed attribute prompts. `#3` structured ParaSpeechCLAP argmax (`0.627`) is unchanged by "
-        "construction; rendered-text lexicon score is shown as a diagnostic only.",
+        "fixed attribute prompts (evaluated here on `#3`'s cached captions; note `#3`'s "
+        "`moss-4b`/`moss-8b` caches had zeroed `inv_timescales`, so Section 6 separately "
+        "scores the shipped fixed vendored `MossAudio4BCaptioner` on all 432 clips). "
+        "`#3` structured ParaSpeechCLAP argmax (`0.627`) is unchanged by construction; "
+        "rendered-text lexicon score is shown as a diagnostic only.",
         "",
         "| System | Dense Primary | Δ vs `paraspeechclap` (clip 95% CI) "
         "| Δ (actor-clustered 95% CI) | CREMA-D g / e | RAVDESS g / e | Lexicon diag |",
@@ -1650,27 +2169,134 @@ def run_report(out_stem: Path) -> None:
         f"Decoder parity (`decode_audio_mono_16k` vs `librosa`, {dpar['n_clips']} clips): "
         f"exact `{dpar['exact_matches']}/{dpar['n_clips']}`, "
         f"cosine median `{dpar['cosine_median']:.4f}` (min `{dpar['cosine_min']:.4f}`).",
+    ]
+    xid_before_str = (
+        str(verify_data["xid_before"])
+        if verify_data["xid_before"] is not None
+        else "unreadable (unprivileged dmesg)"
+    )
+    xid_after_str = (
+        str(verify_data["xid_after"])
+        if verify_data["xid_after"] is not None
+        else "unreadable (unprivileged dmesg)"
+    )
+    run_gpu_utils = [
+        r["gpu_util_median_pct"] for r in t8["runs"] if r.get("gpu_util_median_pct") is not None
+    ]
+    run_gpu_util_str = f"{int(statistics.median(run_gpu_utils))}%" if run_gpu_utils else "n/a"
+    lim_gpu_util = t8.get("limiter_profile_gpu_util_pct")
+    lim_gpu_util_str = f"{lim_gpu_util}%" if lim_gpu_util is not None else "n/a"
+    lines += [
         f"- **Timed Clotho speed (descriptive, {t8['n_runs']} runs x {t8['n_clips']} clips = "
         f"{t8['audio_seconds_per_run']} s audio/run, warmup excluded):** "
         f"RTF median **`{t8['rtf_median']:.4f}`** "
         f"(range `{t8['rtf_min']:.4f}` to `{t8['rtf_max']:.4f}`), "
         f"`{t8['tokens_per_sec_median']:.1f}` tok/s "
         f"(range `{t8['tokens_per_sec_min']:.1f}` to `{t8['tokens_per_sec_max']:.1f}`), "
-        f"Xid before/after `{verify_data['xid_before']}`/`{verify_data['xid_after']}`. "
+        f"GPU util median `{run_gpu_util_str}` (separate limiter profile `{lim_gpu_util_str}`), "
+        f"Xid before/after `{xid_before_str}` / `{xid_after_str}`. "
         f"Limiter: {t8['limiter_note']}",
-        f"- **End-to-end 30 s window share (`{e2e['clip_id']}`, {e2e['audio_seconds']} s):** "
-        f"decode `{e2e['decode_s']} s`, Whisper small GPU `{e2e['whisper_small_gpu_s']} s`, "
-        f"deterministic `{e2e['deterministic_features_s']} s`, "
+        f"- **Original `verify-prod` single-clip Step D (`{e2e['clip_id']}`, "
+        f"{e2e['audio_seconds']} s, unwarmed Whisper first call + short "
+        f"{e2e['moss_4b_new_tokens']}-token MOSS output):** "
+        f"decode `{e2e['decode_s']} s`, Whisper small GPU `{e2e['whisper_small_gpu_s']} s` "
+        f"(cold first call), deterministic `{e2e['deterministic_features_s']} s`, "
         f"ParaSpeechCLAP `{e2e['paraspeechclap_gpu_s']} s`, "
         f"MOSS-4B `{e2e['moss_4b_gpu_s']} s` "
-        f"(**{e2e['moss_4b_share_pct']}%** of `{e2e['total_s']} s`), "
+        f"({e2e['moss_4b_share_pct']}% of `{e2e['total_s']} s`), "
         f"Qwen3-VL embed `{e2e['qwen3_vl_embed_gpu_s']} s`.",
+    ]
+    if warmed_e2e_data is not None:
+        wt = warmed_e2e_data["corpus_totals"]
+        lines.append(
+            f"- **Warmed 8-clip E2E window breakdown ({warmed_e2e_data['n_clips']} stratified "
+            f"Clotho clips, {warmed_e2e_data['total_audio_seconds']} s audio, explicit untimed "
+            f"warmup on Whisper + ParaSpeechCLAP + MOSS-4B + Qwen3-VL):** "
+            f"corpus totals: decode `{wt['decode_s']} s`, Whisper small GPU "
+            f"`{wt['whisper_small_gpu_s']} s`, deterministic `{wt['deterministic_features_s']} s`, "
+            f"ParaSpeechCLAP `{wt['paraspeechclap_gpu_s']} s`, MOSS-4B `{wt['moss_4b_gpu_s']} s` "
+            f"(**{wt['moss_4b_share_pct']}%** of `{wt['total_s']} s`; per-clip median MOSS-4B "
+            f"share **{warmed_e2e_data['median_clip_moss_4b_share_pct']}%**, median "
+            f"`{warmed_e2e_data['median_clip_moss_4b_tokens']}` tokens/clip), "
+            f"Qwen3-VL embed `{wt['qwen3_vl_embed_gpu_s']} s`; "
+            f"CPU loadavg before/after `{warmed_e2e_data['cpu_loadavg_before']}` / "
+            f"`{warmed_e2e_data['cpu_loadavg_after']}`, "
+            f"competing GPU compute samples `{warmed_e2e_data['competing_gpu_compute_samples']}`, "
+            f"dmesg readable `{warmed_e2e_data['dmesg_readable']}`."
+        )
+
+    lines += [
         "",
         "## 5. Pre-registered gate summary",
         "",
     ]
     for k, v in gates.items():
         lines.append(f"- `{k}`: **{v}**")
+
+    if parity_data is not None or fixed_attr_summary is not None:
+        lines += [
+            "",
+            "## 6. Post-hoc shipped fixed-model verification & `#3` cache root cause",
+            "",
+            "Disclosure: Sections 1, 3, and Rule 2 above scored `#3`'s cached "
+            "`captions-moss-4b.jsonl` and `captions-moss-8b.jsonl` (which were generated with "
+            "zeroed sinusoidal `inv_timescales`, so Rule 2's `+0.115` Qwen3-Omni lead over "
+            "`moss-4b` compares working Qwen3-Omni against zeroed-PE MOSS-4B and is likely "
+            "overstated). Section 2 (118 held-out Clotho clips) and the checks below evaluate "
+            "the shipped fixed vendored `MossAudio4BCaptioner`.",
+        ]
+    if parity_data is not None:
+        lines += [
+            "",
+            "### Controlled upstream `inv_timescales` parity check (RTX 5090, `transformers "
+            f"{verify_data['transformers_version']}`)",
+            "",
+            f'- Upstream `MossAudioModel.from_pretrained(..., device_map="cuda:0")` (`#3`\'s '
+            f"loader) left `SinusoidsPositionEmbedding.inv_timescales` at **`absmax = "
+            f"{parity_data['zeroed_inv_timescales_absmax']}`**, reproducing `#3`'s cached "
+            f"`captions-moss-4b.jsonl` **`{parity_data['zeroed_vs_issue3_cache_exact_matches']}/"
+            f"{len(parity_data['zeroed_vs_issue3_cache_checked_ids'])}`** "
+            f"(`{', '.join(parity_data['zeroed_vs_issue3_cache_checked_ids'])}`, including "
+            f"`clotho:5663` where `#3` hallucinated a male speaker on a chiming tower bell).",
+            f"- Restoring `inv_timescales` (`absmax = "
+            f"{parity_data['restored_inv_timescales_absmax']}`) in upstream `MossAudioModel` "
+            f"matched our shipped vendored `MossAudio4BCaptioner` **"
+            f"`{parity_data['restored_vs_vendored_exact_matches']}/"
+            f"{parity_data['restored_vs_vendored_total_clips']}`** (`100%` exact match across "
+            "all 16 stratified clips).",
+        ]
+    if fixed_attr_summary is not None:
+        lines += [
+            "",
+            "### Shipped fixed vendored `MossAudio4BCaptioner` dense voice-attribute preservation "
+            f"(all {fixed_attr_summary['n_clips']} CREMA-D + RAVDESS clips, "
+            "`Qwen3-VL-Embedding-2B`)",
+            "",
+            f"Empty captions: `{fixed_attr_summary['empty_captions']}`, token-cap hits: "
+            f"`{fixed_attr_summary['hit_token_cap_count']}`, verbatim ParaSpeechCLAP voice "
+            f"prefix preserved: `{fixed_attr_summary['voice_prefix_verbatim_count']}/"
+            f"{fixed_attr_summary['n_clips']}`.",
+            "",
+            "| System | Dense Primary | Δ vs `paraspeechclap` (clip 95% CI) "
+            "| Δ (actor-clustered 95% CI) | CREMA-D g / e | RAVDESS g / e |",
+            "|---|---:|---:|---:|---:|---:|",
+        ]
+        for sname in ("paraspeechclap", "paraspeechclap+moss-4b-fixed", "moss-4b-fixed"):
+            a = fixed_attr_summary["systems"][sname]
+            cg, ce = a["crema-d"]["gender_balanced_acc"], a["crema-d"]["emotion_balanced_acc"]
+            rg, re_ = a["ravdess"]["gender_balanced_acc"], a["ravdess"]["emotion_balanced_acc"]
+            lines.append(
+                f"| `{sname}` | **{a['primary']:.3f}** | {fmt_ci(a['vs_paraspeechclap_clip'])} | "
+                f"{fmt_ci(a['vs_paraspeechclap_actor'])} | "
+                f"{cg:.3f} / {ce:.3f} | {rg:.3f} / {re_:.3f} |"
+            )
+        sc = fixed_attr_summary["span_contradictions"]
+        lines.append("")
+        lines.append(
+            "Span-level `{voice}` vs `{sound}` contradiction diagnostics (fixed vendored MOSS-4B): "
+            f"gender `{sc['gender_contradiction_rate']:.3f}` (n={sc['gender_both_named']}), "
+            f"emotion `{sc['emotion_contradiction_rate']:.3f}` (n={sc['emotion_both_named']})."
+        )
 
     out_stem.with_suffix(".md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"[report] wrote {out_stem}.json and {out_stem}.md", flush=True)
@@ -1683,6 +2309,10 @@ def main(argv: list[str] | None = None) -> int:
     p_ret.add_argument("--gdn-kernel", choices=("torch", "fla"), default="torch")
     sub.add_parser("verify-prod", help="Live offline RTX 5090 fidelity, VRAM, and timed RTF")
     sub.add_parser("heldout", help="Score 118 untouched held-out Clotho clips")
+    sub.add_parser(
+        "verify-fixed",
+        help="Shipped fixed-model 432-clip attrs, warmed 8-clip E2E, and upstream parity",
+    )
     p_rep = sub.add_parser("report", help="Write evals/results/audio_sound_pass_v1.{json,md}")
     p_rep.add_argument(
         "--out",
@@ -1697,6 +2327,8 @@ def main(argv: list[str] | None = None) -> int:
         run_verify_prod()
     elif args.cmd == "heldout":
         run_heldout()
+    elif args.cmd == "verify-fixed":
+        run_verify_fixed()
     elif args.cmd == "report":
         run_report(args.out)
     return 0

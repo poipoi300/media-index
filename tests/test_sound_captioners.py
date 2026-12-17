@@ -7,9 +7,10 @@ import sys
 import threading
 import time
 import wave
+import weakref
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
+from types import ModuleType, SimpleNamespace
+from typing import Any, Literal
 
 import numpy as np
 import pytest
@@ -18,7 +19,6 @@ from media_index import cli
 from media_index.audio import (
     AsrResult,
     AudioPipelineOptions,
-    DeterministicAcousticCaptioner,
     DeterministicAudioFeatures,
     FasterWhisperAsrBackend,
     WordTimestamp,
@@ -164,6 +164,43 @@ def test_window_document_carries_both_voice_tags_and_sound_description(tmp_path:
     assert "Audio description: Steady rain falls outside while an acoustic guitar" in unit.document
 
 
+def test_composite_forwards_device_to_both_child_captioners() -> None:
+    seen: list[tuple[str, str]] = []
+
+    class _RecVoice:
+        def caption(
+            self,
+            samples_16k: np.ndarray,
+            sample_rate: int,
+            features: DeterministicAudioFeatures,
+            *,
+            device: str = "cpu",
+        ) -> str:
+            _ = (samples_16k, sample_rate, features)
+            seen.append(("voice", device))
+            return "A male voice."
+
+    class _RecSound:
+        def caption(
+            self,
+            samples_16k: np.ndarray,
+            sample_rate: int,
+            features: DeterministicAudioFeatures,
+            *,
+            device: str = "cpu",
+        ) -> str:
+            _ = (samples_16k, sample_rate, features)
+            seen.append(("sound", device))
+            return "Distant thunder."
+
+    wav = _sine(440.0, 1.0)
+    feats = compute_deterministic_features(wav, 16000)
+    comp = CompositeAudioCaptioner(_RecVoice(), _RecSound())
+    out = comp.caption(wav, 16000, feats, device="gpu")
+    assert out == "A male voice. Audio description: Distant thunder."
+    assert seen == [("voice", "gpu"), ("sound", "gpu")]
+
+
 def test_composite_passes_asr_derived_features_across_multiple_windows() -> None:
     """Multi-window audio must not bypass per-window ASR-derived features via caption_batch."""
     sr = 16000
@@ -291,6 +328,99 @@ def test_moss_captioner_failed_gpu_load_flushes_and_unload_flushes_once(
     assert flushed == [True]
 
 
+def test_moss_captioner_load_options_mel_dtype_and_oom_releases_model_before_empty_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_calls: list[dict[str, Any]] = []
+    proc_calls: list[dict[str, Any]] = []
+    moved_targets: list[str] = []
+    empty_cache_events: list[bool] = []
+    oom_model_ref: list[weakref.ref[Any]] = []
+    fail_on_to = False
+
+    class _FakeMelConfig:
+        def __init__(self, *, mel_dtype: str) -> None:
+            self.mel_dtype = mel_dtype
+
+    class _FakeLoadedModel:
+        def to(self, target: str) -> _FakeLoadedModel:
+            moved_targets.append(target)
+            if fail_on_to:
+                raise RuntimeError("CUDA out of memory during .to(cuda)")
+            return self
+
+        def eval(self) -> _FakeLoadedModel:
+            return self
+
+    class _FakeModelCls:
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kwargs: Any) -> _FakeLoadedModel:
+            model_calls.append({"model_id": model_id, **kwargs})
+            inst = _FakeLoadedModel()
+            if fail_on_to:
+                oom_model_ref.append(weakref.ref(inst))
+            return inst
+
+    class _FakeProcCls:
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kwargs: Any) -> SimpleNamespace:
+            proc_calls.append({"model_id": model_id, **kwargs})
+            return SimpleNamespace(mel_config=kwargs.get("mel_config"))
+
+    def _empty_cache() -> None:
+        # The failed model must already be garbage-collected before empty_cache() runs.
+        alive = bool(oom_model_ref and oom_model_ref[-1]() is not None)
+        empty_cache_events.append(alive)
+
+    fake_torch = SimpleNamespace(
+        bfloat16="bf16",
+        float32="fp32",
+        cuda=SimpleNamespace(empty_cache=_empty_cache),
+    )
+    fake_vendor = ModuleType("media_index.vendor.moss_audio")
+    fake_vendor.MelConfig = _FakeMelConfig  # type: ignore[attr-defined]
+    fake_vendor.MossAudioModel = _FakeModelCls  # type: ignore[attr-defined]
+    fake_vendor.MossAudioProcessor = _FakeProcCls  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "media_index.vendor.moss_audio", fake_vendor)
+
+    # 1. CPU float32 passes trust_remote_code=False, local_files_only, and fp32 MelConfig.
+    cap_cpu = MossAudio4BCaptioner(
+        model_id="test/moss",
+        local_files_only=True,
+        cpu_dtype="float32",
+    )
+    cap_cpu.warm("cpu")
+    assert cap_cpu.cpu_resident and not cap_cpu.gpu_resident
+    assert model_calls[-1] == {
+        "model_id": "test/moss",
+        "dtype": "fp32",
+        "local_files_only": True,
+        "trust_remote_code": False,
+    }
+    assert moved_targets[-1] == "cpu"
+    assert proc_calls[-1]["model_id"] == "test/moss"
+    assert proc_calls[-1]["enable_time_marker"] is True
+    assert proc_calls[-1]["local_files_only"] is True
+    assert proc_calls[-1]["mel_config"].mel_dtype == "fp32"
+
+    # 2. GPU always loads bf16 regardless of cpu_dtype.
+    cap_cpu.warm("gpu")
+    assert cap_cpu.gpu_resident
+    assert model_calls[-1]["dtype"] == "bf16"
+    assert moved_targets[-1] == "cuda"
+    assert proc_calls[-1]["mel_config"].mel_dtype == "bf16"
+
+    # 3. OOM inside model.to("cuda") clears traceback frames and collects model BEFORE empty_cache.
+    fail_on_to = True
+    cap_oom = MossAudio4BCaptioner(local_files_only=True)
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        cap_oom.warm("gpu")
+    assert not cap_oom.gpu_resident
+    assert empty_cache_events == [False]
+    assert oom_model_ref and oom_model_ref[0]() is None
+
+
 def test_moss_captioner_concurrent_first_use_loads_once_and_unload_ignores_cpu_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -391,17 +521,27 @@ def test_moss_captioner_casts_audio_dtype_and_decodes_only_new_tokens(
     cap._states["cpu"] = SimpleNamespace(model=_FakeModel(), processor=_FakeProcessor())  # type: ignore[assignment]
     cap._states["gpu"] = SimpleNamespace(model=_FakeModel(), processor=_FakeProcessor())  # type: ignore[assignment]
 
-    for dev in ("cpu", "gpu"):
-        text, n_tok = cap.generate_caption(_sine(440.0, 1.0), device=dev)
+    wav = _sine(440.0, 1.0)
+    feats = compute_deterministic_features(wav, 16000)
+    targets: tuple[tuple[Literal["cpu", "gpu"], str], ...] = (("cpu", "cpu"), ("gpu", "cuda"))
+    for dev, expected_target in targets:
+        text, n_tok = cap.generate_caption(wav, device=dev)
         assert text == "Gentle rainfall and distant birdsong."
         assert n_tok == 2
         call = captured_calls[-1]
+        assert call["input_ids"].device == expected_target
+        assert call["audio_data"].device == expected_target
         assert call["audio_data"].dtype == "float32"
         assert call["audio_input_mask"] == [False, True, False]
         assert call["do_sample"] is False
         assert call["num_beams"] == 1
         assert call["max_new_tokens"] == 128
         assert call["use_cache"] is True
+
+        # Also verify caption() forwards device through generate_caption().
+        assert cap.caption(wav, 16000, feats, device=dev) == "Gentle rainfall and distant birdsong."
+        assert captured_calls[-1]["input_ids"].device == expected_target
+        assert captured_calls[-1]["audio_data"].device == expected_target
 
 
 def test_pipeline_signature_backward_compat_and_validation() -> None:
@@ -415,8 +555,15 @@ def test_pipeline_signature_backward_compat_and_validation() -> None:
 
     moss_a = MossAudio4BCaptioner(max_new_tokens=256)
     moss_b = MossAudio4BCaptioner(max_new_tokens=512)
-    assert ";" not in moss_a.pipeline_signature and "|" not in moss_a.pipeline_signature
+    moss_c = MossAudio4BCaptioner(max_new_tokens=256, prompt="Describe music only.")
+    moss_dirty = MossAudio4BCaptioner(model_id="org/model;v1|beta rev")
+    for candidate in (moss_a, moss_b, moss_c, moss_dirty):
+        assert ";" not in candidate.pipeline_signature
+        assert "|" not in candidate.pipeline_signature
+        assert " " not in candidate.pipeline_signature
     assert moss_a.pipeline_signature != moss_b.pipeline_signature
+    assert moss_a.pipeline_signature != moss_c.pipeline_signature
+    assert "org/model_v1_beta_rev" in moss_dirty.pipeline_signature
 
     comp = CompositeAudioCaptioner(ParaSpeechClapCaptioner(), moss_a)
     sig = audio_pipeline_signature(AudioPipelineOptions(captioner=comp))
@@ -425,22 +572,24 @@ def test_pipeline_signature_backward_compat_and_validation() -> None:
         AudioPipelineOptions(captioner=ParaSpeechClapCaptioner())
     )
 
-    class _BadSigCaptioner:
-        pipeline_signature = "bad;sig|here"
+    for bad_sig in ("bad;sig", "bad|sig"):
 
-        def caption(
-            self,
-            samples_16k: np.ndarray,
-            sample_rate: int,
-            features: DeterministicAudioFeatures,
-            *,
-            device: str = "cpu",
-        ) -> str:
-            _ = (samples_16k, sample_rate, features, device)
-            return ""
+        class _BadSigCaptioner:
+            pipeline_signature = bad_sig
 
-    with pytest.raises(ValueError, match="must not contain"):
-        audio_pipeline_signature(AudioPipelineOptions(captioner=_BadSigCaptioner()))
+            def caption(
+                self,
+                samples_16k: np.ndarray,
+                sample_rate: int,
+                features: DeterministicAudioFeatures,
+                *,
+                device: str = "cpu",
+            ) -> str:
+                _ = (samples_16k, sample_rate, features, device)
+                return ""
+
+        with pytest.raises(ValueError, match="must not contain"):
+            audio_pipeline_signature(AudioPipelineOptions(captioner=_BadSigCaptioner()))
 
 
 def test_end_to_end_indexer_persists_both_passes_searchable_via_fts_and_reindexes_on_toggle(
@@ -555,6 +704,77 @@ def test_cli_sound_captioner_resolution_and_composition(
     assert composed.sound_captioner is moss
 
 
+def test_cli_main_wires_sound_captioner_for_index_and_daemon(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    empty_dir = tmp_path / "media"
+    empty_dir.mkdir()
+    captured: list[dict[str, Any]] = []
+
+    def _fake_build_runtime(db_path: Any, **kwargs: Any) -> tuple[Any, Any]:
+        captured.append({"db_path": db_path, **kwargs})
+
+        class _FakeStore:
+            def close(self) -> None:
+                return None
+
+        class _FakeIndexer:
+            async def index_folders(self, *_a: Any, **_k: Any) -> dict[str, int]:
+                return {"indexed": 0, "skipped": 0}
+
+        return _FakeStore(), _FakeIndexer()
+
+    async def _fake_run_daemon(_sock: Any, _store: Any, _indexer: Any) -> None:
+        return None
+
+    monkeypatch.setattr(cli, "_build_runtime", _fake_build_runtime)
+    monkeypatch.setattr(cli, "_run_daemon", _fake_run_daemon)
+
+    base = ["--db", str(tmp_path / "i.db"), "index", str(empty_dir), "--backend", "stub"]
+
+    # 1. Explicit CLI flag passes MossAudio4BCaptioner to _build_runtime.
+    assert main([*base, "--audio-sound-captioner", "moss-4b"]) == 0
+    assert isinstance(captured[-1]["sound_captioner"], MossAudio4BCaptioner)
+
+    # 2. Env var activates MossAudio4BCaptioner without CLI flag.
+    monkeypatch.setenv("MEDIA_INDEX_AUDIO_SOUND_CAPTIONER", "moss-4b")
+    assert main(base) == 0
+    assert isinstance(captured[-1]["sound_captioner"], MossAudio4BCaptioner)
+
+    # 3. CLI 'none' overrides env 'moss-4b'.
+    assert main([*base, "--audio-sound-captioner", "none"]) == 0
+    assert captured[-1]["sound_captioner"] is None
+
+    # 4. CLI 'moss-4b' overrides env 'none'.
+    monkeypatch.setenv("MEDIA_INDEX_AUDIO_SOUND_CAPTIONER", "none")
+    assert main([*base, "--audio-sound-captioner", "moss-4b"]) == 0
+    assert isinstance(captured[-1]["sound_captioner"], MossAudio4BCaptioner)
+
+    # 5. Invalid env var is rejected through parser.error.
+    monkeypatch.setenv("MEDIA_INDEX_AUDIO_SOUND_CAPTIONER", "qwen3-omni")
+    with pytest.raises(SystemExit):
+        main(base)
+    assert "expected 'none' or 'moss-4b'" in capsys.readouterr().err
+
+    # 6. Daemon subcommand wires --audio-sound-captioner moss-4b.
+    monkeypatch.delenv("MEDIA_INDEX_AUDIO_SOUND_CAPTIONER", raising=False)
+    daemon_argv = [
+        "--db",
+        str(tmp_path / "d.db"),
+        "--socket",
+        str(tmp_path / "d.sock"),
+        "daemon",
+        "--backend",
+        "stub",
+        "--audio-sound-captioner",
+        "moss-4b",
+    ]
+    assert main(daemon_argv) == 0
+    assert isinstance(captured[-1]["sound_captioner"], MossAudio4BCaptioner)
+
+
 def test_partial_gpu_residency_vram_budget_cold_load_and_eviction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -568,6 +788,19 @@ def test_partial_gpu_residency_vram_budget_cold_load_and_eviction(
     composite = CompositeAudioCaptioner(voice_leaf, sound_leaf)
     leaves = list(iter_gpu_audio_models(asr, composite, voice_leaf))
     assert leaves == [asr, voice_leaf, sound_leaf]
+    # Direct CompositeAudioCaptioner VRAM/residency/unload properties reflect leaf state.
+    assert composite.peak_vram_mib == 3584 + 12288
+    assert composite.gpu_resident is True
+    assert composite.cpu_resident is False
+    voice_leaf.cpu_resident = True
+    assert composite.cpu_resident is True
+    voice_leaf.cpu_resident = False
+    composite.unload_gpu()
+    assert voice_leaf.unload_calls == 1 and sound_leaf.unload_calls == 1
+    assert composite.gpu_resident is False
+    voice_leaf.gpu_resident = True
+    voice_leaf.unload_calls = 0
+    sound_leaf.unload_calls = 0
 
     store, indexer = _build_runtime(
         tmp_path / "index.db",
@@ -585,6 +818,18 @@ def test_partial_gpu_residency_vram_budget_cold_load_and_eviction(
         # Cold load seconds still charges ASR (1.5s) + sound (>6144 MiB -> 10.0s), not voice.
         cold_before = indexer._cold_load_seconds(["audio"], embed_device="gpu", audio_device="gpu")
         assert cold_before == pytest.approx(3.0 + 1.5 + 10.0)
+        # CPU cold load charges >6144 MiB sound model at 15.0s and tracks cpu_resident leaves.
+        cold_cpu_before = indexer._cold_load_seconds(
+            ["audio"], embed_device="cpu", audio_device="cpu"
+        )
+        assert cold_cpu_before == pytest.approx(4.0 + 4.0 + 4.0 + 15.0)
+        cpu_snap_before = indexer._residency_snapshot("cpu", kinds=["audio"], with_audio=True)
+        sound_leaf.cpu_resident = True
+        cpu_snap_after = indexer._residency_snapshot("cpu", kinds=["audio"], with_audio=True)
+        assert indexer._did_cold_load(cpu_snap_before, cpu_snap_after)
+        assert indexer._cold_load_seconds(
+            ["audio"], embed_device="cpu", audio_device="cpu"
+        ) == pytest.approx(4.0 + 4.0 + 4.0)
         # Residency snapshot detects when sound transitions from unloaded -> resident.
         snap_before = indexer._residency_snapshot("gpu", kinds=["audio"], with_audio=True)
         sound_leaf.gpu_resident = True
@@ -614,28 +859,39 @@ def test_heavy_sound_captioner_increases_audio_and_video_cold_prior(tmp_path: Pa
         sound_captioner=MossAudio4BCaptioner(),
     )
     try:
-        fast_audio = idx_fast._cold_prior_seconds("audio", 1, 1_000_000, device="gpu")
-        sound_audio = idx_sound._cold_prior_seconds("audio", 1, 1_000_000, device="gpu")
-        assert sound_audio > fast_audio * 2.0
-        fast_video = idx_fast._cold_prior_seconds("video", 1, 10_000_000, device="gpu")
-        sound_video = idx_sound._cold_prior_seconds("video", 1, 10_000_000, device="gpu")
-        assert sound_video > fast_video
+        for dev in ("gpu", "cpu"):
+            fast_audio = idx_fast._cold_prior_seconds("audio", 1, 1_000_000, device=dev)
+            sound_audio = idx_sound._cold_prior_seconds("audio", 1, 1_000_000, device=dev)
+            assert sound_audio > fast_audio * 2.0
+            fast_video = idx_fast._cold_prior_seconds("video", 1, 10_000_000, device=dev)
+            sound_video = idx_sound._cold_prior_seconds("video", 1, 10_000_000, device=dev)
+            assert sound_video > fast_video
     finally:
         store_fast.close()
         store_sound.close()
 
 
-def test_deterministic_plus_moss_cli_runtime_works_cleanly(tmp_path: Path) -> None:
-    moss = MossAudio4BCaptioner()
+def test_deterministic_plus_moss_cli_runtime_works_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = StubImageBackend(dim=16, peak_vram_mib=1000, simulate_gpu=True)
+    monkeypatch.setattr(cli, "create_backend", lambda *a, **k: backend)
+    sound_stub = _StubGpuLeaf("moss-only", peak_vram_mib=12288, gpu_resident=False)
     store, indexer = _build_runtime(
         tmp_path / "det_moss.db",
-        backend_kind="stub",
         captioner=None,
-        sound_captioner=moss,
+        sound_captioner=sound_stub,
     )
     try:
-        assert indexer.audio_options.captioner is moss
-        assert not isinstance(indexer.audio_options.captioner, DeterministicAcousticCaptioner)
+        assert indexer.audio_options.captioner is sound_stub
+        assert indexer.gpu._peak_vram_mib == 1000 + 12288
+        sig = audio_pipeline_signature(indexer.audio_options)
+        assert "StubGpuLeaf(moss-only)" in sig
+        wav = tmp_path / "clip.wav"
+        _write_wav(wav, _sine(440.0, 2.0), sample_rate=16000)
+        units = extract_audio_units(wav, options=indexer.audio_options)
+        assert len(units) == 1
+        assert "caption from moss-only" in units[0].document
     finally:
         store.close()
 
@@ -653,6 +909,7 @@ def test_vendored_moss_audio_avoids_remote_code_and_uninitialized_meta_buffers()
     used_names: set[str] = set()
     used_attrs: set[str] = set()
     sinusoids_attrs: set[str] = set()
+    found_sinusoids = False
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -666,10 +923,12 @@ def test_vendored_moss_audio_avoids_remote_code_and_uninitialized_meta_buffers()
         elif isinstance(node, ast.Attribute):
             used_attrs.add(node.attr)
         elif isinstance(node, ast.ClassDef) and node.name == "SinusoidsPositionEmbedding":
+            found_sinusoids = True
             for child in ast.walk(node):
                 if isinstance(child, ast.Attribute):
                     sinusoids_attrs.add(child.attr)
 
+    assert found_sinusoids, "SinusoidsPositionEmbedding class missing from vendor/moss_audio.py"
     assert "torchaudio" not in imported_names
     assert "AutoTokenizer" not in imported_names
     assert "AutoTokenizer" not in used_names
