@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import random
@@ -72,7 +73,7 @@ def test_long_form_loop_detector_catches_long_period_repeats_and_bursts() -> Non
     res = asr_heldout.long_form_loop_analysis(ref, hyp)
     assert "local_repeat_8gram" in res["reasons"]
     assert "insertion_burst" in res["reasons"]
-    assert res["episodes"] >= 2
+    assert res["episodes"] == 1
 
     # Natural recurring 4-gram far apart in a long call does NOT trigger local_repeat_4gram.
     phrase = ["thank", "you", "very", "much"]
@@ -88,6 +89,32 @@ def test_long_form_loop_detector_catches_long_period_repeats_and_bursts() -> Non
     hyp_4x = [*phrase, "a", *phrase, "b", *phrase, "c", *phrase, *base[:80]]
     res_4x = asr_heldout.long_form_loop_analysis(ref_3x, hyp_4x)
     assert "local_repeat_4gram" in res_4x["reasons"]
+
+
+def test_long_form_episode_deduplicates_an_appended_insertion_burst() -> None:
+    reference = [f"ref{i}" for i in range(200)]
+    hypothesis = reference + [f"suffix{i}" for i in range(25)]
+    result = asr_heldout.long_form_loop_analysis(reference, hypothesis)
+    assert result["reasons"] == ["insertion_burst", "appended"]
+    assert result["episodes"] == 1
+
+
+def test_long_form_loops_ignore_a_distant_correct_occurrence() -> None:
+    phrase = ["one", "two", "three", "four"]
+    gap = [f"gap{i}" for i in range(250)]
+    reference = phrase + gap + phrase
+    hypothesis = phrase * 3 + gap + phrase
+    result = asr_heldout.long_form_loop_analysis(reference, hypothesis)
+    assert "local_repeat_4gram" in result["reasons"]
+    assert result["episodes"] == 1
+
+
+def test_insertion_bursts_use_a_minimum_edit_alignment() -> None:
+    reference = [f"ref{i}" for i in range(30)]
+    hypothesis = [f"hyp{i}" for i in range(30)]
+    hypothesis[25] = reference[0]
+    assert asr_heldout.fast_word_errors_and_trailing(reference, hypothesis) == (30, 0)
+    assert asr_heldout.contiguous_insertion_bursts(reference, hypothesis) == []
 
 
 def test_window_loop_detector_catches_6gram_repeat_silence_hallucination_and_tail_guard() -> None:
@@ -169,6 +196,53 @@ def test_sampling_is_deterministic_stratified_and_sanitizes_ids() -> None:
     assert asr_heldout.sanitize_id("1234-5678_0001") == "1234-5678_0001"
     with pytest.raises(ValueError, match="unsafe"):
         asr_heldout.sanitize_id("../escape")
+
+
+def test_disjointness_requires_prior_manifest_and_uses_canonical_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(audio_bakeoff, "ROOT", tmp_path)
+    heldout = [{"id": "librispeech-other:33-1-0", "speaker": 33}]
+    with pytest.raises(FileNotFoundError):
+        asr_heldout._verify_v1_disjoint(heldout)
+    (tmp_path / "dataset.json").write_text(
+        json.dumps({"asr": [{"id": "librispeech:33-1-0", "speaker": 33}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="1 utterance overlaps, 1 speaker overlaps"):
+        asr_heldout._verify_v1_disjoint(heldout)
+
+
+def test_b2_expected_windows_do_not_depend_on_redecoding_audio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dataset = {
+        "stratum_b2_calls": ["b1:1"],
+        "stratum_b2_decoded_samples": {"b1:1": 55 * 16000 + 1},
+        "stratum_b1": [{"id": "b1:1", "audio_length_sec": 55.0, "path": "unused.wav"}],
+        "stratum_b2_probes": [{"id": "probe:p0"}],
+    }
+    monkeypatch.setattr(
+        asr_heldout,
+        "decode_audio_mono_16k",
+        lambda *args, **kwargs: (np.zeros(0, dtype=np.float32), 16000),
+    )
+    assert asr_heldout._b2_expected_ids(dataset) == [
+        "b1:1#w0000",
+        "b1:1#w0001",
+        "b1:1#w0002",
+        "probe:p0",
+    ]
+
+
+def test_vram_query_failure_does_not_measure_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        asr_heldout.subprocess,
+        "run",
+        lambda *args, **kwargs: asr_heldout.subprocess.CompletedProcess([], 1, "", "error"),
+    )
+    with pytest.raises(RuntimeError, match="VRAM"):
+        asr_heldout._query_self_vram_mib()
 
 
 def test_bracket_strip_ratio_and_ceil_256() -> None:
@@ -273,6 +347,7 @@ def test_seeded_run_guarded_resume_and_full_report_end_to_end(
             {
                 "id": f"a:{i}",
                 "path": str(wav_path),
+                "audio_sha256": asr_heldout._file_sha256(wav_path),
                 "text": "the quick brown fox jumps",
                 "speaker": i % 3,
             }
@@ -283,6 +358,7 @@ def test_seeded_run_guarded_resume_and_full_report_end_to_end(
                 "id": f"b1:{i}",
                 "file_id": f"{i}",
                 "path": str(wav_path),
+                "audio_sha256": asr_heldout._file_sha256(wav_path),
                 "text": "the quick brown fox jumps",
                 "sector": f"S{i}",
                 "audio_length_sec": 1.0,
@@ -290,12 +366,14 @@ def test_seeded_run_guarded_resume_and_full_report_end_to_end(
             for i in range(3)
         ],
         "stratum_b2_calls": ["b1:0"],
+        "stratum_b2_decoded_samples": {"b1:0": 16000},
         "stratum_b2_probes": [
             {
                 "id": "probe:p0",
                 "call_id": "probe",
                 "window_index": 0,
                 "path": str(probe_path),
+                "audio_sha256": asr_heldout._file_sha256(probe_path),
                 "start_sec": 0.0,
                 "end_sec": 1.0,
                 "is_silent_probe": True,
@@ -303,6 +381,17 @@ def test_seeded_run_guarded_resume_and_full_report_end_to_end(
         ],
     }
     (root / "dataset.json").write_text(json.dumps(dataset), encoding="utf-8")
+    baseline = tmp_path / "baseline"
+    baseline.mkdir()
+    (baseline / "dataset.json").write_text(
+        json.dumps({"asr": [{"id": "librispeech:99-1-0", "speaker": 99}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(audio_bakeoff, "ROOT", baseline)
+    monkeypatch.setattr(asr_heldout, "STRATUM_A_UTTERANCES", 6)
+    monkeypatch.setattr(asr_heldout, "STRATUM_B1_CALLS", 3)
+    monkeypatch.setattr(asr_heldout, "STRATUM_B2_CALLS", 1)
+    monkeypatch.setattr(asr_heldout, "STRATUM_B2_SILENCE_PROBES", 1)
     monkeypatch.setattr(asr_heldout, "ROOT", root)
     monkeypatch.setattr(asr_heldout, "RUNS", runs)
     monkeypatch.setattr(asr_heldout, "_git_state", lambda: {"git_sha": "abc", "git_dirty": False})
@@ -326,11 +415,18 @@ def test_seeded_run_guarded_resume_and_full_report_end_to_end(
     assert _FakeWhisper.events == []
 
     # Write mocked vram-check, abba-rtf, and cpu-sanity files to exercise full gate evaluation.
+    dataset_sha256 = asr_heldout.dataset_sha256()
+    private_process = "/home/local-owner/bin/t3code --user-data-dir=/home/local-owner/private"
+    private_profile = "/home/local-owner/venv/faster_whisper/transcribe.py:789"
     (runs / "vram-check.json").write_text(
         json.dumps(
             {
+                "dataset_sha256": dataset_sha256,
+                "model_snapshots": {"small": "small-snap", "large-v3-turbo": "large-v3-turbo-snap"},
+                **asr_heldout._decode_identity(),
                 "in_process_delta": {
                     "small": {
+                        "model_snapshot": "small-snap",
                         "torch_ctx_mib": 620,
                         "peak_process_vram_mib": 1400,
                         "delta_above_torch_ctx_mib": 780,
@@ -339,10 +435,12 @@ def test_seeded_run_guarded_resume_and_full_report_end_to_end(
                         "reclaimed_mib": 700,
                     },
                     "large-v3-turbo": {
+                        "model_snapshot": "large-v3-turbo-snap",
                         "torch_ctx_mib": 620,
                         "peak_process_vram_mib": 2800,
                         "delta_above_torch_ctx_mib": 2180,
                         "calibrated_budget_mib": 2560,
+                        "before_unload_vram_mib": 2800,
                         "after_unload_vram_mib": 700,
                         "reclaimed_mib": 2100,
                     },
@@ -354,6 +452,7 @@ def test_seeded_run_guarded_resume_and_full_report_end_to_end(
                     "peak_3model_process_vram_mib": 11800,
                     "after_asr_unload_mib": 9500,
                     "asr_reclaimed_mib": 2000,
+                    "asr_only_unload": True,
                 },
             }
         ),
@@ -362,6 +461,9 @@ def test_seeded_run_guarded_resume_and_full_report_end_to_end(
     (runs / "abba-rtf.json").write_text(
         json.dumps(
             {
+                "dataset_sha256": dataset_sha256,
+                "model_snapshots": {"small": "small-snap", "large-v3-turbo": "large-v3-turbo-snap"},
+                **asr_heldout._decode_identity(),
                 "any_contaminated": False,
                 "small_median_rtf": 0.018,
                 "small_min_rtf": 0.017,
@@ -371,10 +473,35 @@ def test_seeded_run_guarded_resume_and_full_report_end_to_end(
                 "turbo_max_rtf": 0.017,
                 "rtf_ratio_turbo_over_small": 0.016 / 0.018,
                 "mann_whitney_p": 0.0022,
-                "runs": [{"gui_display_apps": [], "xid_check": 0}],
+                "order": list(asr_heldout.ABBA_ORDER),
+                "runs": [
+                    {
+                        "run_index": idx,
+                        "model": model,
+                        "rtf": 0.018 if model == "small" else 0.016,
+                        "gui_display_apps": [{"name": private_process, "pid": 123, "mib": 200}],
+                        "non_gui_foreign_apps": [],
+                        "foreign_gpu_peak_mib": 200,
+                        "xid_check": 0,
+                        "contaminated": False,
+                        "timed_process_identities_sampled": True,
+                        "timed_process_samples": 50,
+                        "largest_process_poll_gap_s": 0.09,
+                    }
+                    for idx, model in enumerate(asr_heldout.ABBA_ORDER)
+                ],
                 "profiles": {
                     "small": {
+                        "cprofile_top12": [private_profile],
                         "audio_seconds": 60.0,
+                        "limiter_evidence": {
+                            "stage": "CTranslate2 generation",
+                            "exclusive_profile_share": 0.8,
+                        },
+                        "gpu_activity_samples": [
+                            {"device": 0, "sm_pct": 40},
+                            {"device": 0, "sm_pct": 39},
+                        ],
                         "ablation": {
                             "vad0_ts0": {"rtf": 0.01, "cpu_ratio": 1.0, "words_per_sec": 100},
                             "vad1_ts0": {"rtf": 0.014, "cpu_ratio": 1.0, "words_per_sec": 100},
@@ -383,6 +510,14 @@ def test_seeded_run_guarded_resume_and_full_report_end_to_end(
                     },
                     "large-v3-turbo": {
                         "audio_seconds": 60.0,
+                        "limiter_evidence": {
+                            "stage": "CTranslate2 generation",
+                            "exclusive_profile_share": 0.8,
+                        },
+                        "gpu_activity_samples": [
+                            {"device": 0, "sm_pct": 40},
+                            {"device": 0, "sm_pct": 39},
+                        ],
                         "ablation": {
                             "vad0_ts0": {"rtf": 0.009, "cpu_ratio": 1.0, "words_per_sec": 100},
                             "vad1_ts0": {"rtf": 0.012, "cpu_ratio": 1.0, "words_per_sec": 100},
@@ -421,6 +556,9 @@ def test_seeded_run_guarded_resume_and_full_report_end_to_end(
     (runs / "cpu-sanity.json").write_text(
         json.dumps(
             {
+                "dataset_sha256": dataset_sha256,
+                "model_snapshots": {"small": "small-snap", "large-v3-turbo": "large-v3-turbo-snap"},
+                **asr_heldout._decode_identity(),
                 "models": {
                     "small": {
                         "load_seconds": 0.5,
@@ -436,7 +574,7 @@ def test_seeded_run_guarded_resume_and_full_report_end_to_end(
                         "rtf": 0.5,
                         "peak_rss_mib": 2500.0,
                     },
-                }
+                },
             }
         ),
         encoding="utf-8",
@@ -452,12 +590,148 @@ def test_seeded_run_guarded_resume_and_full_report_end_to_end(
     assert rep["stratum_a"]["models"]["small"]["wer_mean"] == pytest.approx(0.6)
     md = out.with_suffix(".md").read_text(encoding="utf-8")
     assert "CC BY-SA 4.0" in md and "CC BY 4.0" in md
+    assert "local-owner" not in md
+    assert "local-owner" not in out.with_suffix(".json").read_text(encoding="utf-8")
+    assert "local-owner" in (runs / "abba-rtf.json").read_text(encoding="utf-8")
+    assert rep["gates"]["decision"] == "SWITCH_GLOBAL_DEFAULT_TO_TURBO"
+
+    # A corrupt row must replace an earlier positive recommendation.
+    row_path = runs / "small-stratum-b1-seed0.jsonl"
+    rows = row_path.read_bytes()
+    row_path.write_bytes(rows + b"{")
+    result = asr_heldout.report(out, normalizer=_simple_norm)
+    assert result["gates"]["decision"] == "KEEP_SMALL"
+    assert result["observed_coresident_peak_mib"] == 11800
+    assert result["observed_abba_rtf"]["small_median_rtf"] == pytest.approx(0.018)
+    row_path.write_bytes(rows)
+
+    # Missing B1 timestamp counters cannot turn an all-token seed into a zero-rate pass.
+    bad_rows = [json.loads(line) for line in rows.splitlines()]
+    for row in bad_rows:
+        row.pop("timestamp_violations")
+        row.pop("words")
+    row_path.write_text("\n".join(json.dumps(row) for row in bad_rows) + "\n", encoding="utf-8")
+    result = asr_heldout.report(out, normalizer=_simple_norm)
+    assert result["gates"]["decision"] == "KEEP_SMALL"
+    assert "timestamp" in result["incomplete_runs"][0]["problems"][0]
+    row_path.write_bytes(rows)
+
+    # Changed cached bytes invalidate both guarded resume and reporting.
+    wav = wav_path.read_bytes()
+    wav_path.write_bytes(wav + b"modified")
+    with pytest.raises(ValueError, match="audio file differs"):
+        asr_heldout.run_stratum("small", "a", 0)
+    with pytest.raises(ValueError, match="audio file differs"):
+        asr_heldout._abba_worker("small", 0)
+    assert asr_heldout.report(out, normalizer=_simple_norm)["gates"]["decision"] == "KEEP_SMALL"
+    wav_path.write_bytes(wav)
+
+    # Timing from a different dataset must never clear the throughput gate.
+    abba_path = runs / "abba-rtf.json"
+    abba = json.loads(abba_path.read_text(encoding="utf-8"))
+    abba["dataset_sha256"] = "previous-dataset"
+    abba_path.write_text(json.dumps(abba), encoding="utf-8")
+    result = asr_heldout.report(out, normalizer=_simple_norm)
+    assert result["gates"]["gate5_throughput_abba_rtf"]["pass"] is False
+    assert result["gates"]["decision"] == "KEEP_SMALL"
+
+    # Scores are recomputed from the twelve ordered timing rows.
+    abba["dataset_sha256"] = dataset_sha256
+    abba["turbo_median_rtf"] = 0.7
+    abba["mann_whitney_p"] = 0.9
+    abba_path.write_text(json.dumps(abba), encoding="utf-8")
+    result = asr_heldout.report(out, normalizer=_simple_norm)
+    assert result["abba_rtf"]["turbo_median_rtf"] == pytest.approx(0.016)
+    assert result["abba_rtf"]["mann_whitney_p"] == pytest.approx(2.0 / 924)
+    assert result["gates"]["gate5_throughput_abba_rtf"]["pass"] is True
+
+    # A coverage flag cannot override a missing sample count or an unexplained poll gap.
+    abba["runs"][0]["timed_process_samples"] = 0
+    abba["runs"][0]["largest_process_poll_gap_s"] = 5.0
+    abba_path.write_text(json.dumps(abba), encoding="utf-8")
+    result = asr_heldout.report(out, normalizer=_simple_norm)
+    assert result["gates"]["gate5_throughput_abba_rtf"]["inconclusive"] is True
+    assert result["gates"]["decision"] == "KEEP_SMALL"
+    abba["runs"][0]["timed_process_samples"] = 50
+    abba["runs"][0]["largest_process_poll_gap_s"] = 0.09
+
+    # A partial E2E measurement cannot back a throughput pass.
+    abba["e2e"]["small"] = {"total_s": 3.0}
+    abba_path.write_text(json.dumps(abba), encoding="utf-8")
+    result = asr_heldout.report(out, normalizer=_simple_norm)
+    assert result["gates"]["gate5_throughput_abba_rtf"]["pass"] is False
+
+    # A matching manifest alone also cannot make an incomplete timing block pass.
+    abba["runs"].pop()
+    abba_path.write_text(json.dumps(abba), encoding="utf-8")
+    result = asr_heldout.report(out, normalizer=_simple_norm)
+    assert result["gates"]["gate5_throughput_abba_rtf"]["pass"] is False
+    assert result["gates"]["decision"] == "KEEP_SMALL"
+
+    abba["runs"] = None
+    abba.pop("profiles")
+    abba_path.write_text(json.dumps(abba), encoding="utf-8")
+    result = asr_heldout.report(out, normalizer=_simple_norm)
+    assert result["gates"]["decision"] == "KEEP_SMALL"
+    assert "SWITCH" not in out.with_suffix(".md").read_text(encoding="utf-8")
+
+    meta_path = runs / "large-v3-turbo-stratum-a-seed0.meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["model_snapshot"] = "different-whisper-weights"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    result = asr_heldout.report(out, normalizer=_simple_norm)
+    assert result["gates"]["decision"] == "KEEP_SMALL"
+    assert result["incomplete_runs"][0]["problems"] == ["mixed or missing model snapshots"]
+    assert "mixed or missing model snapshots" in out.with_suffix(".md").read_text(encoding="utf-8")
+
+    identity = asr_heldout._decode_identity()
+    with monkeypatch.context() as altered:
+        altered.setattr(
+            asr_heldout,
+            "_decode_identity",
+            lambda: {**identity, "decode_source_sha256": "changed-production-source"},
+        )
+        with pytest.raises(RuntimeError, match=r"cannot reuse existing run.*decode_source_sha256"):
+            asr_heldout.run_stratum("small", "a", 0)
+
+    with monkeypatch.context() as altered:
+        altered.setitem(sys.modules, "av", SimpleNamespace(__version__="test-other-decoder"))
+        with pytest.raises(RuntimeError, match=r"cannot reuse existing run.*pcm_decode_sha256"):
+            asr_heldout.run_stratum("small", "a", 0)
+
+    monkeypatch.setattr(fw, "__version__", "different-version")
+    with pytest.raises(RuntimeError, match=r"cannot reuse existing run.*faster_whisper"):
+        asr_heldout.run_stratum("small", "a", 0)
+    assert (runs / "small-stratum-a-seed0.jsonl").is_file()
 
 
-def test_real_whisper_normalizer_and_scipy_when_installed() -> None:
+def test_gpu_activity_requires_one_active_device() -> None:
+    assert not asr_heldout._observed_gpu_activity([{"device": 0, "sm_pct": 0}] * 2)
+    assert not asr_heldout._observed_gpu_activity(
+        [{"device": 0, "sm_pct": 20}, {"device": 1, "sm_pct": 40}]
+    )
+    assert asr_heldout._observed_gpu_activity(
+        [{"device": 0, "sm_pct": 20}, {"device": 0, "sm_pct": 40}]
+    )
+
+
+def test_abba_poll_coverage_excludes_endpoint_samples() -> None:
+    assert asr_heldout._abba_poll_coverage([(0.9, 1.1), (1.9, 2.1)], 1.0, 2.0) == (0, 1.0)
+    samples = [(0.9, 1.0), (1.02, 1.1), (1.12, 1.2), (1.25, 1.3), (1.4, 1.5)]
+    count, gap = asr_heldout._abba_poll_coverage(samples, 1.0, 1.4)
+    assert count == 3
+    assert gap == pytest.approx(0.1)
+
+
+def test_real_whisper_normalizer_and_permutation_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     pytest.importorskip("transformers")
-    pytest.importorskip("scipy")
-    norm = asr_heldout.load_whisper_normalizer()
+    local_normalizer = tmp_path / "normalizer.json"
+    mapping = b'{"metre":"meter"}'
+    local_normalizer.write_bytes(mapping)
+    monkeypatch.setattr(asr_heldout, "NORMALIZER_SHA256", hashlib.sha256(mapping).hexdigest())
+    norm = asr_heldout.load_whisper_normalizer(local_normalizer)
     assert norm("\"'So it is,' said Anders.") == ["so", "it", "is", "said", "anders"]
     assert norm("won\u2019t don\u2019t") == ["will", "not", "do", "not"]
     assert norm("meter, roughly 1 yard 3 inches.") == norm("METER ROUGHLY ONE YARD THREE INCHES")
@@ -465,3 +739,6 @@ def test_real_whisper_normalizer_and_scipy_when_installed() -> None:
         [1.0, 1.1, 1.2, 1.3, 1.4, 1.5], [2.0, 2.1, 2.2, 2.3, 2.4, 2.5]
     )
     assert p < 0.01
+    local_normalizer.write_bytes(b"{}")
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        asr_heldout.load_whisper_normalizer(local_normalizer)

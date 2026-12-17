@@ -38,7 +38,6 @@ for _THREAD_VAR in (
 
 import argparse  # noqa: E402
 import cProfile  # noqa: E402
-import difflib  # noqa: E402
 import hashlib  # noqa: E402
 import io  # noqa: E402
 import json  # noqa: E402
@@ -50,11 +49,15 @@ import resource  # noqa: E402
 import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
+import threading  # noqa: E402
 import time  # noqa: E402
 import wave  # noqa: E402
+from bisect import bisect_left, bisect_right  # noqa: E402
 from collections import Counter, defaultdict  # noqa: E402
 from collections.abc import Callable, Iterator, Sequence  # noqa: E402
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 from datetime import UTC, datetime  # noqa: E402
+from itertools import combinations, pairwise  # noqa: E402
 from pathlib import Path  # noqa: E402
 from typing import Any  # noqa: E402
 
@@ -86,13 +89,24 @@ from media_index.audio import (  # noqa: E402
 )
 
 PUBLIC = Path.home() / ".cache" / "media-index" / "evals" / "public" / "asr-heldout-v1"
-ROOT = Path.home() / ".cache" / "media-index" / "evals" / "asr-heldout-v1"
-RUNS = Path.home() / ".cache" / "media-index" / "evals" / "runs" / "asr-heldout-v1"
+ROOT = Path(
+    os.environ.get(
+        "MEDIA_INDEX_ASR_HELDOUT_DATA",
+        Path.home() / ".cache" / "media-index" / "evals" / "asr-heldout-v1",
+    )
+)
+RUNS = Path(
+    os.environ.get(
+        "MEDIA_INDEX_ASR_HELDOUT_RUNS",
+        Path.home() / ".cache" / "media-index" / "evals" / "runs" / "asr-heldout-v1",
+    )
+)
 
 SEED = 20261216
 SEEDS = (0, 1, 2)
 MODELS = ("small", "large-v3-turbo")
 STRATA = ("a", "b1", "b2")
+PRODUCTION_DECODE_KWARGS = {"word_timestamps": True, "vad_filter": True}
 STRATUM_A_UTTERANCES = 600
 STRATUM_B1_CALLS = 15
 STRATUM_B2_CALLS = 4
@@ -112,8 +126,10 @@ NORMALIZER_FILE = "normalizer.json"
 NORMALIZER_SHA256 = "bf1c507dc8724ca9cf9903640dacfb69dae2f00edee4f21ceba106a7392f26dd"
 
 LIBRISPEECH_REPO = "openslr/librispeech_asr"
+LIBRISPEECH_REVISION = "71cacbfb7e2354c4226d01e70d77d5fca3d04ba1"
 LIBRISPEECH_OTHER_FILE = "all/test.other/0000.parquet"
 EARNINGS21_REPO = "distil-whisper/earnings21"
+EARNINGS21_REVISION = "5956ebd0b2ba89bbff20e6a001415b23b27fd4cb"
 EARNINGS21_FILES = (
     "full/test-00000-of-00002-898460a55d4a6c5a.parquet",
     "full/test-00001-of-00002-86e85af4df8a40ca.parquet",
@@ -206,13 +222,18 @@ def load_whisper_normalizer(
     return _fn
 
 
-def fast_word_errors_and_trailing(ref: Sequence[str], hyp: Sequence[str]) -> tuple[int, int]:
+def fast_word_errors_and_trailing(
+    ref: Sequence[str], hyp: Sequence[str], *, columns: list[tuple[int, int]] | None = None
+) -> tuple[int, int]:
     """Exact word-level Levenshtein distance and trailing insertions via Myers bit-vector DP.
 
     Bit-for-bit identical to ``(audio_bakeoff.word_errors(ref, hyp),
     asr_loops.trailing_insertions(ref, hyp))`` while running in milliseconds on 10,000-word calls.
     """
     n, m = len(ref), len(hyp)
+    all_mask = (1 << n) - 1
+    if columns is not None:
+        columns.append((all_mask, 0))
     if n == 0:
         return m, m
     if m == 0:
@@ -222,7 +243,6 @@ def fast_word_errors_and_trailing(ref: Sequence[str], hyp: Sequence[str]) -> tup
     for i, token in enumerate(ref):
         peq[token] = peq.get(token, 0) | (1 << i)
 
-    all_mask = (1 << n) - 1
     high_bit = 1 << (n - 1)
     pv = all_mask
     mv = 0
@@ -245,6 +265,8 @@ def fast_word_errors_and_trailing(ref: Sequence[str], hyp: Sequence[str]) -> tup
         pv = mh | (~(xv | ph) & all_mask)
         mv = ph & xv
         last_row[j] = score
+        if columns is not None:
+            columns.append((pv, mv))
 
     final = last_row[m]
     trailing = 0
@@ -280,38 +302,79 @@ def _max_window_ngram_counts(
     return max_counts, positions
 
 
-def _cluster_positions(indices: Sequence[int], gap: int) -> int:
-    """Group sorted word positions within ``gap`` words into distinct loop episodes."""
-    if not indices:
-        return 0
-    ordered = sorted(indices)
-    episodes = 1
-    prev = ordered[0]
-    for idx in ordered[1:]:
-        if idx - prev > gap:
-            episodes += 1
-        prev = idx
-    return episodes
+def _local_repeat_spans(
+    ref: Sequence[str], hyp: Sequence[str], n: int, window: int, minimum: int
+) -> list[tuple[int, int]]:
+    """Locate only the occurrences participating in an above-reference repeat."""
+    ref_max, _ = _max_window_ngram_counts(ref, n, window)
+    _, positions = _max_window_ngram_counts(hyp, n, window)
+    spans = []
+    for gram, occurrences in positions.items():
+        offset = max(minimum, ref_max.get(gram, 0))
+        spans.extend(
+            (first, last + n)
+            for first, last in zip(occurrences, occurrences[offset:], strict=False)
+            if last + n - first <= window
+        )
+    return spans
+
+
+def _merged_episode_count(spans: Sequence[tuple[int, int]]) -> int:
+    count = 0
+    end = 0
+    for first, last in sorted(spans):
+        if first >= end:
+            count += 1
+        end = max(end, last)
+    return count
 
 
 def contiguous_insertion_bursts(
     ref: Sequence[str], hyp: Sequence[str], min_words: int = INSERTION_BURST_WORDS
 ) -> list[dict[str, int]]:
-    """Aligned contiguous insertion or net-excess replace bursts of at least ``min_words``."""
-    sm = difflib.SequenceMatcher(None, ref, hyp, autojunk=False)
-    bursts: list[dict[str, int]] = []
-    for tag, i1, i2, j1, j2 in sm.get_opcodes():
-        if tag == "insert" and (j2 - j1) >= min_words:
-            bursts.append({"hyp_start": j1, "hyp_end": j2, "extra_words": j2 - j1})
-        elif tag == "replace" and (j2 - j1) - (i2 - i1) >= min_words:
-            bursts.append(
-                {
-                    "hyp_start": j1,
-                    "hyp_end": j2,
-                    "extra_words": (j2 - j1) - (i2 - i1),
-                }
-            )
-    return bursts
+    """Count consecutive insertions in an exact minimum-edit alignment.
+
+    Use the longest optimal trailing insertion. Trace the remaining alignment
+    backwards, preferring a match or substitution, then a deletion, then an insertion.
+    """
+    if not ref:
+        n = len(hyp)
+        return [{"hyp_start": 0, "hyp_end": n, "extra_words": n}] if n >= min_words else []
+
+    columns: list[tuple[int, int]] = []
+    score, trailing = fast_word_errors_and_trailing(ref, hyp, columns=columns)
+
+    def distance(i: int, j: int) -> int:
+        # Each bit tracks a +1 or -1 cost difference down the column.
+        mask = (1 << i) - 1
+        positive, negative = columns[j]
+        return j + (positive & mask).bit_count() - (negative & mask).bit_count()
+
+    runs = []
+    i, j = len(ref), len(hyp) - trailing
+    score -= trailing
+    end = len(hyp)
+    while i or j:
+        if i and j and score == distance(i - 1, j - 1) + (ref[i - 1] != hyp[j - 1]):
+            runs.append((j, end))
+            score -= int(ref[i - 1] != hyp[j - 1])
+            i -= 1
+            j -= 1
+            end = j
+        elif i and score == distance(i - 1, j) + 1:
+            runs.append((j, end))
+            score -= 1
+            i -= 1
+            end = j
+        else:
+            score -= 1
+            j -= 1
+    runs.append((j, end))
+    return [
+        {"hyp_start": start, "hyp_end": end, "extra_words": end - start}
+        for start, end in reversed(runs)
+        if end - start >= min_words
+    ]
 
 
 def long_form_loop_analysis(
@@ -320,17 +383,10 @@ def long_form_loop_analysis(
     """Pre-registered Stratum B1 long-form loop detector (episodes + reasons)."""
     if trailing is None:
         _, trailing = fast_word_errors_and_trailing(ref, hyp)
-    ref_4, _ = _max_window_ngram_counts(ref, 4, LOCAL_4GRAM_WINDOW)
-    hyp_4, pos_4 = _max_window_ngram_counts(hyp, 4, LOCAL_4GRAM_WINDOW)
-    offending_4 = [g for g, c in hyp_4.items() if c > max(2, ref_4.get(g, 0))]
-    pos_4_all = [p for g in offending_4 for p in pos_4[g]]
-    ep_4 = _cluster_positions(pos_4_all, LOCAL_4GRAM_WINDOW)
-
-    ref_8, _ = _max_window_ngram_counts(ref, 8, LOCAL_8GRAM_WINDOW)
-    hyp_8, pos_8 = _max_window_ngram_counts(hyp, 8, LOCAL_8GRAM_WINDOW)
-    offending_8 = [g for g, c in hyp_8.items() if c > max(1, ref_8.get(g, 0))]
-    pos_8_all = [p for g in offending_8 for p in pos_8[g]]
-    ep_8 = _cluster_positions(pos_8_all, LOCAL_8GRAM_WINDOW)
+    spans_4 = _local_repeat_spans(ref, hyp, 4, LOCAL_4GRAM_WINDOW, 2)
+    spans_8 = _local_repeat_spans(ref, hyp, 8, LOCAL_8GRAM_WINDOW, 1)
+    ep_4 = _merged_episode_count(spans_4)
+    ep_8 = _merged_episode_count(spans_8)
 
     bursts = contiguous_insertion_bursts(ref, hyp, INSERTION_BURST_WORDS)
     runaway = len(hyp) - len(ref) >= max(
@@ -350,9 +406,10 @@ def long_form_loop_analysis(
     if appended:
         reasons.append("appended")
 
-    # Distinct episodes: combine overlapping repeat positions, plus distinct bursts/runaway/append.
-    repeat_episodes = _cluster_positions(pos_4_all + pos_8_all, LOCAL_8GRAM_WINDOW)
-    total_episodes = repeat_episodes + len(bursts) + int(runaway) + int(appended)
+    spans = spans_4 + spans_8 + [(burst["hyp_start"], burst["hyp_end"]) for burst in bursts]
+    if appended:
+        spans.append((len(hyp) - trailing, len(hyp)))
+    total_episodes = _merged_episode_count(spans) or int(runaway)
     return {
         "reasons": reasons,
         "episodes": total_episodes,
@@ -597,12 +654,12 @@ def _guess_audio_ext(audio_obj: dict[str, Any], default: str) -> str:
 def _verify_v1_disjoint(stratum_a: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Assert zero speaker-ID and utterance-ID overlap with ``#3``/``#17`` test-clean."""
     v1_path = audio_bakeoff.ROOT / "dataset.json"
-    if not v1_path.exists():
-        return {"v1_dataset_checked": False, "speaker_overlap": 0, "utterance_overlap": 0}
-    v1 = json.loads(v1_path.read_text(encoding="utf-8"))
-    v1_ids = {u["id"] for u in v1.get("asr", [])}
-    v1_spks = {int(u["speaker"]) for u in v1.get("asr", [])}
-    a_ids = {u["id"] for u in stratum_a}
+    baseline = json.loads(v1_path.read_text(encoding="utf-8"))["asr"]
+    if not baseline:
+        raise RuntimeError("The #3/#17 manifest has no ASR utterances")
+    v1_ids = {u["id"].rsplit(":", 1)[-1] for u in baseline}
+    v1_spks = {int(u["speaker"]) for u in baseline}
+    a_ids = {u["id"].rsplit(":", 1)[-1] for u in stratum_a}
     a_spks = {int(u["speaker"]) for u in stratum_a}
     id_overlap = sorted(v1_ids & a_ids)
     spk_overlap = sorted(v1_spks & a_spks)
@@ -643,11 +700,29 @@ def _decode_parity_check(paths: Sequence[str]) -> list[dict[str, Any]]:
     return checks
 
 
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def _freeze_source(path: Path, content: bytes) -> str:
+    digest = hashlib.sha256(content).hexdigest()
+    if not path.exists():
+        path.write_bytes(content)
+    if _file_sha256(path) != digest:
+        raise RuntimeError(f"Cached audio differs from the registered source: {path.name}")
+    return digest
+
+
 def build() -> dict[str, Any]:
     """Download raw parquet shards, verify provenance & disjointness, and build manifest."""
     import polars as pl  # type: ignore[import-not-found]
     from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
 
+    if (ROOT / "dataset.json").exists():
+        raise FileExistsError(
+            "A manifest already exists. Use MEDIA_INDEX_ASR_HELDOUT_DATA for another build."
+        )
     PUBLIC.mkdir(parents=True, exist_ok=True)
     ROOT.mkdir(parents=True, exist_ok=True)
 
@@ -658,6 +733,7 @@ def build() -> dict[str, Any]:
     ls_pq = Path(
         hf_hub_download(
             repo_id=LIBRISPEECH_REPO,
+            revision=LIBRISPEECH_REVISION,
             filename=LIBRISPEECH_OTHER_FILE,
             repo_type="dataset",
             local_dir=str(PUBLIC / "librispeech"),
@@ -667,6 +743,7 @@ def build() -> dict[str, Any]:
         Path(
             hf_hub_download(
                 repo_id=EARNINGS21_REPO,
+                revision=EARNINGS21_REVISION,
                 filename=fname,
                 repo_type="dataset",
                 local_dir=str(PUBLIC / "earnings21"),
@@ -686,8 +763,7 @@ def build() -> dict[str, Any]:
         raw_id = sanitize_id(str(r["id"]))
         ext = _guess_audio_ext(r["audio"], ".flac")
         dest = a_dir / f"{raw_id}{ext}"
-        if not dest.exists():
-            dest.write_bytes(r["audio"]["bytes"])
+        source_digest = _freeze_source(dest, r["audio"]["bytes"])
         text = str(r["text"])
         if bracket_strip_ratio(text) >= MAX_BRACKET_STRIP_RATIO:
             raise RuntimeError(f"Stratum A {raw_id} exceeds bracket-strip sanity cap")
@@ -697,6 +773,7 @@ def build() -> dict[str, Any]:
             {
                 "id": f"librispeech-other:{raw_id}",
                 "path": str(dest),
+                "audio_sha256": source_digest,
                 "text": text,
                 "speaker": int(r["speaker_id"]),
                 "chapter": int(r["chapter_id"]),
@@ -715,8 +792,7 @@ def build() -> dict[str, Any]:
         fid = sanitize_id(str(r["file_id"]))
         ext = _guess_audio_ext(r["audio"], ".mp3")
         dest = b1_dir / f"{fid}{ext}"
-        if not dest.exists():
-            dest.write_bytes(r["audio"]["bytes"])
+        source_digest = _freeze_source(dest, r["audio"]["bytes"])
         text = str(r["transcription"])
         bstrip = bracket_strip_ratio(text)
         if bstrip >= MAX_BRACKET_STRIP_RATIO:
@@ -731,6 +807,7 @@ def build() -> dict[str, Any]:
                 "id": f"earnings21:{fid}",
                 "file_id": fid,
                 "path": str(dest),
+                "audio_sha256": source_digest,
                 "text": text,
                 "sector": str(r["sector"]),
                 "audio_length_sec": float(r["audio_length"]),
@@ -756,7 +833,12 @@ def build() -> dict[str, Any]:
 
     # 8. Decode parity check (4 clips from Stratum A + 4 calls from Stratum B1).
     parity_a = _decode_parity_check([u["path"] for u in stratum_a[:4]])
-    parity_b1 = _decode_parity_check([c["path"] for c in stratum_b1[:4]])
+    parity_b1 = _decode_parity_check([c["path"] for c in stratum_b1[:STRATUM_B2_CALLS]])
+    b2_decoded_samples = {
+        cid: parity["prod_samples"] for cid, parity in zip(b2_calls, parity_b1, strict=True)
+    }
+    for probe in b2_probes:
+        probe["audio_sha256"] = _file_sha256(Path(probe["path"]))
 
     dataset = {
         "name": "asr-heldout-v1",
@@ -768,12 +850,14 @@ def build() -> dict[str, Any]:
         "provenance": {
             "stratum_a": {
                 "repo": LIBRISPEECH_REPO,
+                "revision": LIBRISPEECH_REVISION,
                 "file": LIBRISPEECH_OTHER_FILE,
                 "license": "CC-BY-4.0",
                 "citation": "Panayotov et al., LibriSpeech, ICASSP 2015 (OpenSLR SLR12)",
             },
             "stratum_b": {
                 "repo": EARNINGS21_REPO,
+                "revision": EARNINGS21_REVISION,
                 "files": list(EARNINGS21_FILES),
                 "license": "CC-BY-SA-4.0",
                 "citation": (
@@ -784,10 +868,13 @@ def build() -> dict[str, Any]:
         "stratum_a": stratum_a,
         "stratum_b1": stratum_b1,
         "stratum_b2_calls": b2_calls,
+        "stratum_b2_decoded_samples": b2_decoded_samples,
         "stratum_b2_probes": b2_probes,
         "abba_slice": {"stratum_a_ids": abba_a_ids, "stratum_b2_call_id": abba_b2_call},
         "cpu_sanity_ids": cpu_sanity_ids,
     }
+    if problems := _dataset_problems(dataset):
+        raise RuntimeError("Invalid held-out manifest: " + " | ".join(problems))
     manifest_path = ROOT / "dataset.json"
     tmp = manifest_path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(dataset, indent=1), encoding="utf-8")
@@ -809,7 +896,7 @@ def load_dataset() -> dict[str, Any]:
 
 
 def dataset_sha256() -> str:
-    return hashlib.sha256((ROOT / "dataset.json").read_bytes()).hexdigest()
+    return _file_sha256(ROOT / "dataset.json")
 
 
 def _git_state() -> dict[str, Any]:
@@ -825,6 +912,28 @@ def _model_snapshot(model: str) -> str:
     from faster_whisper.utils import download_model  # type: ignore[import-not-found]
 
     return Path(download_model(model, local_files_only=True)).name
+
+
+def _decode_identity() -> dict[str, str]:
+    import ctranslate2  # type: ignore[import-not-found]
+    import faster_whisper  # type: ignore[import-not-found]
+
+    from media_index import audio
+
+    try:
+        import av  # type: ignore[import-not-found]
+    except ImportError:
+        pyav = ""
+    else:
+        pyav = av.__version__
+    ffmpeg = shutil.which("ffmpeg")
+    pcm = f"{pyav}:{_file_sha256(Path(ffmpeg)) if ffmpeg else ''}"
+    return {
+        "pcm_decode_sha256": hashlib.sha256(pcm.encode("utf-8")).hexdigest(),
+        "ctranslate2": ctranslate2.__version__,
+        "faster_whisper": faster_whisper.__version__,
+        "decode_source_sha256": _file_sha256(Path(audio.__file__)),
+    }
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -845,7 +954,7 @@ class HeldoutDecodeProbe(DecodeProbe):
         self.last_info: dict[str, Any] = {}
 
     def transcribe(self, audio: Any, **kwargs: Any) -> tuple[Iterator[Any], Any]:
-        expected = {"word_timestamps": True, "vad_filter": True}
+        expected = PRODUCTION_DECODE_KWARGS
         if kwargs != expected:
             raise ValueError(f"unexpected production transcribe kwargs: {kwargs!r} != {expected!r}")
         observed, info = super().transcribe(audio, **kwargs)
@@ -874,31 +983,100 @@ def run_problems(
     problems: list[str] = []
     seen = Counter(r["id"] for r in rows)
     if dupes := sorted(i for i, c in seen.items() if c > 1):
-        problems.append(f"duplicate rows: {', '.join(dupes[:5])}")
+        problems.append(f"{len(dupes)} duplicate item IDs")
     if missing := sorted(set(ids) - set(seen)):
         problems.append(f"{len(missing)} items missing")
     if extra := sorted(set(seen) - set(ids)):
-        problems.append(f"unknown items: {', '.join(extra[:5])}")
+        problems.append(f"{len(extra)} unknown item IDs")
     if errored := [r["id"] for r in rows if r.get("error")]:
-        problems.append(f"{len(errored)} items raised: {', '.join(errored[:5])}")
+        problems.append(f"{len(errored)} items raised")
+    if any(not isinstance(r.get("hyp"), str) for r in rows if not r.get("error")):
+        problems.append("one or more transcripts are missing")
+    if expected.get("stratum") == "b1" and not errored:
+        counters = [(r.get("words"), r.get("timestamp_violations")) for r in rows]
+        if not all(
+            isinstance(words, int) and isinstance(violations, int) and 0 <= violations <= words
+            for words, violations in counters
+        ) or not sum(words for words, _ in counters):
+            problems.append("full-call word timestamp counts are missing or invalid")
     for key, want in expected.items():
         if meta.get(key) != want:
-            problems.append(f"metadata {key}={meta.get(key)!r}, expected {want!r}")
+            problems.append(f"metadata {key} differs")
+    return problems
+
+
+def _dataset_problems(data: dict[str, Any]) -> list[str]:
+    counts = {
+        "stratum_a": STRATUM_A_UTTERANCES,
+        "stratum_b1": STRATUM_B1_CALLS,
+        "stratum_b2_calls": STRATUM_B2_CALLS,
+        "stratum_b2_probes": STRATUM_B2_SILENCE_PROBES,
+    }
+    problems = [
+        f"{key}: {len(data[key])} items, expected {expected}"
+        for key, expected in counts.items()
+        if len(data[key]) != expected
+    ]
+    if data["normalizer_sha256"] != NORMALIZER_SHA256:
+        problems.append("manifest normalizer SHA-256 differs from the registered digest")
+    for item in data["stratum_a"] + data["stratum_b1"]:
+        if bracket_strip_ratio(item["text"]) >= MAX_BRACKET_STRIP_RATIO:
+            problems.append(f"{item['id']}: reference exceeds bracket-strip cap")
+    try:
+        _verify_v1_disjoint(data["stratum_a"])
+    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        problems.append(f"Prior split disjointness could not be verified ({type(exc).__name__})")
     return problems
 
 
 def _b2_expected_ids(data: dict[str, Any]) -> list[str]:
-    """Exact deterministic list of B2 item IDs (calls sliced into 30 s/25 s windows + probes)."""
-    by_id = {c["id"]: c for c in data["stratum_b1"]}
+    """Window IDs based on frozen sample counts from production decode."""
+    calls = data["stratum_b2_calls"]
+    samples = data.get("stratum_b2_decoded_samples")
+    if samples is None:
+        # Original v1 manifest captured the same clips in its decode-parity audit.
+        by_file = {
+            clip["file"]: clip["prod_samples"] for clip in data["decode_parity"]["stratum_b1"]
+        }
+        samples = {
+            c["id"]: by_file[Path(c["path"]).name] for c in data["stratum_b1"] if c["id"] in calls
+        }
     ids: list[str] = []
-    for cid in data["stratum_b2_calls"]:
-        wav, sr = decode_audio_mono_16k(Path(by_id[cid]["path"]), target_rate=TARGET_SAMPLE_RATE)
-        windows = iter_audio_windows(wav, sr, window_sec=30.0, hop_sec=25.0)
-        for idx in range(len(windows)):
-            ids.append(f"{cid}#w{idx:04d}")
-    for probe in data["stratum_b2_probes"]:
-        ids.append(probe["id"])
+    window = 30 * TARGET_SAMPLE_RATE
+    hop = 25 * TARGET_SAMPLE_RATE
+    for cid in calls:
+        size = samples[cid]
+        if not isinstance(size, int) or size <= 0:
+            raise ValueError(f"Invalid frozen sample count for {cid}")
+        count = 1 + (max(0, size - window) + hop - 1) // hop
+        ids.extend(f"{cid}#w{idx:04d}" for idx in range(count))
+    ids.extend(probe["id"] for probe in data["stratum_b2_probes"])
     return ids
+
+
+def _audio_integrity(data: dict[str, Any], stratum: str | None = None) -> bool:
+    """Verify every bound source for the requested stratum, including the probes."""
+    items = []
+    if stratum in (None, "a"):
+        items.extend(data["stratum_a"])
+    if stratum in (None, "b1", "b2"):
+        items.extend(
+            c for c in data["stratum_b1"] if stratum != "b2" or c["id"] in data["stratum_b2_calls"]
+        )
+    if stratum in (None, "b2"):
+        items.extend(data["stratum_b2_probes"])
+    if not any("audio_sha256" in item for item in items):
+        return False
+    for item in items:
+        if not item.get("audio_sha256") or _file_sha256(Path(item["path"])) != item["audio_sha256"]:
+            raise ValueError("A cached audio file differs from its manifest SHA-256")
+    return True
+
+
+def _benchmark_dataset_sha256() -> str:
+    if not _audio_integrity(load_dataset()):
+        raise ValueError("Build a manifest binding the audio bytes before benchmarking")
+    return dataset_sha256()
 
 
 def _stratum_ids(data: dict[str, Any], stratum: str) -> list[str]:
@@ -914,7 +1092,6 @@ def _stratum_ids(data: dict[str, Any], stratum: str) -> list[str]:
 def run_stratum(model: str, stratum: str, seed: int) -> None:
     """Run one fresh-process ``(model, stratum, seed)`` evaluation with guarded resume."""
     import ctranslate2  # type: ignore[import-not-found]
-    import faster_whisper  # type: ignore[import-not-found]
 
     from media_index.audio import FasterWhisperAsrBackend
 
@@ -925,6 +1102,8 @@ def run_stratum(model: str, stratum: str, seed: int) -> None:
 
     data = load_dataset()
     sha = dataset_sha256()
+    if not _audio_integrity(data, stratum):
+        raise ValueError("Build a manifest containing source SHA-256 digests before inference")
     snap = _model_snapshot(model)
     name = f"{model}-stratum-{stratum}-seed{seed}"
     final = RUNS / f"{name}.jsonl"
@@ -936,19 +1115,24 @@ def run_stratum(model: str, stratum: str, seed: int) -> None:
         "seed": seed,
         "dataset_sha256": sha,
         "model_snapshot": snap,
+        **_decode_identity(),
+        "transcribe_kwargs_seen": [PRODUCTION_DECODE_KWARGS],
     }
-    if final.exists() and meta_path.exists():
+    if final.exists():
         rows = _load_rows(final)
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
         probs = run_problems(rows, _stratum_ids(data, stratum), meta, expected_meta)
         if not probs:
             print(f"[{name}] verified complete ({len(rows)} rows); skipping", flush=True)
             return
-        print(f"[{name}] existing run invalid ({'; '.join(probs)}); restarting", flush=True)
-        final.unlink()
+        raise RuntimeError(
+            f"[{name}] cannot reuse existing run ({' | '.join(probs)}). "
+            "Use MEDIA_INDEX_ASR_HELDOUT_RUNS for a separate run directory."
+        )
     if partial.exists():
-        print(f"[{name}] discarding interrupted partial run (seeded restart)", flush=True)
-        partial.unlink()
+        saved_partial = partial.with_name(f"{partial.stem}.{time.time_ns()}.jsonl")
+        partial.rename(saved_partial)
+        print(f"[{name}] preserved {saved_partial.name}. Restarting the seed.", flush=True)
 
     ctranslate2.set_random_seed(seed)
     backend = FasterWhisperAsrBackend(model, gpu_compute_type="float16")
@@ -975,6 +1159,9 @@ def run_stratum(model: str, stratum: str, seed: int) -> None:
             "audio_seconds": round(dur, 4),
             **(extra_fields or {}),
         }
+        if not wav.size:
+            sink.write({**row, "error": "audio decoded to zero samples"})
+            return
         t = time.perf_counter()
         try:
             res = backend.transcribe(wav, device="gpu")
@@ -1070,13 +1257,7 @@ def run_stratum(model: str, stratum: str, seed: int) -> None:
         sink.close()
 
     meta = {
-        "model": model,
-        "stratum": stratum,
-        "seed": seed,
-        "dataset_sha256": sha,
-        "model_snapshot": snap,
-        "faster_whisper": faster_whisper.__version__,
-        "ctranslate2": ctranslate2.__version__,
+        **expected_meta,
         "transcribe_kwargs_seen": [json.loads(k) for k in sorted(kwargs_seen)],
         "load_seconds": round(load_s, 3),
         "wall_seconds": round(time.perf_counter() - t_run, 2),
@@ -1120,7 +1301,7 @@ def run_all() -> None:
 
 def _query_self_vram_mib() -> int:
     pid = str(os.getpid())
-    out = subprocess.run(
+    proc = subprocess.run(
         [
             "nvidia-smi",
             "--query-compute-apps=pid,used_memory",
@@ -1129,12 +1310,14 @@ def _query_self_vram_mib() -> int:
         capture_output=True,
         text=True,
         check=False,
-    ).stdout
-    for line in out.splitlines():
+    )
+    if proc.returncode != 0:
+        raise RuntimeError("nvidia-smi failed to read process VRAM")
+    for line in proc.stdout.splitlines():
         p, _, mib = line.partition(", ")
         if p.strip() == pid and mib.strip().isdigit():
             return int(mib.strip())
-    return 0
+    raise RuntimeError("No process VRAM sample while a CUDA context should be resident")
 
 
 def _vram_single_worker(model: str) -> dict[str, Any]:
@@ -1167,12 +1350,14 @@ def _vram_single_worker(model: str) -> dict[str, Any]:
     for _, _, chunk in iter_audio_windows(wav, sr, window_sec=30.0, hop_sec=25.0)[:20]:
         backend.transcribe(chunk, device="gpu")
 
-    peak_mib = peak.stop()
-    delta_mib = max(0, peak_mib - torch_ctx_mib)
+    before_unload_mib = _query_self_vram_mib()
+    peak_mib = max(peak.stop(), before_unload_mib)
+    delta_mib = peak_mib - torch_ctx_mib
+    if delta_mib <= 0:
+        raise RuntimeError("Measured Whisper peak did not exceed baseline process VRAM")
     calibrated_mib = ceil_256(delta_mib * 1.15)
 
     backend.unload_gpu()
-    torch.cuda.empty_cache()
     time.sleep(0.25)
     after_unload_mib = _query_self_vram_mib()
 
@@ -1183,8 +1368,9 @@ def _vram_single_worker(model: str) -> dict[str, Any]:
         "peak_process_vram_mib": peak_mib,
         "delta_above_torch_ctx_mib": delta_mib,
         "calibrated_budget_mib": calibrated_mib,
+        "before_unload_vram_mib": before_unload_mib,
         "after_unload_vram_mib": after_unload_mib,
-        "reclaimed_mib": max(0, peak_mib - after_unload_mib),
+        "reclaimed_mib": max(0, before_unload_mib - after_unload_mib),
         "foreign_gpu_peak_mib": peak.foreign_peak_mib,
         "load_seconds": round(load_s, 3),
     }
@@ -1241,11 +1427,10 @@ def _vram_coresident_worker(model: str) -> dict[str, Any]:
         asr.transcribe(chunk, device="gpu")
     torch.cuda.synchronize()
     with_asr_mib = _query_self_vram_mib()
-    peak_3model_mib = peak.stop()
+    peak_3model_mib = max(peak.stop(), with_asr_mib)
 
     # 4. Verify unload_gpu() reclaims Whisper VRAM while torch remains alive.
     asr.unload_gpu()
-    torch.cuda.empty_cache()
     time.sleep(0.25)
     after_asr_unload_mib = _query_self_vram_mib()
 
@@ -1263,6 +1448,7 @@ def _vram_coresident_worker(model: str) -> dict[str, Any]:
         "peak_3model_process_vram_mib": peak_3model_mib,
         "after_asr_unload_mib": after_asr_unload_mib,
         "asr_reclaimed_mib": max(0, with_asr_mib - after_asr_unload_mib),
+        "asr_only_unload": True,
         "after_all_unload_mib": after_all_unload_mib,
         "foreign_gpu_peak_mib": peak.foreign_peak_mib,
     }
@@ -1270,10 +1456,13 @@ def _vram_coresident_worker(model: str) -> dict[str, Any]:
 
 def run_vram_check() -> dict[str, Any]:
     """Run in-process VRAM calibration (both models) + live 3-model co-resident check."""
+    sha = _benchmark_dataset_sha256()
     results: dict[str, Any] = {
-        "dataset_sha256": dataset_sha256(),
+        "dataset_sha256": sha,
         "timestamp_utc": datetime.now(UTC).isoformat(),
         "in_process_delta": {},
+        "model_snapshots": {model: _model_snapshot(model) for model in MODELS},
+        **_decode_identity(),
         **_git_state(),
     }
     for model in MODELS:
@@ -1311,9 +1500,8 @@ def _xid_count() -> int | None:
     return None
 
 
-def _query_foreign_compute_apps(exclude_pid: int) -> list[dict[str, Any]]:
-    """Query active GPU compute apps excluding this process."""
-    out = subprocess.run(
+def _query_compute_apps() -> list[dict[str, Any]]:
+    proc = subprocess.run(
         [
             "nvidia-smi",
             "--query-compute-apps=pid,process_name,used_memory",
@@ -1322,25 +1510,79 @@ def _query_foreign_compute_apps(exclude_pid: int) -> list[dict[str, Any]]:
         capture_output=True,
         text=True,
         check=False,
-    ).stdout
-    apps: list[dict[str, Any]] = []
-    for line in out.splitlines():
-        parts = [p.strip() for p in line.split(",")]
-        if len(parts) < 3 or not parts[0].isdigit() or not parts[2].isdigit():
-            continue
-        pid = int(parts[0])
-        if pid == exclude_pid:
-            continue
-        apps.append({"pid": pid, "name": parts[1], "mib": int(parts[2])})
+        timeout=5.0,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError("nvidia-smi could not list GPU processes")
+    apps = []
+    for line in proc.stdout.splitlines():
+        pid, _, rest = line.partition(",")
+        command, _, mib = rest.rpartition(",")
+        if not pid.strip().isdigit() or not mib.strip().isdigit():
+            raise RuntimeError("GPU process telemetry contained an unreadable sample")
+        # nvidia-smi on Linux can return the executable plus its command line.
+        command_parts = command.strip().split(maxsplit=1)
+        program = Path(command_parts[0]).name.lower() if command_parts else ""
+        apps.append({"pid": int(pid), "name": program, "mib": int(mib)})
     return apps
 
 
-def _is_gui_app(name: str) -> bool:
-    low = name.lower()
-    return any(
-        tok in low
-        for tok in ("xorg", "xwayland", "wayland", "t3code", "chrome", "firefox", "sway", "niri")
-    )
+_DISPLAY_PROGRAMS = {"xorg", "xwayland", "t3code", "chrome", "firefox", "sway", "niri"}
+
+
+class _AbbaComputeMonitor:
+    """Observe process identity and VRAM throughout one timed pass."""
+
+    def __init__(self) -> None:
+        self.pid = os.getpid()
+        self.peak_mib = 0
+        self.foreign_peak_mib = 0
+        self.failed = False
+        self.sample_times: list[tuple[float, float]] = []
+        self.gui: dict[int, dict[str, Any]] = {}
+        self.other: dict[int, dict[str, Any]] = {}
+        self._done = threading.Event()
+        self._sample()
+        self._thread = threading.Thread(target=self._poll, daemon=True)
+        self._thread.start()
+
+    def _sample(self) -> None:
+        started = time.perf_counter()
+        try:
+            apps = _query_compute_apps()
+        except (RuntimeError, OSError, subprocess.TimeoutExpired):
+            self.failed = True
+            return
+        foreign_mib = 0
+        for app in apps:
+            pid, mib = app["pid"], app["mib"]
+            if pid == self.pid:
+                self.peak_mib = max(self.peak_mib, mib)
+            elif mib > 0:
+                foreign_mib += mib
+                seen = self.gui if app["name"] in _DISPLAY_PROGRAMS else self.other
+                if pid not in seen or mib > seen[pid]["mib"]:
+                    seen[pid] = app
+        self.foreign_peak_mib = max(self.foreign_peak_mib, foreign_mib)
+        self.sample_times.append((started, time.perf_counter()))
+
+    def _poll(self) -> None:
+        while not self._done.wait(0.05):
+            self._sample()
+
+    def stop(self) -> None:
+        self._done.set()
+        self._thread.join()
+        self._sample()
+
+
+def _abba_poll_coverage(
+    sample_times: Sequence[tuple[float, float]], start: float, end: float
+) -> tuple[int, float]:
+    """Measure gaps inside the timing interval, excluding the endpoint snapshots."""
+    timed = [finished for started, finished in sample_times if start < started <= finished < end]
+    times = [start, *timed, end]
+    return len(timed), max(right - left for left, right in pairwise(times))
 
 
 def _abba_worker(model: str, run_index: int) -> dict[str, Any]:
@@ -1350,6 +1592,8 @@ def _abba_worker(model: str, run_index: int) -> dict[str, Any]:
     from media_index.audio import FasterWhisperAsrBackend
 
     data = load_dataset()
+    if not _audio_integrity(data, "a") or not _audio_integrity(data, "b2"):
+        raise ValueError("The timing slice requires bound audio bytes")
     slice_cfg = data["abba_slice"]
     a_by_id = {u["id"]: u for u in data["stratum_a"]}
     b1_by_id = {c["id"]: c for c in data["stratum_b1"]}
@@ -1380,9 +1624,8 @@ def _abba_worker(model: str, run_index: int) -> dict[str, Any]:
     backend.transcribe(b2_windows[0], device="gpu")
 
     xid_before = _xid_count()
-    foreign_before = _query_foreign_compute_apps(os.getpid())
     loadavg_before = os.getloadavg()[0]
-    peak = _ProcessVramPeak(interval=0.05)
+    monitor = _AbbaComputeMonitor()
 
     # Timed region: pure ASR transcription over pre-decoded float32 arrays.
     total_words = 0
@@ -1390,24 +1633,24 @@ def _abba_worker(model: str, run_index: int) -> dict[str, Any]:
     completed = 0
     cpu_t0 = time.process_time()
     t0 = time.perf_counter()
-    for wav in wavs:
-        res = backend.transcribe(wav, device="gpu")
-        completed += 1
-        total_words += len(res.words)
-        if any(s["temperature"] > 0 for s in probe.segments):
-            fallback_items += 1
-    wall_s = time.perf_counter() - t0
-    cpu_s = time.process_time() - cpu_t0
+    try:
+        for wav in wavs:
+            res = backend.transcribe(wav, device="gpu")
+            completed += 1
+            total_words += len(res.words)
+            if any(s["temperature"] > 0 for s in probe.segments):
+                fallback_items += 1
+        t_end = time.perf_counter()
+        wall_s = t_end - t0
+        cpu_s = time.process_time() - cpu_t0
+    finally:
+        monitor.stop()
 
-    peak_mib = peak.stop()
-    foreign_after = _query_foreign_compute_apps(os.getpid())
+    samples, max_gap = _abba_poll_coverage(monitor.sample_times, t0, t_end)
     xid_after = _xid_count()
     loadavg_after = os.getloadavg()[0]
-    non_gui_foreign = [
-        a for a in (foreign_before + foreign_after) if not _is_gui_app(a["name"]) and a["mib"] > 0
-    ]
     xid_delta = None if (xid_before is None or xid_after is None) else (xid_after - xid_before)
-    contaminated = bool(non_gui_foreign) or (xid_delta is not None and xid_delta > 0)
+    contaminated = bool(monitor.other) or (xid_delta is not None and xid_delta > 0)
 
     if completed != len(wavs) or total_words <= 0:
         raise RuntimeError(
@@ -1425,15 +1668,77 @@ def _abba_worker(model: str, run_index: int) -> dict[str, Any]:
         "load_seconds": round(load_s, 3),
         "total_words": total_words,
         "fallback_items": fallback_items,
-        "peak_process_vram_mib": peak_mib,
-        "foreign_gpu_peak_mib": peak.foreign_peak_mib,
-        "non_gui_foreign_apps": non_gui_foreign,
-        "gui_display_apps": [a for a in foreign_before if _is_gui_app(a["name"])],
+        "peak_process_vram_mib": monitor.peak_mib,
+        "foreign_gpu_peak_mib": monitor.foreign_peak_mib,
+        "non_gui_foreign_apps": list(monitor.other.values()),
+        "gui_display_apps": list(monitor.gui.values()),
+        "timed_process_samples": samples,
+        "largest_process_poll_gap_s": round(max_gap, 4),
+        # Allow nvidia-smi query time and ordinary scheduling lag around a 50 ms poll.
+        "timed_process_identities_sampled": (
+            not monitor.failed and monitor.peak_mib > 0 and samples > 0 and max_gap <= 0.25
+        ),
         "loadavg_before": round(loadavg_before, 2),
         "loadavg_after": round(loadavg_after, 2),
         "xid_check": "unavailable" if xid_delta is None else xid_delta,
         "contaminated": contaminated,
     }
+
+
+def _gpu_activity_samples() -> list[dict[str, int]]:
+    """Collect utilization concurrently with the untimed production-decode profile."""
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "dmon", "-s", "u", "-d", "1", "-c", "3"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=8.0,
+        )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return []
+    samples = []
+    for line in proc.stdout.splitlines():
+        values = line.split()
+        if len(values) >= 3 and all(value.isdigit() for value in values[:3]):
+            samples.append(
+                {
+                    "device": int(values[0]),
+                    "sm_pct": int(values[1]),
+                    "memory_activity_pct": int(values[2]),
+                }
+            )
+    return samples
+
+
+def _observed_gpu_activity(samples: Sequence[dict[str, int]]) -> bool:
+    return (
+        len(samples) >= 2
+        and len({sample["device"] for sample in samples}) == 1
+        and any(sample["sm_pct"] > 0 for sample in samples)
+    )
+
+
+def _profile_limiter(stats: pstats.Stats, activity: list[dict[str, int]]) -> dict[str, Any] | None:
+    """Identify a dominant stage only when CPU and GPU profile evidence exists."""
+    if not _observed_gpu_activity(activity) or not stats.total_tt:
+        return None
+    names = {
+        "generate_with_fallback": "CTranslate2 generation",
+        "encode": "CTranslate2 encoding",
+        "find_alignment": "CTranslate2 word alignment",
+    }
+    times: Counter[str] = Counter()
+    for (filename, _, name), (_, _, exclusive, _, _) in stats.stats.items():
+        if filename.endswith("/faster_whisper/transcribe.py") and name in names:
+            times[names[name]] += exclusive
+    if not times:
+        return None
+    stage, seconds = times.most_common(1)[0]
+    share = seconds / stats.total_tt
+    if share < 0.5:
+        return None
+    return {"stage": stage, "exclusive_profile_share": round(share, 3)}
 
 
 def _profile_worker(model: str) -> dict[str, Any]:
@@ -1484,21 +1789,29 @@ def _profile_worker(model: str) -> dict[str, Any]:
             "words_per_sec": round(words / max(wall, 1e-6), 1),
         }
 
-    # Short cProfile on production setting (vad=True, ts=True).
+    # Profile production decode separately from the timed ABBA block.
     prof = cProfile.Profile()
-    prof.enable()
-    for w in windows[:10]:
-        segs, _ = wm.transcribe(w, word_timestamps=True, vad_filter=True)
-        for _ in segs:
-            pass
-    prof.disable()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        samples = executor.submit(_gpu_activity_samples)
+        prof.enable()
+        try:
+            for w in windows[:10]:
+                segs, _ = wm.transcribe(w, word_timestamps=True, vad_filter=True)
+                for _ in segs:
+                    pass
+        finally:
+            prof.disable()
+        activity = samples.result()
     sio = io.StringIO()
-    pstats.Stats(prof, stream=sio).sort_stats("cumulative").print_stats(12)
+    stats = pstats.Stats(prof, stream=sio).sort_stats("cumulative")
+    stats.print_stats(12)
     return {
         "model": model,
         "audio_seconds": round(audio_sec, 2),
         "ablation": ablation,
         "cprofile_top12": sio.getvalue().splitlines()[:18],
+        "gpu_activity_samples": activity,
+        "limiter_evidence": _profile_limiter(stats, activity),
     }
 
 
@@ -1576,6 +1889,7 @@ def _e2e_worker(model: str) -> dict[str, Any]:
         "windows": len(wins),
         "audio_seconds": round(sum(chunk.size for _, _, chunk in wins) / float(sr), 2),
         "decode_s": round(t_decode_scaled, 4),
+        "decode_prorated": True,
         "asr_s": round(t_asr, 4),
         "features_s": round(t_feat, 4),
         "clap_s": round(t_clap, 4),
@@ -1586,17 +1900,54 @@ def _e2e_worker(model: str) -> dict[str, Any]:
 
 
 def mann_whitney_permutation_p(a: Sequence[float], b: Sequence[float]) -> float:
-    """Two-sided exact permutation Mann-Whitney U p-value (handles ties cleanly)."""
-    from scipy import stats  # type: ignore[import-not-found]
+    """Exact two-sided label-permutation test of the rank sum for the fixed ABBA block."""
+    samples = [*a, *b]
+    ordered = sorted(samples)
+    # Double the ranks to make tied midranks exact integers.
+    ranks = [bisect_left(ordered, x) + bisect_right(ordered, x) + 1 for x in samples]
+    observed = sum(ranks[: len(a)])
+    rank_sums = [sum(group) for group in combinations(ranks, len(a))]
+    low = sum(r <= observed for r in rank_sums)
+    high = sum(r >= observed for r in rank_sums)
+    return min(1.0, 2 * min(low, high) / len(rank_sums))
 
-    res = stats.mannwhitneyu(
-        list(a), list(b), alternative="two-sided", method=stats.PermutationMethod()
+
+def _abba_rtf_summary(runs: Sequence[dict[str, Any]]) -> dict[str, float]:
+    summary = {}
+    for model, key in zip(MODELS, ("small", "turbo"), strict=True):
+        rtfs = [run["rtf"] for run in runs if run["model"] == model]
+        summary[f"{key}_median_rtf"] = float(np.median(rtfs))
+        summary[f"{key}_min_rtf"] = min(rtfs)
+        summary[f"{key}_max_rtf"] = max(rtfs)
+    summary["rtf_ratio_turbo_over_small"] = (
+        summary["turbo_median_rtf"] / summary["small_median_rtf"]
     )
-    return float(res.pvalue)
+    summary["mann_whitney_p"] = mann_whitney_permutation_p(
+        [run["rtf"] for run in runs if run["model"] == "small"],
+        [run["rtf"] for run in runs if run["model"] == "large-v3-turbo"],
+    )
+    return summary
+
+
+def _abba_complete(runs: Sequence[dict[str, Any]]) -> bool:
+    return (
+        isinstance(runs, list)
+        and len(runs) == len(ABBA_ORDER)
+        and all(
+            isinstance(run, dict)
+            and run.get("run_index") == i
+            and run.get("model") == model
+            and isinstance(run.get("rtf"), (float, int))
+            and math.isfinite(run["rtf"])
+            and run["rtf"] > 0
+            for i, (run, model) in enumerate(zip(runs, ABBA_ORDER, strict=True))
+        )
+    )
 
 
 def run_abba_rtf() -> dict[str, Any]:
     """Run full 12-run ABBA RTF block, unreported limiter profile, and warmed E2E breakdown."""
+    sha = _benchmark_dataset_sha256()
     runs: list[dict[str, Any]] = []
     for idx, model in enumerate(ABBA_ORDER):
         proc = subprocess.run(
@@ -1622,10 +1973,6 @@ def run_abba_rtf() -> dict[str, Any]:
             flush=True,
         )
 
-    small_rtfs = [r["rtf"] for r in runs if r["model"] == "small"]
-    turbo_rtfs = [r["rtf"] for r in runs if r["model"] == "large-v3-turbo"]
-    p_val = mann_whitney_permutation_p(turbo_rtfs, small_rtfs)
-
     profiles: dict[str, Any] = {}
     e2e: dict[str, Any] = {}
     for model in MODELS:
@@ -1645,19 +1992,14 @@ def run_abba_rtf() -> dict[str, Any]:
         e2e[model] = json.loads(e_proc.stdout.strip().splitlines()[-1])
 
     payload = {
-        "dataset_sha256": dataset_sha256(),
+        "dataset_sha256": sha,
         "timestamp_utc": datetime.now(UTC).isoformat(),
         "order": list(ABBA_ORDER),
+        "model_snapshots": {model: _model_snapshot(model) for model in MODELS},
+        **_decode_identity(),
         "runs": runs,
         "any_contaminated": any(r["contaminated"] for r in runs),
-        "small_median_rtf": float(np.median(small_rtfs)),
-        "small_min_rtf": float(min(small_rtfs)),
-        "small_max_rtf": float(max(small_rtfs)),
-        "turbo_median_rtf": float(np.median(turbo_rtfs)),
-        "turbo_min_rtf": float(min(turbo_rtfs)),
-        "turbo_max_rtf": float(max(turbo_rtfs)),
-        "rtf_ratio_turbo_over_small": float(np.median(turbo_rtfs) / np.median(small_rtfs)),
-        "mann_whitney_p": p_val,
+        **_abba_rtf_summary(runs),
         "profiles": profiles,
         "e2e": e2e,
         **_git_state(),
@@ -1666,7 +2008,7 @@ def run_abba_rtf() -> dict[str, Any]:
     print(
         f"[abba] small median={payload['small_median_rtf']:.5f}, "
         f"turbo median={payload['turbo_median_rtf']:.5f}, "
-        f"ratio={payload['rtf_ratio_turbo_over_small']:.3f}x, p={p_val:.4f}",
+        f"ratio={payload['rtf_ratio_turbo_over_small']:.3f}x, p={payload['mann_whitney_p']:.4f}",
         flush=True,
     )
     return payload
@@ -1713,10 +2055,13 @@ def _cpu_sanity_worker(model: str) -> dict[str, Any]:
 
 
 def run_cpu_sanity() -> dict[str, Any]:
+    sha = _benchmark_dataset_sha256()
     out: dict[str, Any] = {
-        "dataset_sha256": dataset_sha256(),
+        "dataset_sha256": sha,
         "timestamp_utc": datetime.now(UTC).isoformat(),
         "models": {},
+        "model_snapshots": {model: _model_snapshot(model) for model in MODELS},
+        **_decode_identity(),
         **_git_state(),
     }
     for model in MODELS:
@@ -1818,14 +2163,14 @@ def score_stratum_a(
         q_errors += eq
         q_words += len(rq)
 
-        if reasons := loop_reasons(ref_w, hyp_w):
+        if reasons := loop_reasons(ref_w, hyp_w, trailing=tail):
             loops[uid] = reasons
         elif tail > 0:
             short_appends[uid] = " ".join(hyp_w[-tail:])
         elif len(ref_w) > 0 and e / len(ref_w) > AUDIT_WER:
             high_wer_unflagged[uid] = round(e / len(ref_w), 3)
 
-        if reasons_q := loop_reasons(rq, hq):
+        if reasons_q := loop_reasons(rq, hq, trailing=tail_q):
             q_loops[uid] = reasons_q
         elif tail_q > 0:
             q_short_appends[uid] = " ".join(hq[-tail_q:])
@@ -1894,7 +2239,6 @@ def score_stratum_b1(
     v17_loops: dict[str, list[str]] = {}
     short_appends: dict[str, str] = {}
     total_episodes = 0
-    non_runaway_episodes = 0
     runaway_calls = 0
     non_en = 0
     fallback_calls = 0
@@ -1918,10 +2262,8 @@ def score_stratum_b1(
             total_episodes += lf["episodes"]
             if lf["runaway"]:
                 runaway_calls += 1
-            else:
-                non_runaway_episodes += lf["episodes"]
 
-        if v17 := loop_reasons(ref_w, hyp_w):
+        if v17 := loop_reasons(ref_w, hyp_w, trailing=tail):
             v17_loops[cid] = v17
         elif 0 < tail < B1_APPENDED_WORDS:
             short_appends[cid] = " ".join(hyp_w[-tail:])
@@ -2031,10 +2373,20 @@ def score_stratum_b2(
     }
 
 
+def _e2e_complete(e2e: dict[str, Any]) -> bool:
+    total = e2e.get("total_s", 0)
+    asr = e2e.get("asr_s", 0)
+    return 0 < asr <= total and 0 < e2e.get("asr_share_pct", 0) <= 100
+
+
 def _evaluate_gates(rep: dict[str, Any]) -> dict[str, Any]:
     """Evaluate all 5 pre-registered decision gates deterministically."""
+    integrity = rep["input_integrity"]
     g1_ok = (
         rep["incomplete_runs"] == []
+        and integrity["audio_bytes_bound"]
+        and integrity["decode_fingerprint_present"]
+        and rep["dataset"]["disjoint_check"]["v1_dataset_checked"]
         and rep["dataset"]["disjoint_check"]["speaker_overlap"] == 0
         and rep["dataset"]["disjoint_check"]["utterance_overlap"] == 0
         and rep["dataset"]["normalizer_sha256"] == NORMALIZER_SHA256
@@ -2061,7 +2413,7 @@ def _evaluate_gates(rep: dict[str, Any]) -> dict[str, Any]:
         "stratum_b1_every_seed_beats_small": all(w < b1_small_mean for w in b1_turbo_seeds),
         "stratum_b1_no_recording_regresses_gt_2pp": max_call_reg <= MAX_CALL_WER_REGRESSION,
     }
-    g2_ok = g1_ok and all(g2_details.values())
+    g2_ok = all(g2_details.values())
 
     a_t = a["models"]["large-v3-turbo"]
     a_s = a["models"]["small"]
@@ -2084,9 +2436,10 @@ def _evaluate_gates(rep: dict[str, Any]) -> dict[str, Any]:
     g3_details = {
         "stratum_a_timestamps_100pct": all(s["timestamps_ok"] for s in a_t["per_seed"]),
         "stratum_b2_timestamps_100pct": all(s["timestamps_ok"] for s in b2_t["per_seed"]),
-        "stratum_b1_timestamps_ok": (
-            b1_t["timestamp_violation_rate_max"] <= max(b1_s["timestamp_violation_rate_max"], 0.0)
-            and b1_t["timestamp_violation_rate_max"] < MAX_B1_TIMESTAMP_VIOLATION_RATE
+        "stratum_b1_timestamps_ok": all(
+            challenger["timestamp_violation_rate"] <= incumbent["timestamp_violation_rate"]
+            and challenger["timestamp_violation_rate"] < MAX_B1_TIMESTAMP_VIOLATION_RATE
+            for challenger, incumbent in zip(b1_t["per_seed"], b1_s["per_seed"], strict=True)
         ),
         "stratum_a_loops_ok": (
             a_t["loops_mean"] <= max(a_s["loops_mean"], 1.0 / 3.0)
@@ -2103,29 +2456,58 @@ def _evaluate_gates(rep: dict[str, Any]) -> dict[str, Any]:
             b2_t["probe_hallucinations_mean"] <= max(b2_s["probe_hallucinations_mean"], 1.0)
         ),
     }
-    g3_ok = g1_ok and all(g3_details.values())
+    g3_ok = all(g3_details.values())
 
     vram = rep.get("vram_check") or {}
     t_vram = (vram.get("in_process_delta") or {}).get("large-v3-turbo") or {}
     cores = vram.get("coresident_3model") or {}
+    context_mib = t_vram.get("torch_ctx_mib", 0)
+    peak_mib = t_vram.get("peak_process_vram_mib", 0)
+    calibrated = t_vram.get("calibrated_budget_mib", 0)
     g4_details = {
+        "runtime_and_snapshots_verified": vram.get("identity_verified") is True,
         "calibrated_budget_le_3584": (
-            t_vram.get("calibrated_budget_mib") is not None
-            and t_vram["calibrated_budget_mib"] <= VRAM_BUDGET_LIMIT_MIB
+            0 < context_mib < peak_mib
+            and t_vram.get("delta_above_torch_ctx_mib") == peak_mib - context_mib
+            and calibrated == ceil_256((peak_mib - context_mib) * 1.15)
+            and calibrated <= VRAM_BUDGET_LIMIT_MIB
         ),
         "coresident_peak_le_14336": (
             cores.get("peak_3model_process_vram_mib") is not None
             and cores["peak_3model_process_vram_mib"] <= CORESIDENT_PEAK_LIMIT_MIB
         ),
         "unload_reclaims_vram": (
-            t_vram.get("reclaimed_mib", 0) > 0 and cores.get("asr_reclaimed_mib", 0) > 0
+            0 < t_vram.get("after_unload_vram_mib", 0) < t_vram.get("before_unload_vram_mib", 0)
+            and 0
+            < cores.get("after_clap_batch8_mib", 0)
+            <= cores.get("after_asr_unload_mib", 0)
+            < cores.get("with_all_3_models_mib", 0)
+            and cores.get("asr_only_unload") is True
         ),
     }
     g4_ok = all(g4_details.values())
 
     abba = rep.get("abba_rtf") or {}
+    abba_runs = abba.get("runs") or []
     g5_details = {
-        "abba_uncontaminated": abba.get("any_contaminated") is False,
+        "runtime_and_snapshots_verified": abba.get("identity_verified") is True,
+        "abba_complete": _abba_complete(abba_runs),
+        "abba_uncontaminated": abba.get("any_contaminated") is False
+        and all(
+            run.get("contaminated") is False
+            and run["other_gpu_process_count"] == 0
+            and run.get("xid_check") in (0, "unavailable")
+            for run in abba_runs
+        ),
+        "process_identities_sampled_during_all_runs": bool(abba_runs)
+        and all(
+            run.get("timed_process_identities_sampled") is True
+            and isinstance(run.get("timed_process_samples"), int)
+            and run["timed_process_samples"] > 0
+            and isinstance(run.get("largest_process_poll_gap_s"), (int, float))
+            and 0 < run["largest_process_poll_gap_s"] <= 0.25
+            for run in abba_runs
+        ),
         "turbo_median_rtf_le_0_10": (
             abba.get("turbo_median_rtf") is not None and abba["turbo_median_rtf"] <= MAX_TURBO_RTF
         ),
@@ -2133,14 +2515,35 @@ def _evaluate_gates(rep: dict[str, Any]) -> dict[str, Any]:
             abba.get("rtf_ratio_turbo_over_small") is not None
             and abba["rtf_ratio_turbo_over_small"] <= MAX_RTF_RATIO
         ),
-        "limiter_and_e2e_recorded": bool(abba.get("profiles") and abba.get("e2e")),
+        "limiter_and_e2e_recorded": all(
+            (abba.get("profiles", {}).get(model) or {}).get("limiter_evidence")
+            and _observed_gpu_activity(
+                (abba.get("profiles", {}).get(model) or {}).get("gpu_activity_samples", [])
+            )
+            and _e2e_complete(abba.get("e2e", {}).get(model) or {})
+            for model in MODELS
+        ),
     }
     g5_ok = all(g5_details.values())
+    g5_inconclusive = not g5_ok and (
+        not abba
+        or all(
+            g5_details[check]
+            for check in (
+                "abba_complete",
+                "abba_uncontaminated",
+                "turbo_median_rtf_le_0_10",
+                "turbo_rtf_le_2x_small",
+            )
+        )
+    )
 
     all_pass = g1_ok and g2_ok and g3_ok and g4_ok and g5_ok
-    cpu_t = ((rep.get("cpu_sanity") or {}).get("models") or {}).get("large-v3-turbo") or {}
+    cpu = rep.get("cpu_sanity") or {}
+    cpu_t = cpu.get("models", {}).get("large-v3-turbo") or {}
     cpu_global_ok = (
-        cpu_t.get("rtf") is not None
+        cpu.get("identity_verified") is True
+        and cpu_t.get("rtf") is not None
         and cpu_t["rtf"] <= CPU_GLOBAL_MAX_RTF
         and cpu_t.get("peak_rss_mib", 1e9) <= CPU_GLOBAL_MAX_RSS_MIB
     )
@@ -2152,14 +2555,52 @@ def _evaluate_gates(rep: dict[str, Any]) -> dict[str, Any]:
         decision = "SWITCH_GPU_DEFAULT_TO_TURBO_KEEP_CPU_SMALL"
 
     return {
-        "gate1_completeness_integrity": {"pass": g1_ok},
+        "gate1_completeness_integrity": {
+            "pass": g1_ok,
+            "inconclusive": not all(integrity.values()),
+        },
         "gate2_quality_wer": {"pass": g2_ok, "details": g2_details},
         "gate3_reliability_loops_timestamps": {"pass": g3_ok, "details": g3_details},
         "gate4_vram_budget": {"pass": g4_ok, "details": g4_details},
-        "gate5_throughput_abba_rtf": {"pass": g5_ok, "details": g5_details},
+        "gate5_throughput_abba_rtf": {
+            "pass": g5_ok,
+            "inconclusive": g5_inconclusive,
+            "details": g5_details,
+        },
         "all_gates_pass": all_pass,
         "cpu_global_default_ok": cpu_global_ok,
         "decision": decision,
+    }
+
+
+def _public_abba(abba: dict[str, Any]) -> dict[str, Any]:
+    """Keep timing evidence while leaving process command lines and profiles in the local log."""
+    if not abba:
+        return {}
+    runs = abba.get("runs") or []
+    return {
+        **abba,
+        **(_abba_rtf_summary(runs) if _abba_complete(runs) else {}),
+        "runs": [
+            {
+                **{
+                    k: v
+                    for k, v in run.items()
+                    if k
+                    not in (
+                        "gui_display_apps",
+                        "non_gui_foreign_apps",
+                    )
+                },
+                "display_gpu_process_count": len(run.get("gui_display_apps") or []),
+                "other_gpu_process_count": len(run.get("non_gui_foreign_apps") or []),
+            }
+            for run in runs
+        ],
+        "profiles": {
+            model: {k: v for k, v in profile.items() if k != "cprofile_top12"}
+            for model, profile in (abba.get("profiles") or {}).items()
+        },
     }
 
 
@@ -2180,6 +2621,16 @@ def render_markdown(rep: dict[str, Any]) -> str:
     vram = rep.get("vram_check") or {}
     abba = rep.get("abba_rtf") or {}
     cpu = rep.get("cpu_sanity") or {}
+    throughput = gates["gate5_throughput_abba_rtf"]
+    timing_verdict = (
+        "INCONCLUSIVE" if throughput["inconclusive"] else ("PASS" if throughput["pass"] else "FAIL")
+    )
+    timing_summary = (
+        f"turbo `{abba['turbo_median_rtf']:.5f}` vs small `{abba['small_median_rtf']:.5f}` "
+        f"({abba['rtf_ratio_turbo_over_small']:.2f}x, p = {abba['mann_whitney_p']:.4f})"
+        if abba
+        else "No timing block for this manifest"
+    )
 
     def _pf(flag: bool) -> str:
         return "PASS" if flag else "FAIL"
@@ -2187,38 +2638,60 @@ def render_markdown(rep: dict[str, Any]) -> str:
     t_vram = (vram.get("in_process_delta") or {}).get("large-v3-turbo") or {}
     cores = vram.get("coresident_3model") or {}
     b1_ts_max = 100 * b1["models"]["large-v3-turbo"]["timestamp_violation_rate_max"]
+    quality_foreign_vram = max(
+        seed["foreign_gpu_peak_mib"] or 0
+        for stratum in (a, b1, b2)
+        for model in MODELS
+        for seed in stratum["models"][model]["per_seed"]
+    )
+    integrity = gates["gate1_completeness_integrity"]
+    integrity_verdict = "INCONCLUSIVE" if integrity["inconclusive"] else _pf(integrity["pass"])
+    reliability = gates["gate3_reliability_loops_timestamps"]["details"]
+    a_timestamps = _pf(reliability["stratum_a_timestamps_100pct"])
+    b2_timestamps = _pf(reliability["stratum_b2_timestamps_100pct"])
+    decision = {
+        "KEEP_SMALL": "Keep `small` as the GPU ASR default.",
+        "SWITCH_GLOBAL_DEFAULT_TO_TURBO": "Use `large-v3-turbo` as the ASR default.",
+        "SWITCH_GPU_DEFAULT_TO_TURBO_KEEP_CPU_SMALL": (
+            "Use `large-v3-turbo` for GPU ASR and `small` for CPU ASR."
+        ),
+    }[gates["decision"]]
     lines = [
-        "# Held-out GPU ASR default evaluation (`media-index#35`)",
+        "# Held-out GPU ASR default evaluation (media-index #35)",
         "",
-        f"- **Date (UTC):** {rep['reported_at_utc']}",
-        f"- **Verdict:** **`{gates['decision']}`** (all 5 pre-registered gates pass: "
-        f"`{'yes' if gates['all_gates_pass'] else 'no'}`)",
-        f"- **Dataset manifest:** `{rep['dataset']['name']}` "
-        f"(`sha256={rep['dataset']['sha256'][:12]}`), "
-        "zero overlap with `#3`/`#17` LibriSpeech `test-clean`.",
-        "- **Normalizer:** Whisper `EnglishTextNormalizer` + `normalizer.json` "
-        f"(`sha256={rep['dataset']['normalizer_sha256'][:12]}`).",
+        f"**{decision}**",
+        "",
+        f"Generated {rep['reported_at_utc']} on the saved RTX 5090 runs.",
+        "",
+        f"The `{rep['dataset']['name']}` manifest has SHA-256 "
+        f"`{rep['dataset']['sha256']}`. The Whisper English normalizer file has SHA-256 "
+        f"`{rep['dataset']['normalizer_sha256']}`.",
+        "",
+        f"Peak sampled foreign GPU memory during the quality runs was "
+        f"{quality_foreign_vram:,} MiB. Timing used the dedicated ABBA block.",
         "",
         "## Pre-registered gate summary",
         "",
         "| Gate | Result | Summary |",
         "|---|:---:|---|",
-        f"| 1. Completeness & integrity | {_pf(gates['gate1_completeness_integrity']['pass'])} "
-        f"| {len(rep['incomplete_runs'])} incomplete runs; 0 overlap with `#3`/`#17` |",
+        f"| 1. Completeness & integrity | {integrity_verdict} "
+        f"| {len(rep['incomplete_runs'])} incomplete runs and zero overlap with `#3`/`#17`. "
+        + (
+            "Original audio and decoder byte fingerprints are missing. |"
+            if integrity["inconclusive"]
+            else "Audio and decoder identities verified. |"
+        ),
         f"| 2. Quality (Whisper WER) | {_pf(gates['gate2_quality_wer']['pass'])} "
-        f"| A `ΔWER` {_fmt_ci_pp(a['delta_wer_speaker_ci'])} pp; "
+        f"| A `ΔWER` {_fmt_ci_pp(a['delta_wer_speaker_ci'])} pp. "
         f"B1 `ΔWER` {_fmt_ci_pp(b1['delta_wer_recording_ci'])} pp |",
         f"| 3. Reliability, loops & timestamps "
         f"| {_pf(gates['gate3_reliability_loops_timestamps']['pass'])} "
-        f"| A/B2 timestamps 100%, B1 violation rate {b1_ts_max:.4f}% |",
+        f"| Turbo timestamp checks A {a_timestamps}, B2 {b2_timestamps}. "
+        f"B1 max violation rate {b1_ts_max:.4f}% |",
         f"| 4. VRAM budget (16 GiB slot) | {_pf(gates['gate4_vram_budget']['pass'])} "
-        f"| calibrated `{t_vram.get('calibrated_budget_mib', '-')}` MiB (<= 3584); "
+        f"| calibrated `{t_vram.get('calibrated_budget_mib', '-')}` MiB (<= 3584). "
         f"3-model peak `{cores.get('peak_3model_process_vram_mib', '-')}` MiB (<= 14336) |",
-        f"| 5. Throughput (ABBA RTF) | {_pf(gates['gate5_throughput_abba_rtf']['pass'])} "
-        f"| turbo `{abba.get('turbo_median_rtf', 0.0):.5f}` vs "
-        f"small `{abba.get('small_median_rtf', 0.0):.5f}` "
-        f"({abba.get('rtf_ratio_turbo_over_small', 0.0):.2f}x, "
-        f"p = {abba.get('mann_whitney_p', 1.0):.4f}) |",
+        f"| 5. Throughput (ABBA RTF) | {timing_verdict} | {timing_summary} |",
         "",
         "## Stratum A - LibriSpeech `test-other` (600 utterances, 33 speakers, 3 seeds)",
         "",
@@ -2244,8 +2717,8 @@ def render_markdown(rep: dict[str, Any]) -> str:
         )
     lines += [
         "",
-        "- **Paired `ΔWER` (`turbo - small`):** speaker-clustered (33 speakers) "
-        f"**{_fmt_ci_pp(a['delta_wer_speaker_ci'])} pp**; utterance-level (secondary) "
+        "- Speaker-clustered `ΔWER` (`turbo - small`, 33 speakers) was "
+        f"**{_fmt_ci_pp(a['delta_wer_speaker_ci'])} pp**. Utterance-level (secondary) "
         f"{_fmt_ci_pp(a['delta_wer_utterance_ci'])} pp.",
         "",
         "## Stratum B1 - Earnings-21 long-form (15 full calls, 9 sectors, 3 seeds)",
@@ -2273,9 +2746,9 @@ def render_markdown(rep: dict[str, Any]) -> str:
         )
     lines += [
         "",
-        "- **Paired `ΔWER` (`turbo - small`):** recording-level corpus-weighted "
-        f"**{_fmt_ci_pp(b1['delta_wer_recording_ci'])} pp**; equal-weight macro "
-        f"{_fmt_ci_pp(b1['delta_wer_macro_ci'])} pp; per-recording wins: "
+        "- Recording-level corpus-weighted `ΔWER` (`turbo - small`) was "
+        f"**{_fmt_ci_pp(b1['delta_wer_recording_ci'])} pp**. Equal-weight macro "
+        f"change was {_fmt_ci_pp(b1['delta_wer_macro_ci'])} pp. Calls with lower turbo WER "
         f"**{sum(c['delta_wer'] < 0 for c in b1['per_recording'])}/{len(b1['per_recording'])}**.",
         "",
         "| Call ID | Sector | Duration (min) | Ref words | `small` WER % "
@@ -2288,6 +2761,23 @@ def render_markdown(rep: dict[str, Any]) -> str:
             f"| {100 * c['small_wer']:.2f} | {100 * c['turbo_wer']:.2f} "
             f"| {100 * c['delta_wer']:+.2f} |"
         )
+
+    if not reliability["stratum_b1_timestamps_ok"]:
+        lines.append("")
+        for sm, turbo in zip(
+            b1["models"]["small"]["per_seed"],
+            b1["models"]["large-v3-turbo"]["per_seed"],
+            strict=True,
+        ):
+            if (
+                turbo["timestamp_violation_rate"] > sm["timestamp_violation_rate"]
+                or turbo["timestamp_violation_rate"] >= MAX_B1_TIMESTAMP_VIOLATION_RATE
+            ):
+                lines.append(
+                    f"- B1 seed {turbo['seed']} failed the timestamp check. "
+                    f"Small had {sm['timestamp_violations']}/{sm['total_words']} violations "
+                    f"and turbo had {turbo['timestamp_violations']}/{turbo['total_words']}.",
+                )
 
     lines += [
         "",
@@ -2316,7 +2806,7 @@ def render_markdown(rep: dict[str, Any]) -> str:
     if vram:
         lines += [
             "| Model | PyTorch CUDA ctx MiB | Peak w/ torch ctx MiB | In-process delta MiB "
-            "| Calibrated budget (+15%, ceil 256) MiB | Post-unload MiB | Reclaimed MiB |",
+            "| Calibrated budget (+15%, ceil 256) MiB | Post-unload MiB | VRAM drop MiB |",
             "|---|---:|---:|---:|---:|---:|---:|",
         ]
         for m in MODELS:
@@ -2329,6 +2819,11 @@ def render_markdown(rep: dict[str, Any]) -> str:
                 f"| {d.get('after_unload_vram_mib', '-')} | {d.get('reclaimed_mib', '-')} |"
             )
         if cores:
+            unload = (
+                "ASR unload"
+                if cores.get("asr_only_unload")
+                else ("ASR unload and PyTorch cache flush")
+            )
             lines += [
                 "",
                 "- **Realistic 3-model co-resident peak** (`Qwen3-VL-2B` batch-8 + "
@@ -2337,13 +2832,13 @@ def render_markdown(rep: dict[str, Any]) -> str:
                 f"(after Qwen3-VL: {cores.get('after_qwen3_vl_mib')} MiB, "
                 f"+CLAP: {cores.get('after_clap_batch8_mib')} MiB, "
                 f"+turbo: {cores.get('with_all_3_models_mib')} MiB, "
-                f"after `asr.unload_gpu()`: {cores.get('after_asr_unload_mib')} MiB, "
-                f"reclaimed: {cores.get('asr_reclaimed_mib')} MiB).",
+                f"after {unload}: "
+                f"{cores.get('after_asr_unload_mib')} MiB).",
             ]
 
     lines += ["", "## ABBA RTF throughput, limiter profile & warmed E2E share", ""]
     if abba:
-        speed_note = "no measurable difference"
+        speed_note = "no timing difference established"
         rel_diff = abs(abba["turbo_median_rtf"] - abba["small_median_rtf"]) / max(
             abba["small_median_rtf"], 1e-9
         )
@@ -2353,24 +2848,34 @@ def render_markdown(rep: dict[str, Any]) -> str:
             )
         elif abba["mann_whitney_p"] < 0.05:
             speed_note = "statistically different but below 10% smallest worthwhile effect"
+        if not all(
+            throughput["details"][check]
+            for check in (
+                "abba_complete",
+                "abba_uncontaminated",
+                "process_identities_sampled_during_all_runs",
+            )
+        ):
+            speed_note = "timing difference unverified"
         lines += [
             f"- **ABBA verdict ({ABBA_RUNS_PER_SIDE} runs/side, "
             "exact permutation Mann-Whitney U):** "
-            f"`large-v3-turbo` is **{speed_note}** vs `small` "
+            f"**{speed_note.capitalize()}** for `large-v3-turbo` vs `small` "
             f"(turbo median **{abba['turbo_median_rtf']:.5f}** "
             f"[range {abba['turbo_min_rtf']:.5f}-{abba['turbo_max_rtf']:.5f}] "
             f"vs small median **{abba['small_median_rtf']:.5f}** "
             f"[range {abba['small_min_rtf']:.5f}-{abba['small_max_rtf']:.5f}], "
             f"ratio `{abba['rtf_ratio_turbo_over_small']:.3f}x`, "
             f"two-sided `p = {abba['mann_whitney_p']:.4f}`, "
-            f"contaminated runs: `{'yes' if abba['any_contaminated'] else 'no'}`).",
+            f"contamination flagged: `{'yes' if abba['any_contaminated'] else 'no'}`).",
         ]
         for m in MODELS:
             e = (abba.get("e2e") or {}).get(m)
-            if e:
+            if _e2e_complete(e or {}):
                 lines.append(
                     f"- **Warmed E2E (`{m}`, {e['windows']} windows / {e['audio_seconds']} s):** "
-                    f"total `{e['total_s']} s` (decode `{e['decode_s']} s`, ASR `{e['asr_s']} s` "
+                    f"total `{e['total_s']} s` "
+                    f"(estimated decode `{e['decode_s']} s`, ASR `{e['asr_s']} s` "
                     f"[**{e['asr_share_pct']}%**], features `{e['features_s']} s`, "
                     f"ParaSpeechCLAP `{e['clap_s']} s`, Qwen3-VL-2B `{e['qwen3_vl_embed_s']} s`)."
                 )
@@ -2378,6 +2883,12 @@ def render_markdown(rep: dict[str, Any]) -> str:
             p = (abba.get("profiles") or {}).get(m)
             if p:
                 ab = p["ablation"]
+                if limiter := p.get("limiter_evidence"):
+                    share = limiter["exclusive_profile_share"]
+                    lines.append(
+                        f"- Profiled limiter for `{m}` was {limiter['stage']} "
+                        f"at {share:.1%} of exclusive profile time."
+                    )
                 lines.append(
                     f"- **Unreported stage ablation (`{m}`, {p['audio_seconds']} s):** "
                     f"raw `{ab['vad0_ts0']['rtf']:.5f}` "
@@ -2386,15 +2897,30 @@ def render_markdown(rep: dict[str, Any]) -> str:
                     f"+word_timestamps `{ab['vad1_ts1']['rtf']:.5f}` "
                     f"(`{ab['vad1_ts1']['words_per_sec']} words/s`)."
                 )
-        gui_apps = abba["runs"][0].get("gui_display_apps", []) if abba.get("runs") else []
-        xid_vals = sorted({str(r.get("xid_check")) for r in abba.get("runs", [])})
-        lines.append(
-            f"- **Confounds & host state:** display GPU apps during ABBA: "
-            f"`{gui_apps or 'none'}`; Xid check: `{', '.join(xid_vals)}`; "
-            "production batch=1/beam=5 preserved by scope; RTX 5090 ~1,792 GB/s HBM bandwidth "
-            "implies >5,000 tok/s weight-bandwidth ceiling, so batch-1 Whisper is bound by "
-            "kernel-launch/Python/VAD/DTW-timestamp overhead rather than GPU FLOPs or bandwidth."
+        runs = abba["runs"]
+        display_count = sum(r["display_gpu_process_count"] > 0 for r in runs)
+        coverage = (
+            "Process identity was sampled throughout the timed runs."
+            if throughput["details"]["process_identities_sampled_during_all_runs"]
+            else "Complete mid-run process identity coverage is missing."
         )
+        foreign_peak = max((r["foreign_gpu_peak_mib"] for r in runs), default=0)
+        xid_vals = sorted({str(r["xid_check"]) for r in runs})
+        lines += [
+            f"- Display GPU compute was observed in {display_count}/{len(runs)} runs. "
+            f"Peak sampled foreign memory was {foreign_peak} MiB. {coverage} "
+            f"Xid change: `{', '.join(xid_vals)}`.",
+        ]
+        if throughput["details"]["limiter_and_e2e_recorded"]:
+            lines.append(
+                "- GPU activity was sampled during the separate profile. "
+                "The limiter labels identify the measured dominant software stages."
+            )
+        else:
+            lines.append(
+                "- The ablation measures VAD and word-timestamp effects. The saved profile "
+                "lacks the GPU activity samples needed to resolve the GPU-side limiter."
+            )
 
     if cpu and cpu.get("models"):
         lines += [
@@ -2417,21 +2943,73 @@ def render_markdown(rep: dict[str, Any]) -> str:
         "",
         "## Provenance, licensing & known limitations",
         "",
-        "- **LibriSpeech `test-other` (`openslr/librispeech_asr`):** CC BY 4.0 "
-        "(Panayotov et al., ICASSP 2015, OpenSLR SLR12).",
-        "- **Earnings-21 (`distil-whisper/earnings21` / `revdotcom/speech-datasets`):** "
-        "CC BY-SA 4.0 (Del Rio et al., Interspeech 2021). Only aggregate metrics and short "
-        "hypothesis diagnostics (no reference transcript text) are committed here.",
+        "- LibriSpeech `test-other` is from Panayotov et al. (ICASSP 2015), "
+        "CC BY 4.0. [OpenSLR SLR12](https://www.openslr.org/12)",
+        "- Earnings-21 is from Del Rio et al. (Interspeech 2021), CC BY-SA 4.0, "
+        "from the [Distil-Whisper Parquet mirror](https://huggingface.co/datasets/"
+        "distil-whisper/earnings21). The report contains aggregate call and window metrics. "
+        "[Rev.ai dataset](https://github.com/revdotcom/speech-datasets/tree/main/earnings21)",
         "- **Model weights:** `Systran/faster-whisper-small` and "
         "`mobiuslabsgmbh/faster-whisper-large-v3-turbo` (MIT, CTranslate2 conversion of "
         "`openai/whisper-large-v3-turbo`), plus `openai/whisper-large-v3-turbo` "
         "`normalizer.json` (MIT).",
-        "- **Limitations:** Datasets are held out from `#3`/`#17` configuration selection, not "
-        "guaranteed absent from Whisper v3's upstream weakly-supervised pretraining corpus. "
-        "Stratum B1 tests full-recording multi-window decode (stress test), whereas production "
-        "`media-index` invokes Whisper on overlapping 30 s windows (Stratum B2).",
+        "- Both datasets were held out from `#3` and `#17` configuration selection. "
+        "Whisper pretraining overlap is unknown. B1 stresses full-recording multi-window "
+        "decoding. B2 measures the overlapping 30 s windows used by `media-index` in production.",
     ]
     return "\n".join(lines) + "\n"
+
+
+def _read_benchmark(name: str, sha: str) -> dict[str, Any]:
+    try:
+        result = json.loads((RUNS / name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(result, dict) or result.get("dataset_sha256") != sha:
+        return {}
+    return result
+
+
+def _report_incomplete(
+    out: Path, issues: list[dict[str, Any]], *, sha: str | None = None
+) -> dict[str, Any]:
+    timestamp = datetime.now(UTC).isoformat()
+    result: dict[str, Any] = {
+        "reported_at_utc": timestamp,
+        "incomplete_runs": issues,
+        "gates": {"all_gates_pass": False, "decision": "KEEP_SMALL"},
+    }
+    lines = [
+        "# Held-out GPU ASR default evaluation (media-index #35)",
+        "",
+        f"Generated {timestamp}. The comparison is incomplete. Keep the `small` default.",
+        "",
+    ]
+    lines.extend(f"- `{issue['run']}` — {' | '.join(issue['problems'])}" for issue in issues)
+    if sha is not None:
+        vram = _read_benchmark("vram-check.json", sha)
+        cores = vram.get("coresident_3model")
+        peak = cores.get("peak_3model_process_vram_mib") if isinstance(cores, dict) else None
+        if isinstance(peak, int) and peak > 0:
+            result["observed_coresident_peak_mib"] = peak
+            lines += [
+                "",
+                f"The saved co-resident run for this manifest peaked at {peak:,} MiB. "
+                f"The registered cap is {CORESIDENT_PEAK_LIMIT_MIB:,} MiB.",
+            ]
+        abba = _read_benchmark("abba-rtf.json", sha)
+        if _abba_complete(abba.get("runs")):
+            rtf = _abba_rtf_summary(abba["runs"])
+            result["observed_abba_rtf"] = rtf
+            lines += [
+                "",
+                f"The saved ABBA medians were {rtf['small_median_rtf']:.5f} for small and "
+                f"{rtf['turbo_median_rtf']:.5f} for turbo. The timing gate is unverified.",
+            ]
+    _write_json_atomic(out.with_suffix(".json"), result)
+    out.with_suffix(".md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines))
+    return result
 
 
 def report(
@@ -2439,14 +3017,43 @@ def report(
     *,
     normalizer: Callable[[str], list[str]] | None = None,
 ) -> dict[str, Any]:
+    """Score artifacts, replacing an obsolete verdict if an input is unusable."""
+    try:
+        return _report(out, normalizer=normalizer)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        try:
+            sha = dataset_sha256()
+        except OSError:
+            sha = None
+        return _report_incomplete(
+            out,
+            [{"run": "evidence", "problems": ["measurement data could not be validated"]}],
+            sha=sha,
+        )
+
+
+def _report(
+    out: Path,
+    *,
+    normalizer: Callable[[str], list[str]] | None = None,
+) -> dict[str, Any]:
     """Validate all completed runs, compute metrics & paired CIs, evaluate gates, write report."""
-    data = load_dataset()
-    sha = dataset_sha256()
-    norm = normalizer or load_whisper_normalizer()
+    try:
+        data = load_dataset()
+        sha = dataset_sha256()
+        norm = normalizer or load_whisper_normalizer()
+        stratum_ids = {s: _stratum_ids(data, s) for s in STRATA}
+        problems = _dataset_problems(data)
+        audio_bytes_bound = _audio_integrity(data)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        return _report_incomplete(
+            out, [{"run": "manifest", "problems": ["manifest or cached input validation failed"]}]
+        )
+    if problems:
+        return _report_incomplete(out, [{"run": "manifest", "problems": problems}], sha=sha)
 
     incomplete: list[dict[str, Any]] = []
     loaded: dict[tuple[str, str, int], tuple[list[dict[str, Any]], dict[str, Any]]] = {}
-    stratum_ids = {s: _stratum_ids(data, s) for s in STRATA}
 
     for stratum in STRATA:
         for model in MODELS:
@@ -2459,27 +3066,65 @@ def report(
                     incomplete.append(
                         {
                             "run": name,
-                            "problems": ["interrupted" if partial.exists() else "not run"],
+                            "problems": ["partial output only" if partial.exists() else "not run"],
                         }
                     )
                     continue
-                rows = _load_rows(path)
-                meta = (
-                    json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
-                )
-                expected = {
-                    "model": model,
-                    "stratum": stratum,
-                    "seed": seed,
-                    "dataset_sha256": sha,
-                }
-                if probs := run_problems(rows, stratum_ids[stratum], meta, expected):
+                try:
+                    rows = _load_rows(path)
+                    meta = (
+                        json.loads(meta_path.read_text(encoding="utf-8"))
+                        if meta_path.exists()
+                        else {}
+                    )
+                    expected = {
+                        "model": model,
+                        "stratum": stratum,
+                        "seed": seed,
+                        "dataset_sha256": sha,
+                        "transcribe_kwargs_seen": [PRODUCTION_DECODE_KWARGS],
+                    }
+                    probs = run_problems(rows, stratum_ids[stratum], meta, expected)
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    probs = ["run or metadata could not be read"]
+                if probs:
                     incomplete.append({"run": name, "problems": probs})
                     continue
                 loaded[(model, stratum, seed)] = (rows, meta)
 
     if incomplete:
-        raise SystemExit(f"Incomplete runs prevent final report: {incomplete}")
+        return _report_incomplete(out, incomplete, sha=sha)
+
+    metas = [meta for _, meta in loaded.values()]
+    for field in ("ctranslate2", "faster_whisper"):
+        signatures = {json.dumps(meta.get(field), sort_keys=True) for meta in metas}
+        if len(signatures) != 1 or "null" in signatures:
+            incomplete.append({"run": "all strata", "problems": [f"mixed or missing {field}"]})
+    decode_fingerprints = {
+        (meta.get("decode_source_sha256"), meta.get("pcm_decode_sha256")) for meta in metas
+    }
+    if len(decode_fingerprints) != 1 or (
+        decode_fingerprints == {(None, None)}
+        and (
+            len({meta.get("git_sha") for meta in metas}) != 1
+            or any(meta.get("git_dirty") is not False for meta in metas)
+        )
+    ):
+        incomplete.append({"run": "all strata", "problems": ["mixed production decode sources"]})
+    decode_source, pcm_decode = next(iter(decode_fingerprints))
+    snapshots = {}
+    for model in MODELS:
+        snapshots_for_model = {
+            meta.get("model_snapshot")
+            for (run_model, _, _), (_, meta) in loaded.items()
+            if run_model == model
+        }
+        if len(snapshots_for_model) != 1 or not all(snapshots_for_model):
+            incomplete.append({"run": model, "problems": ["mixed or missing model snapshots"]})
+        else:
+            snapshots[model] = snapshots_for_model.pop()
+    if incomplete:
+        return _report_incomplete(out, incomplete, sha=sha)
 
     # Score Stratum A.
     a_models: dict[str, Any] = {}
@@ -2652,8 +3297,38 @@ def report(
         }
 
     def _opt_json(filename: str) -> dict[str, Any]:
-        p = RUNS / filename
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+        result = _read_benchmark(filename, sha)
+        if not result:
+            return {}
+        expected_identity = {
+            "model_snapshots": snapshots,
+            "decode_source_sha256": decode_source,
+            "pcm_decode_sha256": pcm_decode,
+            "faster_whisper": metas[0]["faster_whisper"],
+            "ctranslate2": metas[0]["ctranslate2"],
+        }
+        if any(
+            result.get(field) is not None and result[field] != expected
+            for field, expected in expected_identity.items()
+        ):
+            print(f"Ignoring {filename}: evaluation identity differs", file=sys.stderr)
+            return {}
+        if filename == "vram-check.json":
+            for model, measurement in result.get("in_process_delta", {}).items():
+                if measurement.get("model_snapshot") != snapshots.get(model):
+                    print(f"Ignoring {filename}: model snapshot differs", file=sys.stderr)
+                    return {}
+        result["identity_verified"] = bool(decode_source and pcm_decode) and all(
+            result.get(field) == expected for field, expected in expected_identity.items()
+        )
+        if (
+            filename == "vram-check.json"
+            and (cores := result.get("coresident_3model"))
+            and not cores.get("asr_only_unload")
+            and "asr_reclaimed_mib" in cores
+        ):
+            cores["combined_unload_and_cache_flush_drop_mib"] = cores.pop("asr_reclaimed_mib")
+        return result
 
     rep: dict[str, Any] = {
         "reported_at_utc": datetime.now(UTC).isoformat(),
@@ -2670,6 +3345,19 @@ def report(
             "stratum_b2_probes": len(data["stratum_b2_probes"]),
         },
         "incomplete_runs": incomplete,
+        "input_integrity": {
+            "audio_bytes_bound": audio_bytes_bound,
+            "decode_fingerprint_present": bool(decode_source and pcm_decode),
+        },
+        "stratum_run_identity": {
+            "model_snapshots": snapshots,
+            "decode_source_sha256": decode_source,
+            "pcm_decode_sha256": pcm_decode,
+            "faster_whisper": metas[0]["faster_whisper"],
+            "ctranslate2": metas[0]["ctranslate2"],
+            "transcribe_kwargs": metas[0]["transcribe_kwargs_seen"],
+            "git_commits": sorted({meta["git_sha"] for meta in metas}),
+        },
         "stratum_a": {
             "models": a_models,
             "delta_wer_speaker_ci": paired_cluster_bootstrap_wer(spk_clusters, seed=SEED),
@@ -2683,7 +3371,7 @@ def report(
         },
         "stratum_b2": {"models": b2_models},
         "vram_check": _opt_json("vram-check.json"),
-        "abba_rtf": _opt_json("abba-rtf.json"),
+        "abba_rtf": _public_abba(_opt_json("abba-rtf.json")),
         "cpu_sanity": _opt_json("cpu-sanity.json"),
     }
     rep["gates"] = _evaluate_gates(rep)
@@ -2743,7 +3431,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.cmd == "cpu-sanity":
         run_cpu_sanity()
     elif args.cmd == "report":
-        report(args.out)
+        return int(bool(report(args.out)["incomplete_runs"]))
     elif args.cmd == "_vram-single":
         print(json.dumps(_vram_single_worker(args.model)))
     elif args.cmd == "_vram-coresident":
