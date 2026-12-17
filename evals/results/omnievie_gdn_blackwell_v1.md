@@ -75,6 +75,46 @@ in both arms and records the effective settings in each result. This compares th
 validated IEEE FLA and causal-conv1d configuration against Torch. The
 correctness thresholds and production default remain in effect.
 
+The complete suite then passed with **9 passed, 1 expected failure, and
+zero skips** in 72.28 seconds. Both precision variables were unset before
+launching pytest so the run verified the selector's own default behavior.
+The existing FDA localization xfail remained in place, and the FP32,
+BF16, localization, and mixed-page VRAM checks all ran.
+
+## Partial ABBA results
+
+**Four of eight planned blocks finished cleanly.** The accepted set is
+blocks 0–3, with eight measured legs per arm and all 40 inputs completed
+in every leg. One block 1 attempt was excluded after its monitor found an
+unrelated CUDA context. Its replacement used the originally assigned order.
+Block 4 stopped after its first leg when a new desktop graphics context
+held 708 MiB. That leg is preserved and excluded from the table.
+
+Observed items per second are shown as median (minimum–maximum). The
+four-block sample is descriptive. It cannot support the preregistered
+eight-block timing decision.
+
+| Workload | Torch items/s | IEEE FLA items/s | Minimum mean-vector cosine |
+| --- | ---: | ---: | ---: |
+| Page | 1.372 (1.322–1.424) | 1.575 (1.262–1.726) | 0.997688 |
+| Photo | 28.370 (21.386–32.997) | 40.851 (30.152–42.893) | 0.999306 |
+| Text | 20.461 (19.771–20.937) | 31.016 (29.622–32.329) | 0.998976 |
+
+Allocator and process values are maxima in MiB across the eight accepted
+legs for each arm. The process peak is sampled every 200 ms, so it can
+miss brief allocations. The warmed allocator carries cached blocks from
+pages into the following photo and text workloads within a leg.
+
+| Workload | Torch allocated / reserved / process | IEEE FLA allocated / reserved / process |
+| --- | ---: | ---: |
+| Page | 10,863.6 / 11,250 / 11,966 | 10,333.8 / 10,608 / 11,322 |
+| Photo | 9,218.7 / 11,250 / 11,966 | 9,013.1 / 10,612 / 11,328 |
+| Text | 10,267.3 / 11,250 / 11,966 | 9,544.1 / 10,612 / 11,328 |
+
+Pages and text fell below the 0.999 mean-vector agreement floor in the
+accepted blocks. The complete eight-block comparison and the separately
+preregistered legacy Triton 3.6 replay are pending a GPU window.
+
 ## Reproduction
 
 Build a separate Python 3.12 environment with `UV_PROJECT_ENVIRONMENT`
@@ -120,8 +160,9 @@ serialized GPU window use a new run directory. Run only one block at a time.
 export HF_HUB_OFFLINE=1 USE_HUB_KERNELS=NO MEDIA_INDEX_GPU_TESTS=1
 export MEDIA_INDEX_OMNIEVIE_MODEL_PATH="$SNAPSHOT"
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 MKL_NUM_THREADS=4
+env -u FLA_TRIL_PRECISION -u TRITON_F32_DEFAULT \
+    python -m pytest -q -rxXs tests/test_omnievie_gpu.py --gdn-kernel fla
 export FLA_TRIL_PRECISION=ieee TRITON_F32_DEFAULT=ieee
-python -m pytest -q -rxXs tests/test_omnievie_gpu.py --gdn-kernel fla
 python evals/omnievie_gdn.py --dataset "$DATASET" --snapshot "$SNAPSHOT" \
     --run-dir "$RUN_DIR" --block 0
 # Repeat for the remaining blocks, 1 through 7.
