@@ -171,6 +171,16 @@ CONDITIONS: dict[str, ConditionSpec] = {
 }
 
 
+def _portable_path(path: Path | str) -> str:
+    """Replace the local home directory prefix with ``~`` so reports never leak local usernames."""
+    p = Path(path)
+    home = Path.home()
+    try:
+        return "~/" + str(p.relative_to(home))
+    except ValueError:
+        return str(p)
+
+
 def sha256_file(path: Path) -> str:
     """Return lowercase hex SHA-256 of ``path``."""
     h = hashlib.sha256()
@@ -906,7 +916,7 @@ def run_pages_condition(
     size_hist = Counter(f"{w}x{h}" for (w, h) in item_sizes)
     result: dict[str, Any] = {
         "condition": spec.name,
-        "dataset_path": str(dataset_path),
+        "dataset_path": _portable_path(dataset_path),
         "dataset_sha256": sha256_file(dataset_path),
         "subset_mode": spec.subset_mode,
         "chunk_size": CHUNK_SIZE,
@@ -1120,7 +1130,7 @@ def run_abba_throughput(
             "Shared-model in-process ABBA measures throughput and output parity only; "
             "VRAM peaks are measured in separate clean-process runs."
         ),
-        "dataset_path": str(dataset_path),
+        "dataset_path": _portable_path(dataset_path),
         "dataset_sha256": sha256_file(dataset_path),
         "runs_per_side": runs_per_side,
         "warmup_per_side": warmup_per_side,
@@ -1258,7 +1268,10 @@ def build_report(run_dir: Path) -> dict[str, Any]:
     for name in ("full-12g", "mixed-16g", "mixed-legacy-16k", "abba-mixed"):
         p = run_dir / name / "result.json"
         if p.is_file():
-            loaded[name] = json.loads(p.read_text(encoding="utf-8"))
+            entry = json.loads(p.read_text(encoding="utf-8"))
+            if "dataset_path" in entry:
+                entry["dataset_path"] = _portable_path(entry["dataset_path"])
+            loaded[name] = entry
     gates = evaluate_gates(
         loaded.get("full-12g"), loaded.get("mixed-16g"), loaded.get("abba-mixed")
     )

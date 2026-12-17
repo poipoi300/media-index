@@ -875,6 +875,44 @@ $P -I evals/omnievie_page_vram.py report --out evals/results/omnievie_page_vram_
 4. `abba-mixed` has `0` errors, no foreign compute GPU process during timed windows, and
    `vram_budgeted` executes `bs = 8` on the 64 Flickr30k photos.
 
+### Result (2026-12-16)
+
+Reports: [`results/omnievie_page_vram_v1.md`](results/omnievie_page_vram_v1.md),
+[`results/omnievie_page_vram_v1.json`](results/omnievie_page_vram_v1.json). All 16 pre-registered
+gate checks pass (`0` errors, `resumed_from = 0`, commit `06ffe76`).
+
+| Condition | Pages | `peak_vram_mib` | Token budget | Max batch | Peak allocated | Peak reserved | Peak NVML process | Pages/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `full-12g` | 2,470 | 12,288 | 3,200 | 1 | **9.69 GiB** (9,920 MiB) | **10.53 GiB** (10,784 MiB) | **11.16 GiB** (11,432 MiB) | 1.404 |
+| `mixed-16g` | 160 | 16,384 | 8,320 | 3 | 10.92 GiB (11,186 MiB) | 13.16 GiB (13,472 MiB) | 13.79 GiB (14,120 MiB) | 1.514 |
+| `mixed-legacy-16k` | 160 | 32,768 | 16,384 | 6 | 13.28 GiB (13,595 MiB) | 18.20 GiB (18,636 MiB) | 18.83 GiB (19,284 MiB) | 1.516 |
+
+- **Coexistence budget met with headroom.** Across all 2,470 mixed-size ViDoRe V3 pages in one
+  unbroken run, production default `OmniEVIE4BBackend()` (`peak_vram_mib = 12288`) peaks at
+  **9.69 GiB** allocated, **10.53 GiB** reserved, and **11.16 GiB** NVML process VRAM — `4.84 GiB`
+  below the `16 GiB` Spatial Renderer coexistence budget and `0.84 GiB` below its own declared
+  `12 GiB` backend budget. At `peak_vram_mib = 16384`, multi-page `bs = 2–3` batches stay at
+  `13.79 GiB` NVML process VRAM.
+- **Reconciling `#2` vs `mixed-legacy-16k`.** On the current codebase, uncapped `16,384`-token
+  batching (`bs = 4` on `1700×2200` / `1654×2339`, `bs = 6` on `1386×1970`) peaks at `13.28 GiB`
+  allocated (`torch.cuda.max_memory_allocated`), while PyTorch's caching allocator retains
+  incompatible multi-GiB activation blocks across shape transitions, driving `18.20 GiB` reserved
+  and `18.83 GiB` NVML process VRAM (well above `16 GiB`). The historical `#2` record of
+  `17.5 GiB` (`17,938 MiB`) allocated in `bakeoff_public_v1.json` is preserved untouched.
+- **No throughput regression & photo batching preserved.** In decoupled 6-run balanced ABBA on 32
+  mixed-size pages (`0` competing GPU processes), `vram_budgeted` (`1.774` pages/s, range
+  `1.662–1.785`) vs `legacy_16k` (`1.757` pages/s, range `1.715–1.771`) shows no measurable
+  difference (`1.010×`, exact permutation `p = 0.2403`). Stage timing on `full-12g` (`68.9%` GPU
+  forward, `26.9%` serial CPU ST-HAC pooling, `4.2%` PIL decode, `64.5%` mean GPU util) shows each
+  ~3,700-token page already saturates the forward kernels while CPU pooling runs per page. On 64
+  Flickr30k photos, `vram_budgeted` preserves identical `max_batch_size = 8` batching.
+- **Vector parity.** All 2,470 pages pass structural invariants (`0` errors) and agree closely
+  with the frozen `#2` page centroids (reconstructed 64D mean cosine mean `0.99885`, p01
+  `0.99703`, min `0.99435`; symmetric centroid self-MaxSim mean `0.98459`).
+- **Effect on `#10` backend decision:** prerequisite #2 (`#15`, peak indexing VRAM under `16 GiB`)
+  is now met; production default remains `Qwen/Qwen3-VL-Embedding-2B` until `#10` prerequisites
+  #1 (per-kind score calibration) and #3 (GPU yield leases and hybrid storage keys) are met.
+
 ## Extending for `media-index#2` (Full 4-Modality Bakeoff)
 
 `#2` plugs multi-vector and 4-modality encoders (`tencent/OmniEVIE-4B` in 64D
