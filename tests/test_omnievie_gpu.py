@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import gc
 import importlib.metadata as md
+import importlib.util
 import json
 import os
 import subprocess
@@ -28,14 +29,10 @@ import pytest
 if os.environ.get("MEDIA_INDEX_GPU_TESTS") != "1":
     pytest.skip("set MEDIA_INDEX_GPU_TESTS=1 to run real-weight GPU tests", allow_module_level=True)
 
-# flash-linear-attention on Triton < 3.7.1 is unsupported on SM 12.0; force the torch Gated
-# DeltaNet path before transformers resolves its kernels (production uses the same path).
-sys.modules.setdefault("fla", None)  # type: ignore[arg-type]
-
 torch = pytest.importorskip("torch")
-omnievie = pytest.importorskip("omnievie")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "evals"))
+from evals.gdn_kernels import GdnKernel, select_gdn_kernel, verify_gdn_launches  # noqa: E402
 from evals.omnievie_localization_eval import (  # noqa: E402
     DENMARK_QUERY,
     FDA_EXPECTED_GRID,
@@ -62,7 +59,7 @@ from media_index.omnievie_backend import OmniEVIE4BBackend  # noqa: E402
 if not torch.cuda.is_available():
     pytest.skip("CUDA unavailable", allow_module_level=True)
 
-MODEL_ID = "tencent/OmniEVIE-4B"
+MODEL_ID = os.environ.get("MEDIA_INDEX_OMNIEVIE_MODEL_PATH", "tencent/OmniEVIE-4B")
 IMAGENETTE = Path.home() / ".cache" / "media-index" / "evals" / "imagenette2-320" / "val"
 DEMO_DIR = Path(
     os.environ.get(
@@ -93,16 +90,28 @@ TEXTS = [
 ]
 
 
+@pytest.fixture(scope="module", autouse=True)
+def gdn_kernel(pytestconfig: pytest.Config) -> GdnKernel:
+    mode: GdnKernel = pytestconfig.getoption("--gdn-kernel")
+    if mode == "torch" and importlib.util.find_spec("omnievie") is None:
+        pytest.skip("omnievie is required for the live GPU tests")
+    select_gdn_kernel(mode)
+    return mode
+
+
 def _backend_with(model: Any, *, max_batch_size: int) -> OmniEVIE4BBackend:
+    from omnievie import QueryGate  # type: ignore[import-not-found]
+
     backend = OmniEVIE4BBackend(model_id=MODEL_ID, max_batch_size=max_batch_size)
     backend._model = model
-    backend._gate = omnievie.QueryGate.from_pretrained(MODEL_ID)
+    backend._gate = QueryGate.from_pretrained(MODEL_ID)
     backend._device_loaded = "gpu"
     return backend
 
 
 @pytest.fixture(scope="class")
 def fp32_model() -> Iterator[Any]:
+    from omnievie import OmniEVIE
     from omnievie.backbone import OmniEVIEBackbone  # type: ignore[import-not-found]
     from omnievie.processing import OmniEVIEProcessor  # type: ignore[import-not-found]
     from transformers.models.qwen3_5 import Qwen3_5Config  # type: ignore[import-not-found]
@@ -114,7 +123,7 @@ def fp32_model() -> Iterator[Any]:
     backbone.enable_bidirectional_attention()
     backbone.set_head_dim(64)
     backbone.cuda()
-    model = omnievie.OmniEVIE(backbone, OmniEVIEProcessor(MODEL_ID), "cuda")
+    model = OmniEVIE(backbone, OmniEVIEProcessor(MODEL_ID), "cuda")
     yield model
     # Move off CUDA before gc/empty_cache: pytest keeps yielded values in FixtureDef.cached_result
     # until teardown returns, so deleting locals alone leaves GPU blocks allocated.
@@ -155,7 +164,7 @@ class TestOmniEVIEFp32Batching:
     def test_padding_check_detects_leaking_pads_fp32(self, fp32_model: Any) -> None:
         """Negative control: with the attention mask dropped, pads reach the bidirectional
         full-attention layers and the same comparison must fail by orders of magnitude."""
-        from omnievie import prompts  # type: ignore[import-not-found]
+        from omnievie import prompts
 
         suffix = prompts.AUG_TOKEN * prompts.AUG_COUNT
         full = [t + suffix for t in TEXTS]
@@ -193,20 +202,29 @@ class TestOmniEVIEFp32Batching:
 
 
 @pytest.mark.skipif(not IMAGENETTE.is_dir(), reason="imagenette2-320 not cached")
-def test_bf16_batched_records_rank_like_batch_size_one() -> None:
+def test_bf16_batched_records_rank_like_batch_size_one(gdn_kernel: GdnKernel) -> None:
     """Production bf16 path: batched records must give the same retrieval results."""
     classes = sorted(d for d in IMAGENETTE.iterdir() if d.is_dir())
     paths = [p for d in classes for p in sorted(d.glob("*.JPEG"))[:3]]
+    assert len(paths) == 3 * len(IMAGENETTE_SYNSET_METADATA), paths
     images = [Image.open(p).convert("RGB") for p in paths]
     queries = [IMAGENETTE_SYNSET_METADATA[d.name][1] for d in classes]
     batched = OmniEVIE4BBackend(model_id=MODEL_ID, max_batch_size=8)
     try:
         model = batched._ensure_loaded("gpu")
         bs1 = _backend_with(model, max_batch_size=1)
+        text_b, _ = verify_gdn_launches(
+            gdn_kernel, lambda: batched.encode_texts_multi_vector(TEXTS)
+        )
+        photo_probe, _ = verify_gdn_launches(
+            gdn_kernel, lambda: batched.encode_images_multi_vector(images[:3])
+        )
+        assert len(text_b) == len(TEXTS) and len(photo_probe) == 3
         recs_b = batched.encode_images_multi_vector(images)
         recs_1 = bs1.encode_images_multi_vector(images)
-        text_b = batched.encode_texts_multi_vector(TEXTS)
         text_1 = bs1.encode_texts_multi_vector(TEXTS)
+        assert len(recs_b) == len(recs_1) == len(images)
+        assert len(text_b) == len(text_1) == len(TEXTS)
         encoded = [batched.encode_query_with_weights(q) for q in [*queries, *TEXTS]]
     finally:
         batched.unload_gpu()
@@ -249,6 +267,8 @@ def test_gated_index_ranks_like_official_three_stage_index() -> None:
 @pytest.fixture(scope="class")
 def bf16_localization_model() -> Iterator[tuple[Any, Any]]:
     """Shared bf16 OmniEVIE + QueryGate for localization checks; swap processor per token cap."""
+    import omnievie
+
     model: Any = None
     gate: Any = None
     try:
@@ -274,10 +294,10 @@ def _localize_with_cap(
     max_image_tokens: int,
 ) -> Any:
     """Run official ``OmniEVIE.localize_image`` with a fresh processor for ``max_image_tokens``."""
+    from omnievie.processing import OmniEVIEProcessor
+
     model, gate = model_and_gate
-    model.processor = omnievie.processing.OmniEVIEProcessor(
-        MODEL_ID, max_image_tokens=max_image_tokens
-    )
+    model.processor = OmniEVIEProcessor(MODEL_ID, max_image_tokens=max_image_tokens)
     encoded = model.encode_query(text=query_text, target="image")
     weights = gate.weights(encoded.vectors, encoded.vision_mask, encoded.aug_mask, encoded.has_text)
     with Image.open(image_path) as raw:
@@ -388,7 +408,7 @@ class TestOmniEVIELocalization:
         assert box_center_in(loc.top_box, dk_row_gt)
 
 
-def _run_isolated_page_vram_probe(peak_vram_mib: int) -> dict[str, Any]:
+def _run_isolated_page_vram_probe(peak_vram_mib: int, gdn_kernel: GdnKernel) -> dict[str, Any]:
     """Run a clean-process mixed-size page VRAM probe so prior fixtures cannot pollute memory."""
     gc.collect()
     torch.cuda.empty_cache()
@@ -396,10 +416,11 @@ def _run_isolated_page_vram_probe(peak_vram_mib: int) -> dict[str, Any]:
     code = f"""
 import gc, json, os, subprocess, sys
 sys.path.insert(0, {repo_root + "/src"!r})
-sys.modules["fla"] = None
+sys.path.insert(0, {repo_root!r})
 import numpy as np
 import torch
 from PIL import Image
+from evals.gdn_kernels import select_gdn_kernel
 from media_index.omnievie_backend import OmniEVIE4BBackend
 
 def proc_vram_mib():
@@ -431,6 +452,7 @@ photos = [
     for _ in range(8)
 ]
 
+select_gdn_kernel({gdn_kernel!r})
 backend = OmniEVIE4BBackend(model_id={MODEL_ID!r}, max_batch_size=8, peak_vram_mib={peak_vram_mib})
 model = backend._ensure_loaded("gpu")
 orig_doc_images = model.processor.document_images
@@ -497,9 +519,9 @@ print(json.dumps({{
     return json.loads(proc.stdout.strip().splitlines()[-1])  # type: ignore[no-any-return]
 
 
-def test_mixed_size_page_indexing_stays_within_vram_budget() -> None:
+def test_mixed_size_page_indexing_stays_within_vram_budget(gdn_kernel: GdnKernel) -> None:
     """Default 12 GiB and 16 GiB configs keep mixed-size pages under budget in clean processes."""
-    res_12g = _run_isolated_page_vram_probe(12288)
+    res_12g = _run_isolated_page_vram_probe(12288, gdn_kernel)
     assert res_12g["num_page_recs"] == 17
     assert res_12g["num_photo_recs"] == 8
     assert max(res_12g["seen_page_batches"]) == 1
@@ -510,7 +532,7 @@ def test_mixed_size_page_indexing_stays_within_vram_budget() -> None:
         assert res_12g["page_proc_mib"] < 12288, res_12g
     assert res_12g["max_mean_diff_vs_bs1"] < 1e-5, res_12g
 
-    res_16g = _run_isolated_page_vram_probe(16384)
+    res_16g = _run_isolated_page_vram_probe(16384, gdn_kernel)
     assert res_16g["num_page_recs"] == 17
     assert res_16g["seen_photo_batches"] == [8]
     assert max(res_16g["seen_page_batches"]) >= 2  # exercises bs=2 and bs=3 page batching

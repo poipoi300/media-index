@@ -1,0 +1,4130 @@
+{
+  "clean_blocks": 8,
+  "manifest": {
+    "snapshot": "5a23e3fef7af4c5938bb181eb5c6fbc7bf17e7b2",
+    "snapshot_sha256": "30ca3b98ccfd132fbac7565703470aeecd32bb32061a23891538f1b1d5d1b54b",
+    "dataset_sha256": "46b71b1f33dc0cacc64fd7f3c07ed35ae86078690746befa65e29bd8ef7b3b33",
+    "torch": "2.15.0+cu132",
+    "cuda": "13.2",
+    "gpu": "NVIDIA GeForce RTX 5090",
+    "packages": {
+      "transformers": "5.24.1",
+      "triton": "3.9.0",
+      "flash-linear-attention": "0.6.1",
+      "causal-conv1d": "1.7.0",
+      "flash-attn": "2.8.3.post2",
+      "omnievie": "1.0.0"
+    },
+    "precision": {
+      "FLA_TRIL_PRECISION": "ieee",
+      "TRITON_F32_DEFAULT": "ieee"
+    }
+  },
+  "workloads": {
+    "page": {
+      "throughput_ratio": 1.1393510772398792,
+      "p_value": 0.02857142857142857,
+      "min_block_ratio": 1.027148266602585,
+      "max_block_ratio": 1.2630713336857569,
+      "min_mean_vector_cosine": 0.9976875250048742,
+      "cosine_gate_passed": false,
+      "arms": {
+        "fla": {
+          "items_per_s_median": 1.6349034287406725,
+          "items_per_s_range": [
+            1.262363898341064,
+            1.7976224890347967
+          ],
+          "allocated_mib_max": 10333.7822265625,
+          "reserved_mib_max": 10608.0,
+          "process_mib_max": 11322,
+          "cpu_per_wall_median": 1.2018441891395883,
+          "gpu_util_mean_percent_median": 56.605000000000004,
+          "gpu_samples_min": 23
+        },
+        "torch": {
+          "items_per_s_median": 1.4093095118344638,
+          "items_per_s_range": [
+            1.2259434531763287,
+            1.5398712476503669
+          ],
+          "allocated_mib_max": 10863.62939453125,
+          "reserved_mib_max": 11250.0,
+          "process_mib_max": 11966,
+          "cpu_per_wall_median": 1.1694915355397688,
+          "gpu_util_mean_percent_median": 65.735,
+          "gpu_samples_min": 27
+        }
+      }
+    },
+    "image": {
+      "throughput_ratio": 1.2886698192589923,
+      "p_value": 0.02857142857142857,
+      "min_block_ratio": 0.816627472021948,
+      "max_block_ratio": 1.9181203057164007,
+      "min_mean_vector_cosine": 0.9993063127606827,
+      "cosine_gate_passed": true,
+      "arms": {
+        "fla": {
+          "items_per_s_median": 41.610784890976774,
+          "items_per_s_range": [
+            20.463280118448374,
+            46.276653489721916
+          ],
+          "allocated_mib_max": 9013.13427734375,
+          "reserved_mib_max": 10612.0,
+          "process_mib_max": 11328,
+          "cpu_per_wall_median": 1.620513180534326,
+          "gpu_util_mean_percent_median": 27.17,
+          "gpu_samples_min": 3
+        },
+        "torch": {
+          "items_per_s_median": 31.443237063418735,
+          "items_per_s_range": [
+            21.386296067898247,
+            36.51788633841287
+          ],
+          "allocated_mib_max": 9218.6611328125,
+          "reserved_mib_max": 11250.0,
+          "process_mib_max": 11966,
+          "cpu_per_wall_median": 1.4881079031968993,
+          "gpu_util_mean_percent_median": 42.25,
+          "gpu_samples_min": 4
+        }
+      }
+    },
+    "text": {
+      "throughput_ratio": 1.4952136334184571,
+      "p_value": 0.02857142857142857,
+      "min_block_ratio": 1.453082945331618,
+      "max_block_ratio": 1.5682680646426752,
+      "min_mean_vector_cosine": 0.9989761235151924,
+      "cosine_gate_passed": false,
+      "arms": {
+        "fla": {
+          "items_per_s_median": 32.088656844865454,
+          "items_per_s_range": [
+            29.62184928651104,
+            34.64290680556862
+          ],
+          "allocated_mib_max": 9544.07568359375,
+          "reserved_mib_max": 10612.0,
+          "process_mib_max": 11328,
+          "cpu_per_wall_median": 1.2389075541073198,
+          "gpu_util_mean_percent_median": 49.75,
+          "gpu_samples_min": 4
+        },
+        "torch": {
+          "items_per_s_median": 21.560819608231192,
+          "items_per_s_range": [
+            19.77140601876525,
+            23.211238086397397
+          ],
+          "allocated_mib_max": 10267.28271484375,
+          "reserved_mib_max": 11250.0,
+          "process_mib_max": 11966,
+          "cpu_per_wall_median": 1.1620610190441178,
+          "gpu_util_mean_percent_median": 60.0,
+          "gpu_samples_min": 5
+        }
+      }
+    }
+  },
+  "conditions": {
+    "driver": "620.85.02",
+    "precision": {
+      "FLA_TRIL_PRECISION": "ieee",
+      "TRITON_F32_DEFAULT": "ieee"
+    },
+    "arms": [
+      "torch",
+      "fla plus causal-conv1d"
+    ],
+    "seed": 20261216,
+    "balanced_blocks": 8,
+    "warmups_per_workload": 2,
+    "sample": {
+      "pages": 8,
+      "photos": 16,
+      "texts": 16
+    },
+    "primary": "page",
+    "batch_cap": 8,
+    "vram_budget_mib": 16384,
+    "min_aligned_cosine": 0.999,
+    "model_digest": "30ca3b98ccfd132fbac7565703470aeecd32bb32061a23891538f1b1d5d1b54b",
+    "public_sample_sha256": "d071581ef941dbd8f9b77aa5c9a9856d371ce08d3e24b5c857e4f7a3e6f18f9d"
+  },
+  "blocks": [
+    {
+      "block": 0,
+      "order": [
+        "torch",
+        "fla",
+        "fla",
+        "torch"
+      ],
+      "workloads": {
+        "page": [
+          {
+            "kernel": "torch",
+            "items": 8,
+            "seconds": 5.783691,
+            "cpu_seconds": 6.726209,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10863.6294,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 66.57,
+            "gpu_samples": 30,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 8,
+            "seconds": 5.126002,
+            "cpu_seconds": 6.115846,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 10608.0,
+            "allocator_allocated_mib": 10333.7822,
+            "allocator_reserved_mib": 10608.0,
+            "sampled_process_mib": 11322,
+            "gpu_util_mean_percent": 65.81,
+            "gpu_samples": 26,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 8,
+            "seconds": 4.819923,
+            "cpu_seconds": 5.776148,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 10608.0,
+            "allocator_allocated_mib": 10333.7822,
+            "allocator_reserved_mib": 10608.0,
+            "sampled_process_mib": 11322,
+            "gpu_util_mean_percent": 61.64,
+            "gpu_samples": 25,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 8,
+            "seconds": 5.708273,
+            "cpu_seconds": 6.676001,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10863.6294,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 68.24,
+            "gpu_samples": 29,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ],
+        "image": [
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.688069,
+            "cpu_seconds": 0.712476,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 9218.6611,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 49.8,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.37302,
+            "cpu_seconds": 0.599132,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9013.1343,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 25.33,
+            "gpu_samples": 3,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.375087,
+            "cpu_seconds": 0.609271,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9013.1343,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 26.67,
+            "gpu_samples": 3,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.748143,
+            "cpu_seconds": 1.068497,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 9218.6611,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 36.6,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ],
+        "text": [
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.781514,
+            "cpu_seconds": 0.893189,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10267.2827,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 65.2,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.494917,
+            "cpu_seconds": 0.612209,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9544.0757,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 47.5,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.519572,
+            "cpu_seconds": 0.652968,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9544.0757,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 49.75,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.809249,
+            "cpu_seconds": 0.923901,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10267.2827,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 59.2,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ]
+      }
+    },
+    {
+      "block": 1,
+      "order": [
+        "torch",
+        "fla",
+        "fla",
+        "torch"
+      ],
+      "workloads": {
+        "page": [
+          {
+            "kernel": "torch",
+            "items": 8,
+            "seconds": 6.024424,
+            "cpu_seconds": 7.097391,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10863.6294,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 63.81,
+            "gpu_samples": 31,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 8,
+            "seconds": 5.035545,
+            "cpu_seconds": 5.952282,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 10608.0,
+            "allocator_allocated_mib": 10333.7822,
+            "allocator_reserved_mib": 10608.0,
+            "sampled_process_mib": 11322,
+            "gpu_util_mean_percent": 55.88,
+            "gpu_samples": 26,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 8,
+            "seconds": 4.941571,
+            "cpu_seconds": 5.878074,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 10608.0,
+            "allocator_allocated_mib": 10333.7822,
+            "allocator_reserved_mib": 10608.0,
+            "sampled_process_mib": 11322,
+            "gpu_util_mean_percent": 64.44,
+            "gpu_samples": 25,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 8,
+            "seconds": 5.760085,
+            "cpu_seconds": 6.574526,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10863.6294,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 70.31,
+            "gpu_samples": 29,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ],
+        "image": [
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.679196,
+            "cpu_seconds": 0.982074,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 9218.6611,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 57.8,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.53065,
+            "cpu_seconds": 0.673485,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9013.1343,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 29.75,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.387961,
+            "cpu_seconds": 0.627209,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9013.1343,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 24.0,
+            "gpu_samples": 3,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.494523,
+            "cpu_seconds": 0.737541,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 9218.6611,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 41.75,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ],
+        "text": [
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.782409,
+            "cpu_seconds": 0.90784,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10267.2827,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 60.0,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.513643,
+            "cpu_seconds": 0.628958,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9544.0757,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 49.75,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.514811,
+            "cpu_seconds": 0.618261,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9544.0757,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 52.5,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.780568,
+            "cpu_seconds": 0.889189,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10267.2827,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 61.2,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ]
+      }
+    },
+    {
+      "block": 2,
+      "order": [
+        "fla",
+        "torch",
+        "torch",
+        "fla"
+      ],
+      "workloads": {
+        "page": [
+          {
+            "kernel": "fla",
+            "items": 8,
+            "seconds": 5.188983,
+            "cpu_seconds": 6.123844,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 10608.0,
+            "allocator_allocated_mib": 10333.7822,
+            "allocator_reserved_mib": 10608.0,
+            "sampled_process_mib": 11322,
+            "gpu_util_mean_percent": 62.48,
+            "gpu_samples": 27,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 8,
+            "seconds": 5.618848,
+            "cpu_seconds": 6.433884,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10863.6294,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 70.17,
+            "gpu_samples": 29,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 8,
+            "seconds": 5.874715,
+            "cpu_seconds": 6.805835,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10863.6294,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 67.7,
+            "gpu_samples": 30,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 8,
+            "seconds": 4.635292,
+            "cpu_seconds": 5.539471,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 10608.0,
+            "allocator_allocated_mib": 10333.7822,
+            "allocator_reserved_mib": 10608.0,
+            "sampled_process_mib": 11322,
+            "gpu_util_mean_percent": 65.92,
+            "gpu_samples": 24,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ],
+        "image": [
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.395448,
+            "cpu_seconds": 0.637149,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9013.1343,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 26.33,
+            "gpu_samples": 3,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.533483,
+            "cpu_seconds": 0.797075,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 9218.6611,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 63.25,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.484898,
+            "cpu_seconds": 0.719975,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 9218.6611,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 40.5,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.374954,
+            "cpu_seconds": 0.603836,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9013.1343,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 29.67,
+            "gpu_samples": 3,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ],
+        "text": [
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.514095,
+            "cpu_seconds": 0.633965,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9544.0757,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 70.5,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.772375,
+            "cpu_seconds": 0.892896,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10267.2827,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 61.0,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.764181,
+            "cpu_seconds": 0.873145,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10267.2827,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 61.0,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.51693,
+            "cpu_seconds": 0.634087,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9544.0757,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 59.75,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ]
+      }
+    },
+    {
+      "block": 3,
+      "order": [
+        "fla",
+        "torch",
+        "torch",
+        "fla"
+      ],
+      "workloads": {
+        "page": [
+          {
+            "kernel": "fla",
+            "items": 8,
+            "seconds": 5.163083,
+            "cpu_seconds": 6.316891,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 10608.0,
+            "allocator_allocated_mib": 10333.7822,
+            "allocator_reserved_mib": 10608.0,
+            "sampled_process_mib": 11322,
+            "gpu_util_mean_percent": 59.5,
+            "gpu_samples": 26,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 8,
+            "seconds": 6.05356,
+            "cpu_seconds": 7.021212,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10863.6294,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 64.03,
+            "gpu_samples": 31,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 8,
+            "seconds": 5.987254,
+            "cpu_seconds": 6.936683,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10863.6294,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 64.9,
+            "gpu_samples": 30,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 8,
+            "seconds": 6.337317,
+            "cpu_seconds": 7.082512,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 10608.0,
+            "allocator_allocated_mib": 10333.7822,
+            "allocator_reserved_mib": 10608.0,
+            "sampled_process_mib": 11322,
+            "gpu_util_mean_percent": 59.79,
+            "gpu_samples": 28,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ],
+        "image": [
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.436413,
+            "cpu_seconds": 0.703474,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9013.1343,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 29.0,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.534691,
+            "cpu_seconds": 0.800395,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 9218.6611,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 45.0,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.596655,
+            "cpu_seconds": 0.792278,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 9218.6611,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 38.25,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.437909,
+            "cpu_seconds": 0.702274,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9013.1343,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 32.0,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ],
+        "text": [
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.540142,
+            "cpu_seconds": 0.678849,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9544.0757,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 52.75,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.804029,
+            "cpu_seconds": 0.936019,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10267.2827,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 61.0,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.782715,
+            "cpu_seconds": 0.913322,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10267.2827,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 60.6,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.520202,
+            "cpu_seconds": 0.645478,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9544.0757,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 68.75,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ]
+      }
+    },
+    {
+      "block": 4,
+      "order": [
+        "fla",
+        "torch",
+        "torch",
+        "fla"
+      ],
+      "workloads": {
+        "page": [
+          {
+            "kernel": "fla",
+            "items": 8,
+            "seconds": 4.450323,
+            "cpu_seconds": 5.360137,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 10608.0,
+            "allocator_allocated_mib": 10333.7822,
+            "allocator_reserved_mib": 10608.0,
+            "sampled_process_mib": 11322,
+            "gpu_util_mean_percent": 57.0,
+            "gpu_samples": 23,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 8,
+            "seconds": 5.420351,
+            "cpu_seconds": 6.387594,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10863.6294,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 58.0,
+            "gpu_samples": 28,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 8,
+            "seconds": 5.389614,
+            "cpu_seconds": 6.347936,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10863.6294,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 71.18,
+            "gpu_samples": 28,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 8,
+            "seconds": 4.635959,
+            "cpu_seconds": 5.581522,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 10608.0,
+            "allocator_allocated_mib": 10333.7822,
+            "allocator_reserved_mib": 10608.0,
+            "sampled_process_mib": 11322,
+            "gpu_util_mean_percent": 56.04,
+            "gpu_samples": 24,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ],
+        "image": [
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.37443,
+            "cpu_seconds": 0.614835,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9013.1343,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 27.67,
+            "gpu_samples": 3,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.515711,
+            "cpu_seconds": 0.773648,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 9218.6611,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 37.75,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.44749,
+            "cpu_seconds": 0.67785,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 9218.6611,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 39.5,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.381816,
+            "cpu_seconds": 0.629902,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9013.1343,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 36.67,
+            "gpu_samples": 3,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ],
+        "text": [
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.468036,
+            "cpu_seconds": 0.574059,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9544.0757,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 63.5,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.698736,
+            "cpu_seconds": 0.820999,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10267.2827,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 57.8,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.6986,
+            "cpu_seconds": 0.815508,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10267.2827,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 59.8,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.475427,
+            "cpu_seconds": 0.58587,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9544.0757,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 49.5,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ]
+      }
+    },
+    {
+      "block": 5,
+      "order": [
+        "fla",
+        "torch",
+        "torch",
+        "fla"
+      ],
+      "workloads": {
+        "page": [
+          {
+            "kernel": "fla",
+            "items": 8,
+            "seconds": 4.615442,
+            "cpu_seconds": 5.537264,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 10608.0,
+            "allocator_allocated_mib": 10333.7822,
+            "allocator_reserved_mib": 10608.0,
+            "sampled_process_mib": 11322,
+            "gpu_util_mean_percent": 56.21,
+            "gpu_samples": 24,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 8,
+            "seconds": 5.467915,
+            "cpu_seconds": 6.445355,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10863.6294,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 60.11,
+            "gpu_samples": 28,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 8,
+            "seconds": 6.525586,
+            "cpu_seconds": 7.543596,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10863.6294,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 55.33,
+            "gpu_samples": 30,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 8,
+            "seconds": 4.845875,
+            "cpu_seconds": 5.887236,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 10608.0,
+            "allocator_allocated_mib": 10333.7822,
+            "allocator_reserved_mib": 10608.0,
+            "sampled_process_mib": 11322,
+            "gpu_util_mean_percent": 55.2,
+            "gpu_samples": 25,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ],
+        "image": [
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.378399,
+            "cpu_seconds": 0.630629,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9013.1343,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 22.33,
+            "gpu_samples": 3,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.441927,
+            "cpu_seconds": 0.663924,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 9218.6611,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 34.5,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.502176,
+            "cpu_seconds": 0.732668,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 9218.6611,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 42.75,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.345747,
+            "cpu_seconds": 0.564062,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9013.1343,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 42.67,
+            "gpu_samples": 3,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ],
+        "text": [
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.481816,
+            "cpu_seconds": 0.613233,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9544.0757,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 47.75,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.689321,
+            "cpu_seconds": 0.797473,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10267.2827,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 58.4,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.721234,
+            "cpu_seconds": 0.868203,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10267.2827,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 52.6,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.461855,
+            "cpu_seconds": 0.56844,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9544.0757,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 46.5,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ]
+      }
+    },
+    {
+      "block": 6,
+      "order": [
+        "torch",
+        "fla",
+        "fla",
+        "torch"
+      ],
+      "workloads": {
+        "page": [
+          {
+            "kernel": "torch",
+            "items": 8,
+            "seconds": 5.381208,
+            "cpu_seconds": 6.293066,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10863.6294,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 71.54,
+            "gpu_samples": 28,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 8,
+            "seconds": 4.996938,
+            "cpu_seconds": 6.026393,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 10608.0,
+            "allocator_allocated_mib": 10333.7822,
+            "allocator_reserved_mib": 10608.0,
+            "sampled_process_mib": 11322,
+            "gpu_util_mean_percent": 51.52,
+            "gpu_samples": 25,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 8,
+            "seconds": 5.762162,
+            "cpu_seconds": 7.19353,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 10608.0,
+            "allocator_allocated_mib": 10333.7822,
+            "allocator_reserved_mib": 10608.0,
+            "sampled_process_mib": 11322,
+            "gpu_util_mean_percent": 50.54,
+            "gpu_samples": 28,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 8,
+            "seconds": 5.645155,
+            "cpu_seconds": 6.726103,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10863.6294,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 50.55,
+            "gpu_samples": 29,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ],
+        "image": [
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.438141,
+            "cpu_seconds": 0.656416,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 9218.6611,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 54.5,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.383701,
+            "cpu_seconds": 0.628202,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9013.1343,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 23.0,
+            "gpu_samples": 3,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.781888,
+            "cpu_seconds": 1.169326,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9013.1343,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 22.8,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.456638,
+            "cpu_seconds": 0.684012,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 9218.6611,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 54.0,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ],
+        "text": [
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.708304,
+            "cpu_seconds": 0.836724,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10267.2827,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 51.8,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.475147,
+            "cpu_seconds": 0.596162,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9544.0757,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 45.0,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.486606,
+            "cpu_seconds": 0.620965,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9544.0757,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 46.0,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.696699,
+            "cpu_seconds": 0.810824,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10267.2827,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 60.0,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ]
+      }
+    },
+    {
+      "block": 7,
+      "order": [
+        "torch",
+        "fla",
+        "fla",
+        "torch"
+      ],
+      "workloads": {
+        "page": [
+          {
+            "kernel": "torch",
+            "items": 8,
+            "seconds": 5.19524,
+            "cpu_seconds": 6.083047,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10863.6294,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 70.41,
+            "gpu_samples": 27,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 8,
+            "seconds": 4.792527,
+            "cpu_seconds": 5.850752,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 10608.0,
+            "allocator_allocated_mib": 10333.7822,
+            "allocator_reserved_mib": 10608.0,
+            "sampled_process_mib": 11322,
+            "gpu_util_mean_percent": 49.68,
+            "gpu_samples": 25,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 8,
+            "seconds": 4.816964,
+            "cpu_seconds": 5.799783,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 10608.0,
+            "allocator_allocated_mib": 10333.7822,
+            "allocator_reserved_mib": 10608.0,
+            "sampled_process_mib": 11322,
+            "gpu_util_mean_percent": 55.92,
+            "gpu_samples": 25,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 8,
+            "seconds": 5.307072,
+            "cpu_seconds": 6.269331,
+            "batch_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10863.6294,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 48.3,
+            "gpu_samples": 27,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ],
+        "image": [
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.556676,
+            "cpu_seconds": 0.822141,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 9218.6611,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 32.0,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.388757,
+            "cpu_seconds": 0.645431,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9013.1343,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 22.33,
+            "gpu_samples": 3,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.385333,
+            "cpu_seconds": 0.65867,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9013.1343,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 31.67,
+            "gpu_samples": 3,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.487622,
+            "cpu_seconds": 0.689885,
+            "batch_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 9218.6611,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 52.5,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ],
+        "text": [
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.709287,
+            "cpu_seconds": 0.834857,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10267.2827,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 75.8,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.502375,
+            "cpu_seconds": 0.640225,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9544.0757,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 43.0,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "fla",
+            "items": 16,
+            "seconds": 0.471644,
+            "cpu_seconds": 0.586595,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 10612.0,
+            "allocator_allocated_mib": 9544.0757,
+            "allocator_reserved_mib": 10612.0,
+            "sampled_process_mib": 11328,
+            "gpu_util_mean_percent": 56.25,
+            "gpu_samples": 4,
+            "poller_backend": "libnvidia-ml.so.1"
+          },
+          {
+            "kernel": "torch",
+            "items": 16,
+            "seconds": 0.705344,
+            "cpu_seconds": 0.813166,
+            "batch_shapes": [
+              [
+                8,
+                295
+              ],
+              [
+                8,
+                824
+              ]
+            ],
+            "warm_reserved_mib": 11250.0,
+            "allocator_allocated_mib": 10267.2827,
+            "allocator_reserved_mib": 11250.0,
+            "sampled_process_mib": 11966,
+            "gpu_util_mean_percent": 59.4,
+            "gpu_samples": 5,
+            "poller_backend": "libnvidia-ml.so.1"
+          }
+        ]
+      }
+    }
+  ],
+  "admitted_preflights": [
+    {
+      "block": 0,
+      "free_mib": 30399,
+      "utilization_percent": 14
+    },
+    {
+      "block": 1,
+      "free_mib": 30410,
+      "utilization_percent": 6
+    },
+    {
+      "block": 2,
+      "free_mib": 30351,
+      "utilization_percent": 3
+    },
+    {
+      "block": 3,
+      "free_mib": 30340,
+      "utilization_percent": 8
+    },
+    {
+      "block": 4,
+      "free_mib": 30337,
+      "utilization_percent": 0
+    },
+    {
+      "block": 5,
+      "free_mib": 30365,
+      "utilization_percent": 0
+    },
+    {
+      "block": 6,
+      "free_mib": 30366,
+      "utilization_percent": 0
+    },
+    {
+      "block": 7,
+      "free_mib": 30365,
+      "utilization_percent": 0
+    }
+  ],
+  "excluded_measured_attempts": [
+    {
+      "block": 1,
+      "completed_legs": 4,
+      "reason": "unadmitted CUDA context"
+    },
+    {
+      "block": 4,
+      "completed_legs": 1,
+      "reason": "new 708 MiB desktop context during first-leg timing and next-leg preflight"
+    },
+    {
+      "block": 7,
+      "completed_legs": 4,
+      "reason": "unadmitted 518 MiB ffmpeg CUDA context during page timing"
+    }
+  ],
+  "accepted_baseline_only_contexts": [
+    {
+      "block": 1,
+      "context_peak_mib": [
+        9,
+        9
+      ]
+    }
+  ],
+  "legacy_control": {
+    "torch": "2.10.0+cu130",
+    "triton": "3.6.0",
+    "transformers": "5.17.0",
+    "flash-linear-attention": "0.6.1",
+    "flash-attn": "2.8.3",
+    "causal_convolution": "torch",
+    "batch_caps": [
+      1,
+      8
+    ],
+    "arms": {
+      "torch": {
+        "gdn_launches": [],
+        "peak_sampled_process_mib": 12902,
+        "workloads": {
+          "page": {
+            "items": 8,
+            "tokens": 29256,
+            "singleton_forward_shapes": [
+              [
+                1,
+                3664
+              ],
+              [
+                1,
+                3664
+              ],
+              [
+                1,
+                3664
+              ],
+              [
+                1,
+                3664
+              ],
+              [
+                1,
+                3664
+              ],
+              [
+                1,
+                3664
+              ],
+              [
+                1,
+                3664
+              ],
+              [
+                1,
+                3664
+              ]
+            ],
+            "batched_forward_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "min": -0.2013448029756546,
+            "p01": 0.22067779302597046,
+            "mean": 0.955131471157074,
+            "max_abs": 0.677734375
+          },
+          "image": {
+            "items": 16,
+            "tokens": 2880,
+            "singleton_forward_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "batched_forward_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "min": -0.008971690200269222,
+            "p01": 0.41625550389289856,
+            "mean": 0.9858715534210205,
+            "max_abs": 0.541015625
+          },
+          "text": {
+            "items": 16,
+            "tokens": 6122,
+            "singleton_forward_shapes": [
+              [
+                1,
+                128
+              ],
+              [
+                1,
+                211
+              ],
+              [
+                1,
+                225
+              ],
+              [
+                1,
+                242
+              ],
+              [
+                1,
+                244
+              ],
+              [
+                1,
+                271
+              ],
+              [
+                1,
+                291
+              ],
+              [
+                1,
+                296
+              ],
+              [
+                1,
+                308
+              ],
+              [
+                1,
+                389
+              ],
+              [
+                1,
+                428
+              ],
+              [
+                1,
+                437
+              ],
+              [
+                1,
+                541
+              ],
+              [
+                1,
+                545
+              ],
+              [
+                1,
+                741
+              ],
+              [
+                1,
+                825
+              ]
+            ],
+            "batched_forward_shapes": [
+              [
+                8,
+                296
+              ],
+              [
+                8,
+                825
+              ]
+            ],
+            "min": 0.5135424733161926,
+            "p01": 0.9862545132637024,
+            "mean": 0.9988969564437866,
+            "max_abs": 0.31884765625
+          }
+        }
+      },
+      "fla": {
+        "gdn_launches": [
+          "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+          "chunk_gated_delta_rule_fwd_kernel_inter_solve",
+          "chunk_gated_delta_rule_fwd_kernel_intra_sub_chunk"
+        ],
+        "peak_sampled_process_mib": 11504,
+        "workloads": {
+          "page": {
+            "items": 8,
+            "tokens": 29256,
+            "singleton_forward_shapes": [
+              [
+                1,
+                3664
+              ],
+              [
+                1,
+                3664
+              ],
+              [
+                1,
+                3664
+              ],
+              [
+                1,
+                3664
+              ],
+              [
+                1,
+                3664
+              ],
+              [
+                1,
+                3664
+              ],
+              [
+                1,
+                3664
+              ],
+              [
+                1,
+                3664
+              ]
+            ],
+            "batched_forward_shapes": [
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ],
+              [
+                2,
+                3664
+              ]
+            ],
+            "min": -0.20292238891124725,
+            "p01": 0.2124997228384018,
+            "mean": 0.9551475048065186,
+            "max_abs": 0.681640625
+          },
+          "image": {
+            "items": 16,
+            "tokens": 2880,
+            "singleton_forward_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "batched_forward_shapes": [
+              [
+                1,
+                167
+              ],
+              [
+                1,
+                183
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                1,
+                151
+              ],
+              [
+                4,
+                167
+              ],
+              [
+                1,
+                199
+              ],
+              [
+                6,
+                199
+              ],
+              [
+                1,
+                231
+              ]
+            ],
+            "min": -0.0018697886262089014,
+            "p01": 0.488506942987442,
+            "mean": 0.986271858215332,
+            "max_abs": 0.5283203125
+          },
+          "text": {
+            "items": 16,
+            "tokens": 6122,
+            "singleton_forward_shapes": [
+              [
+                1,
+                128
+              ],
+              [
+                1,
+                211
+              ],
+              [
+                1,
+                225
+              ],
+              [
+                1,
+                242
+              ],
+              [
+                1,
+                244
+              ],
+              [
+                1,
+                271
+              ],
+              [
+                1,
+                291
+              ],
+              [
+                1,
+                296
+              ],
+              [
+                1,
+                308
+              ],
+              [
+                1,
+                389
+              ],
+              [
+                1,
+                428
+              ],
+              [
+                1,
+                437
+              ],
+              [
+                1,
+                541
+              ],
+              [
+                1,
+                545
+              ],
+              [
+                1,
+                741
+              ],
+              [
+                1,
+                825
+              ]
+            ],
+            "batched_forward_shapes": [
+              [
+                8,
+                296
+              ],
+              [
+                8,
+                825
+              ]
+            ],
+            "min": 0.3523845672607422,
+            "p01": 0.9856786727905273,
+            "mean": 0.9982185363769531,
+            "max_abs": 0.4521484375
+          }
+        }
+      }
+    }
+  }
+}
