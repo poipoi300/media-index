@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -65,24 +66,34 @@ class GpuUtil:
         self._t.join()
 
 
+def workload_items(
+    dataset: dict[str, Any], *, counts: Mapping[str, int] = WORKLOADS
+) -> dict[str, list[dict[str, Any]]]:
+    from PIL import Image
+
+    sizes: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    for item in dataset["items"]:
+        if item["kind"] == "page":
+            with Image.open(item["path"]) as img:
+                sizes.setdefault(img.size, []).append(item)
+    # Uniform-geometry document pages: the most common page size in the corpus.
+    return {
+        "page": max(sizes.values(), key=len)[: counts["page"]],
+        "image": [item for item in dataset["items"] if item["kind"] == "image"][: counts["image"]],
+        "text": [item for item in dataset["items"] if item["kind"] == "text"][: counts["text"]],
+    }
+
+
 def load_workloads(dataset: dict[str, Any]) -> dict[str, list[Any]]:
     from PIL import Image
 
-    out: dict[str, list[Any]] = {}
-    pages = [it for it in dataset["items"] if it["kind"] == "page"]
-    sizes: dict[tuple[int, int], list[str]] = {}
-    for it in pages:
-        with Image.open(it["path"]) as img:
-            sizes.setdefault(img.size, []).append(it["path"])
-    # Uniform-geometry document pages: the most common page size in the corpus.
-    common = max(sizes.values(), key=len)[: WORKLOADS["page"]]
-    out["page"] = [Image.open(p).convert("RGB") for p in common]
-    photos = [it["path"] for it in dataset["items"] if it["kind"] == "image"][: WORKLOADS["image"]]
-    out["image"] = [Image.open(p).convert("RGB") for p in photos]
-    out["text"] = [it["text"] for it in dataset["items"] if it["kind"] == "text"][
-        : WORKLOADS["text"]
-    ]
-    return out
+    return {
+        kind: [
+            item["text"] if kind == "text" else Image.open(item["path"]).convert("RGB")
+            for item in items
+        ]
+        for kind, items in workload_items(dataset).items()
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -97,8 +108,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.gdn_kernel == "torch":
         sys.modules["fla"] = None  # type: ignore[assignment]
 
-    import scipy.stats as st
-    import torch
+    import scipy.stats as st  # type: ignore[import-untyped]
+    import torch  # type: ignore[import-not-found]
 
     from media_index.omnievie_backend import OmniEVIE4BBackend
 
