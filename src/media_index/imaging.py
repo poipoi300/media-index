@@ -14,6 +14,12 @@ from typing import IO
 
 from PIL import Image, ImageFile, JpegImagePlugin
 
+#: Pillow formats the helpers decode, tried in this order: those of ``store.IMAGE_EXTENSIONS``,
+#: listed here because ``store`` imports this module through ``documents``; a test keeps the two
+#: in step. Multi-picture JPEGs open through the JPEG plugin and report MPO. Pillow picks a
+#: decoder by content, not by file name, so any other decoder (EPS runs Ghostscript) would only
+#: widen what a file's bytes can reach.
+DECODE_FORMATS = ("PNG", "JPEG", "WEBP", "BMP", "GIF", "TIFF", "AVIF")
 #: Most pixels decoded at once: Pillow 13's default decompression-bomb error threshold, about
 #: 179 MP or 716 MiB at Pillow's 4 bytes a pixel. Larger JPEGs decode at half scale.
 MAX_DECODE_PIXELS = 2 * (1024 * 1024 * 1024 // 4 // 3)
@@ -60,8 +66,9 @@ def image_size(raw: bytes) -> tuple[int, int]:
 
 
 def open_image(source: bytes | IO[bytes]) -> ImageFile.ImageFile:
-    """Open an image to decode at full scale, under Pillow's decompression-bomb checks."""
-    return Image.open(io.BytesIO(source) if isinstance(source, bytes) else source)
+    """Open an image in ``DECODE_FORMATS`` to decode at full scale, under Pillow's bomb checks."""
+    fp = io.BytesIO(source) if isinstance(source, bytes) else source
+    return Image.open(fp, formats=DECODE_FORMATS)
 
 
 def open_image_for_embedding(raw: bytes) -> ImageFile.ImageFile:
@@ -88,7 +95,7 @@ def open_image_for_embedding(raw: bytes) -> ImageFile.ImageFile:
 
 def _open_allowing_large_jpeg(raw: bytes) -> ImageFile.ImageFile:
     try:
-        return Image.open(io.BytesIO(raw))
+        return Image.open(io.BytesIO(raw), formats=DECODE_FORMATS)
     except Image.DecompressionBombError:
         if not raw.startswith(b"\xff\xd8\xff"):
             raise

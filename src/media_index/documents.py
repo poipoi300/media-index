@@ -342,9 +342,7 @@ def extract_rtf_text(raw_rtf: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
-_TESSERACT_NATIVE_FORMATS: frozenset[str] = frozenset(
-    {"PNG", "JPEG", "WEBP", "BMP", "TIFF", "PPM", "PGM", "PBM"}
-)
+_TESSERACT_NATIVE_FORMATS: frozenset[str] = frozenset({"PNG", "JPEG", "WEBP", "BMP", "TIFF"})
 # Exclude alpha-bearing modes (RGBA/LA) and tRNS transparency so Leptonica does not composite
 # transparent pixels onto white differently from Pillow's ``convert("RGB")`` path.
 _TESSERACT_PASSTHROUGH_MODES: frozenset[str] = frozenset({"RGB", "L", "1", "P"})
