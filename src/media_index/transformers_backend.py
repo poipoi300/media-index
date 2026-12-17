@@ -5,7 +5,6 @@ from __future__ import annotations
 import gc
 import importlib
 import importlib.util
-import io
 import json
 import math
 import os
@@ -22,6 +21,7 @@ from typing import Any, Literal
 import numpy as np
 from PIL import Image, ImageOps
 
+from media_index.imaging import open_image_for_embedding
 from media_index.protocol import (
     VALID_POOLS,
     DeviceUsed,
@@ -1296,7 +1296,7 @@ class TransformersLayoutBackend:
         """Decode image bytes into an EXIF-oriented RGB image, flattening transparency."""
         recipe = self._vision_preprocess
         background = recipe.fill if recipe is not None else NEUTRAL_FILL
-        with Image.open(io.BytesIO(raw_bytes)) as img:
+        with open_image_for_embedding(raw_bytes) as img:
             oriented = ImageOps.exif_transpose(img)
             return composite_to_rgb(oriented, background)
 

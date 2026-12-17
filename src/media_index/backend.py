@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import os
 import stat
 from collections.abc import Mapping, Sequence
@@ -13,6 +12,7 @@ from typing import Literal, Protocol
 import numpy as np
 from PIL import Image
 
+from media_index.imaging import open_image_for_embedding
 from media_index.protocol import DeviceUsed, PoolMode, make_layout_space_id
 from media_index.transformers_backend import (
     DEFAULT_LAYOUT_MODEL_ID,
@@ -173,7 +173,7 @@ class StubImageBackend:
         self._gpu_resident = False
 
     def _embed_single_bytes(self, raw_bytes: bytes, pool: PoolMode) -> np.ndarray:
-        with Image.open(io.BytesIO(raw_bytes)) as img:
+        with open_image_for_embedding(raw_bytes) as img:
             rgb = img.convert("RGB").resize((8, 8), Image.Resampling.BILINEAR)
             arr = np.asarray(rgb, dtype=np.float32) / 255.0
 

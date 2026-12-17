@@ -76,7 +76,15 @@ line-length = 100
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"PIL.Image.open".msg = "Use media_index.imaging (image_size, open_image or open_image_for_embedding), which applies the decode policy for the user's files."
+
+[tool.ruff.lint.per-file-ignores]
+"src/media_index/imaging.py" = ["TID251"]
+"tests/**" = ["TID251"]
+"evals/**" = ["TID251"]
 
 [tool.mypy]
 python_version = "3.12"

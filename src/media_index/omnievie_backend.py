@@ -15,7 +15,6 @@ prompts, ST-HAC pooling and query gate, but batches forward passes:
 
 from __future__ import annotations
 
-import io
 import itertools
 import threading
 from collections.abc import Mapping, Sequence
@@ -26,6 +25,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from media_index.imaging import open_image_for_embedding
 from media_index.multimodal_backends import QueryTarget, check_rtx5090_runtime
 from media_index.multivector import (
     DEFAULT_MV_DIM,
@@ -464,7 +464,7 @@ class OmniEVIE4BBackend:
         decoded: list[tuple[str, Image.Image]] = []
         for key, raw in items:
             try:
-                with Image.open(io.BytesIO(raw)) as img:
+                with open_image_for_embedding(raw) as img:
                     decoded.append((key, composite_to_rgb(img)))
             except Exception as exc:
                 errors[key] = str(exc)

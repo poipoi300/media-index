@@ -6,7 +6,6 @@ import asyncio
 import errno
 import hashlib
 import inspect
-import io
 import json
 import logging
 import math
@@ -55,6 +54,7 @@ from media_index.documents import (
     extract_image_ocr_unit,
 )
 from media_index.gpu_manager import GpuResourceManager
+from media_index.imaging import image_size, open_image, open_image_for_embedding
 from media_index.manifold import (
     MAX_DENSE_GPU,
     align_modality_vectors,
@@ -160,7 +160,7 @@ def _decode_rgb(raw: bytes) -> Image.Image | None:
     Transparency is composited over ``NEUTRAL_FILL``, the default layout background.
     """
     try:
-        with Image.open(io.BytesIO(raw)) as img:
+        with open_image_for_embedding(raw) as img:
             return composite_to_rgb(img)
     except (OSError, ValueError, Image.DecompressionBombError):
         return None
@@ -191,7 +191,7 @@ def _probe_image_transparency(
         if st.st_size != expected_size or st.st_mtime_ns != expected_mtime_ns:
             return "skip"
         try:
-            with os.fdopen(fd, "rb", closefd=False) as fh, Image.open(fh) as img:
+            with os.fdopen(fd, "rb", closefd=False) as fh, open_image(fh) as img:
                 return "refresh" if has_visible_transparency(img) else "opaque"
         except Exception:
             return "refresh"
@@ -5075,11 +5075,8 @@ class MediaIndexer:
         width: int | None = None
         height: int | None = None
         if kind == "image":
-            try:
-                with Image.open(io.BytesIO(raw_bytes)) as img:
-                    width, height = img.size
-            except Exception:
-                pass
+            with suppress(Exception):
+                width, height = image_size(raw_bytes)
 
         def _validate_snapshot() -> bool:
             if root_fd is not None:

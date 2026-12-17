@@ -19,6 +19,8 @@ from xml.etree import ElementTree as ET
 import numpy as np
 from PIL import Image
 
+from media_index.imaging import open_image
+
 logger = logging.getLogger(__name__)
 
 PDF_EXTENSIONS: frozenset[str] = frozenset({".pdf"})
@@ -384,7 +386,7 @@ def _inspect_image_for_ocr(
 ) -> tuple[bool, int, int, bool]:
     """Inspect an image once, returning ``(should_ocr, width, height, raw_passthrough_safe)``."""
     try:
-        with Image.open(io.BytesIO(image_bytes)) as img:
+        with open_image(image_bytes) as img:
             width, height = img.size
             if width < min_side or height < min_side:
                 return False, width, height, False
@@ -563,7 +565,7 @@ def _encode_image_to_bmp(img: Image.Image) -> bytes:
 def _encode_uncompressed_bmp(image_bytes: bytes) -> tuple[bytes, int, int] | None:
     """Transcode exotic, alpha-bearing, or EXIF-rotated images to uncompressed RGB BMP."""
     try:
-        with Image.open(io.BytesIO(image_bytes)) as img:
+        with open_image(image_bytes) as img:
             width, height = img.size
             return _encode_image_to_bmp(img), width, height
     except Exception:
@@ -608,7 +610,7 @@ def run_tesseract_ocr(
         width, height, raw_safe = _preinspected
     else:
         try:
-            with Image.open(io.BytesIO(image_bytes)) as img:
+            with open_image(image_bytes) as img:
                 width, height = img.size
                 raw_safe = _is_raw_tesseract_passthrough(img)
                 if not raw_safe:
