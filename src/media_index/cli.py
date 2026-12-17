@@ -7,8 +7,10 @@ import asyncio
 import json
 import os
 import signal
+import sqlite3
 import sys
 from pathlib import Path
+from types import FrameType
 
 from media_index.audio import (
     DEFAULT_ASR_MODEL,
@@ -248,7 +250,7 @@ def _non_negative_int(value: str) -> int:
     return parsed
 
 
-def _add_backend_arguments(parser: argparse.ArgumentParser) -> None:
+def _add_embedding_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--backend",
         choices=("transformers", "stub"),
@@ -267,6 +269,10 @@ def _add_backend_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Override calibrated peak GPU VRAM budget in MiB for NVML self-admission",
     )
+
+
+def _add_backend_arguments(parser: argparse.ArgumentParser) -> None:
+    _add_embedding_arguments(parser)
     parser.add_argument(
         "--cpu-only",
         action="store_true",
@@ -302,6 +308,58 @@ def _add_backend_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _interrupt_enrichment(_signum: int, _frame: FrameType | None) -> None:
+    raise KeyboardInterrupt
+
+
+def _enrich_audio(args: argparse.Namespace) -> int:
+    from media_index.qwen3_omni import Qwen3OmniCaptioner, enrich_audio_store
+
+    try:
+        if not args.db.is_file():
+            raise ValueError(f"Index database not found: {args.db}. Run media-index index first.")
+        captioner = Qwen3OmniCaptioner(
+            python_executable=args.qwen3_omni_python
+            or os.environ.get("MEDIA_INDEX_QWEN3_OMNI_PYTHON")
+            or None,
+            model_id=args.qwen3_omni_model,
+            batch_size=args.qwen3_omni_batch_size,
+            startup_timeout_s=args.qwen3_omni_startup_timeout_s,
+            request_timeout_s=args.qwen3_omni_timeout_s,
+        )
+        captioner.preflight()
+        backend = create_backend(
+            _resolve_backend_kind(args.backend),
+            model_id=_resolve_model_id(args.model),
+            peak_vram_mib=_resolve_peak_vram_mib(args.peak_vram_mib),
+            allow_gpu=args.device != "cpu",
+            local_files_only=True,
+        )
+        store = MediaIndexStore(args.db)
+        try:
+            result = enrich_audio_store(
+                store,
+                backend,
+                captioner,
+                roots=args.roots,
+                excludes=args.exclude,
+                pool=args.pool,
+                embed_device=args.device,
+                max_files=args.max_files,
+            )
+        finally:
+            store.close()
+    except KeyboardInterrupt:
+        print("media-index: audio enrichment cancelled", file=sys.stderr)
+        return 130
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        print(f"media-index: {exc}", file=sys.stderr)
+        return 2
+
+    print(json.dumps(result, indent=2))
+    return 2 if result["errors"] or result["modified"] else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point for the ``media-index`` CLI."""
     parser = argparse.ArgumentParser(prog="media-index")
@@ -327,6 +385,44 @@ def main(argv: list[str] | None = None) -> int:
     idx_p.add_argument("--device", choices=("auto", "cpu", "gpu"), default="auto")
     _add_backend_arguments(idx_p)
 
+    enrich_p = sub.add_parser(
+        "enrich-audio", help="Add offline Qwen3-Omni sound descriptions to indexed audio windows"
+    )
+    enrich_p.add_argument("roots", nargs="+", help="Only enrich indexed media under these roots")
+    enrich_p.add_argument("--exclude", action="append", help="Subfolder path to exclude")
+    enrich_p.add_argument(
+        "--max-files", type=_non_negative_int, help="Limit candidate files verified and decoded"
+    )
+    enrich_p.add_argument("--pool", choices=("mean", "max"), default="mean")
+    enrich_p.add_argument(
+        "--device",
+        choices=("auto", "cpu", "gpu"),
+        default="cpu",
+        help="Device for re-embedding only (default: CPU). Qwen3-Omni always uses CUDA.",
+    )
+    enrich_p.add_argument("--qwen3-omni-python", type=Path, help="Isolated vLLM Python executable")
+    enrich_p.add_argument(
+        "--qwen3-omni-model",
+        default="cyankiwi/Qwen3-Omni-30B-A3B-Captioner-AWQ-4bit",
+        help="Existing local snapshot directory or already-cached model ID",
+    )
+    enrich_p.add_argument(
+        "--qwen3-omni-batch-size", type=int, default=8, help="Windows per batch (1-16, default: 8)"
+    )
+    enrich_p.add_argument(
+        "--qwen3-omni-startup-timeout-s",
+        type=float,
+        default=600,
+        help="Worker startup timeout in seconds (default: 600)",
+    )
+    enrich_p.add_argument(
+        "--qwen3-omni-timeout-s",
+        type=float,
+        default=300,
+        help="Caption batch timeout in seconds (default: 300)",
+    )
+    _add_embedding_arguments(enrich_p)
+
     add_p = sub.add_parser("add-root", help="Register a folder root via daemon")
     add_p.add_argument("root", help="Folder path to register")
     add_p.add_argument("--exclude", action="append", default=[])
@@ -351,6 +447,12 @@ def main(argv: list[str] | None = None) -> int:
     emb_p.add_argument("--device", choices=("auto", "cpu", "gpu"), default="auto")
 
     args = parser.parse_args(argv)
+    if args.command == "enrich-audio":
+        old_sigterm = signal.signal(signal.SIGTERM, _interrupt_enrichment)
+        try:
+            return _enrich_audio(args)
+        finally:
+            signal.signal(signal.SIGTERM, old_sigterm)
     if args.command in ("daemon", "index"):
         try:
             backend_kind = _resolve_backend_kind(args.backend)

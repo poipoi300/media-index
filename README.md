@@ -80,6 +80,40 @@ evicts cached ad-hoc/v2 image embeddings (recomputed on next request). The next 
 run for each layout checks those legacy images and re-embeds only the ones with transparent
 pixels, leaving opaque image vectors untouched.
 
+### Offline Qwen3-Omni sound descriptions
+
+Use `enrich-audio` after indexing a folder with ParaSpeechCLAP when you want a second
+sound-description pass. On Linux it uses the separate vLLM Python environment described in
+[evals/README.md](evals/README.md#gpu-environment-rtx-5090-sm-120) and requires 30.0 GiB (30,720 MiB) of
+driver-reported free VRAM before launch. Cache the
+`cyankiwi/Qwen3-Omni-30B-A3B-Captioner-AWQ-4bit` checkpoint and the original embedding model
+before running, or pass the captioner snapshot with `--qwen3-omni-model /path/to/local/snapshot`.
+On hosts with multiple GPUs, set `CUDA_VISIBLE_DEVICES` to the device's GPU UUID. The interpreter
+defaults to `~/.cache/media-index/venvs/vllm-audio/bin/python` and can be selected with
+`--qwen3-omni-python` or `MEDIA_INDEX_QWEN3_OMNI_PYTHON`.
+
+```sh
+# Use the same database and embedding model in both commands.
+media-index --db ./media.sqlite index ./clips --audio-captioner paraspeechclap
+media-index --db ./media.sqlite enrich-audio ./clips
+```
+
+The command uses cached model files, appends each description after the stored voice tags in
+the corresponding audio window, and re-embeds the updated documents on CPU by default after
+the vLLM process exits. Use `--max-files 1` for a one-file trial or `--device gpu` to request GPU
+re-embedding. Ctrl-C and SIGTERM stop the worker and clean up staged audio. Each invocation
+pins the local checkpoint for both captioning and incremental freshness. Put replacement local
+checkpoints in new snapshot directories. A normal indexing pass can regenerate the base audio
+documents and supersede enrichment. Changing a file's audio documents also
+invalidates vectors from its older audio pipeline in other layout spaces.
+
+The earlier Rule 2 retrieval lead of +0.115 MRR used MOSS reference captions generated with
+zeroed positional encodings. The corrected MOSS-4B held-out result uses a different split,
+so the corrected head-to-head retrieval gap remains unmeasured. The historical Qwen3-Omni
+combination also scored 0.600 on dense voice attributes versus 0.633 for ParaSpeechCLAP alone.
+Preserving the exact voice tags keeps them in the indexed text, while the combined embedding
+can still change dense voice-attribute retrieval. See the [sound-pass evaluation](evals/results/audio_sound_pass_v1.md).
+
 ## Verification
 
 ```sh
@@ -95,4 +129,7 @@ MEDIA_INDEX_RUN_LIVE_GPU_TESTS=1 PYTHONPATH=src python -m pytest tests/test_tran
 # bakeoff runs); see evals/README.md for the GPU environment
 MEDIA_INDEX_GPU_TESTS=1 HF_HUB_OFFLINE=1 PYTHONPATH=src python -m pytest -q \
   tests/test_omnievie_gpu.py tests/test_qwen3_vl_gpu.py tests/test_audio_captioner_gpu.py
+
+# Isolated Qwen3-Omni smoke test with a reserved GPU and locally cached weights.
+MEDIA_INDEX_QWEN3_OMNI_GPU_TESTS=1 uv run pytest -q -s tests/test_qwen3_omni.py -k live_rtx_5090
 ```
