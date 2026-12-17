@@ -60,7 +60,11 @@ from media_index.protocol import DeviceUsed  # noqa: E402
 PUBLIC = Path.home() / ".cache" / "media-index" / "evals" / "public"
 ROOT = Path.home() / ".cache" / "media-index" / "evals" / "audio-bakeoff-v1"
 RUNS = Path.home() / ".cache" / "media-index" / "evals" / "runs" / "audio-bakeoff-v1"
+# Retained for evals/audio_sound_pass.py's historical upstream parity diagnostic; MossCaptioner
+# uses the vendored media_index.vendor.moss_audio implementation instead.
 MOSS_SRC = Path.home() / ".cache" / "media-index" / "src" / "MOSS-Audio"
+MOSS_LOADER_VERSION = "vendored-moss-sinusoids-v1"
+_MOSS_CAPTIONERS = ("moss-4b", "moss-8b")
 SEED = 20261204
 PER_EMOTION = {"crema-d": 40, "ravdess": 24}
 CLOTHO_CLIPS = 300
@@ -311,27 +315,127 @@ class DeterministicCaptioner:
         return {"caption": self._cap.caption(wav, 16000, feats)}
 
 
+def verify_moss_sinusoidal_positions(model: Any) -> None:
+    """Assert that MOSS audio encoder positional embeddings are finite, nonzero, and analytical.
+
+    Guards against ``transformers >= 5.0`` meta-device loading leaving ``persistent=False``
+    ``inv_timescales`` buffers zeroed or uninitialized (NaN/garbage).
+    """
+    import math
+
+    import torch
+
+    encoder = getattr(model, "audio_encoder", None)
+    embed_positions = getattr(encoder, "embed_positions", None)
+    if embed_positions is None:
+        raise RuntimeError("MOSS model is missing audio_encoder.embed_positions")
+
+    param = next(encoder.parameters(), next(model.parameters(), None))
+    device = param.device if param is not None else torch.device("cpu")
+    if device.type == "meta":
+        raise RuntimeError("MOSS audio_encoder is still on the meta device")
+
+    buf = getattr(embed_positions, "_buffers", {}).get("inv_timescales")
+    if buf is not None:
+        if buf.device != device:
+            raise RuntimeError(
+                f"MOSS SinusoidsPositionEmbedding.inv_timescales on {buf.device}, expected {device}"
+            )
+        if buf.ndim != 1 or buf.numel() < 2:
+            raise RuntimeError(f"unexpected MOSS inv_timescales shape {tuple(buf.shape)}")
+        if not torch.isfinite(buf).all() or float(buf.detach().abs().max().item()) == 0.0:
+            raise RuntimeError(
+                "MOSS SinusoidsPositionEmbedding.inv_timescales is zero or non-finite"
+            )
+        n_ch = int(buf.shape[0])
+        expected_buf = torch.exp(
+            -(math.log(10000.0) / (n_ch - 1))
+            * torch.arange(n_ch, device=device, dtype=torch.float32)
+        )
+        buf_err = float((buf.detach().to(torch.float32) - expected_buf).abs().max().item())
+        buf_tol = 1e-5 if buf.dtype in (torch.float32, torch.float64) else 2e-2
+        if buf_err > buf_tol:
+            raise RuntimeError(
+                "MOSS SinusoidsPositionEmbedding.inv_timescales diverges from analytical "
+                f"sinusoids (max_err={buf_err:.3e})"
+            )
+
+    seq_len = 4
+    with torch.inference_mode():
+        pos = embed_positions(seq_len, device)
+    expected_dim = getattr(getattr(encoder, "config", None), "d_model", None)
+    if (
+        pos.ndim != 3
+        or pos.shape[0] != 1
+        or pos.shape[1] != seq_len
+        or pos.shape[2] < 4
+        or pos.shape[2] % 2 != 0
+        or (isinstance(expected_dim, int) and pos.shape[2] != expected_dim)
+    ):
+        raise RuntimeError(f"unexpected MOSS positional embedding shape {tuple(pos.shape)}")
+    if pos.device != device:
+        raise RuntimeError(f"MOSS positional embeddings on {pos.device}, expected {device}")
+    if not torch.isfinite(pos).all():
+        raise RuntimeError("MOSS positional embeddings contain NaN or Inf")
+    if float(pos.detach().abs().max().item()) == 0.0:
+        raise RuntimeError("MOSS positional embeddings are all zero")
+
+    half_dim = int(pos.shape[2]) // 2
+    log_inc = math.log(10000.0) / (half_dim - 1)
+    expected_inv = torch.exp(-log_inc * torch.arange(half_dim, device=device, dtype=torch.float32))
+    scaled_time = torch.arange(seq_len, device=device, dtype=torch.float32).unsqueeze(
+        1
+    ) * expected_inv.unsqueeze(0)
+    expected = torch.cat([torch.sin(scaled_time), torch.cos(scaled_time)], dim=1).unsqueeze(0)
+    max_err = float((pos.detach().to(torch.float32) - expected).abs().max().item())
+    tol = 1e-5 if pos.dtype in (torch.float32, torch.float64) else 2e-2
+    if max_err > tol:
+        raise RuntimeError(
+            f"MOSS positional embeddings diverge from analytical sinusoids (max_err={max_err:.3e})"
+        )
+
+
 class MossCaptioner:
-    def __init__(self, size: str) -> None:
+    def __init__(
+        self,
+        size: str,
+        *,
+        model_id: str | None = None,
+        device: str = "cuda:0",
+        dtype: Any | None = None,
+        local_files_only: bool = False,
+        max_new_tokens: int = 512,
+    ) -> None:
         self.name = f"moss-{size.lower()}"
-        self.model_id = f"OpenMOSS-Team/MOSS-Audio-{size}-Instruct"
+        self.model_id = model_id or f"OpenMOSS-Team/MOSS-Audio-{size}-Instruct"
+        self.device = device
+        self.dtype = dtype
+        self.local_files_only = local_files_only
+        self.max_new_tokens = max(1, int(max_new_tokens))
 
     def load(self) -> None:
         import torch
-        from huggingface_hub import snapshot_download
 
-        sys.path.insert(0, str(MOSS_SRC))
-        from src.modeling_moss_audio import MossAudioModel  # type: ignore[import-not-found]
-        from src.processing_moss_audio import (  # type: ignore[import-not-found]
+        from media_index.vendor.moss_audio import (
+            MelConfig,
+            MossAudioModel,
             MossAudioProcessor,
         )
 
-        root = snapshot_download(self.model_id)
+        target_dtype = torch.bfloat16 if self.dtype is None else self.dtype
         self.model = MossAudioModel.from_pretrained(
-            root, trust_remote_code=True, dtype=torch.bfloat16, device_map="cuda:0"
+            self.model_id,
+            trust_remote_code=False,
+            dtype=target_dtype,
+            device_map=self.device,
+            local_files_only=self.local_files_only,
         ).eval()
+        verify_moss_sinusoidal_positions(self.model)
         self.proc = MossAudioProcessor.from_pretrained(
-            root, trust_remote_code=True, enable_time_marker=True
+            self.model_id,
+            mel_config=MelConfig(mel_dtype=target_dtype),
+            enable_time_marker=True,
+            local_files_only=self.local_files_only,
         )
         if int(self.proc.config.mel_sr) != 16000:
             raise RuntimeError(f"unexpected MOSS sample rate {self.proc.config.mel_sr}")
@@ -344,12 +448,17 @@ class MossCaptioner:
         inp["audio_input_mask"] = inp["input_ids"] == self.proc.audio_token_id
         with torch.inference_mode():
             out = self.model.generate(
-                **inp, max_new_tokens=512, do_sample=False, num_beams=1, use_cache=True
+                **inp,
+                max_new_tokens=self.max_new_tokens,
+                do_sample=False,
+                num_beams=1,
+                use_cache=True,
             )
         new = out[0, inp["input_ids"].shape[1] :]
         return {
             "caption": self.proc.decode(new, skip_special_tokens=True).strip(),
             "new_tokens": int(new.shape[0]),
+            "loader": MOSS_LOADER_VERSION,
         }
 
 
@@ -389,63 +498,109 @@ def make_captioner(name: str) -> Any:
     raise ValueError(f"{name!r} runs elsewhere (qwen3-omni-captioner: audio_captioner_vllm.py)")
 
 
+def _read_caption_rows(name: str, path: Path) -> list[dict[str, Any]]:
+    """Read caption JSONL rows read-only and reject legacy pre-#40 MOSS caches."""
+    rows = [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    if name in _MOSS_CAPTIONERS and rows:
+        mismatched = sum(1 for row in rows if row.get("loader") != MOSS_LOADER_VERSION)
+        if mismatched:
+            stats_path = path.with_name(f"stats-{name}.json")
+            raise RuntimeError(
+                f"Refusing to reuse or append to {path}: {mismatched}/{len(rows)} cached rows "
+                f"do not match {MOSS_LOADER_VERSION!r} (likely pre-#40 zeroed-PE cache). "
+                f"Archive or move both {path} and {stats_path} before re-captioning."
+            )
+    return rows
+
+
+def _check_moss_stats_provenance(name: str, stats: dict[str, Any], path: Path) -> None:
+    """Refuse to blend legacy pre-#40 MOSS stats runs with fixed runs."""
+    runs = stats.get("runs", [])
+    if name not in _MOSS_CAPTIONERS or not runs:
+        return
+    mismatched = sum(1 for run in runs if run.get("loader") != MOSS_LOADER_VERSION)
+    if mismatched:
+        captions_path = path.with_name(f"captions-{name}.jsonl")
+        raise RuntimeError(
+            f"Refusing to reuse or append to {path}: {mismatched}/{len(runs)} cached runs "
+            f"do not match {MOSS_LOADER_VERSION!r} (likely pre-#40 zeroed-PE cache). "
+            f"Archive or move both {captions_path} and {path} before re-captioning."
+        )
+
+
 def caption_clips(name: str) -> None:
     import torch
 
     data = load_dataset()
     clips = data["attributes"] + data["clotho"]
-    sink = JsonlSink(RUNS / f"captions-{name}.jsonl")
-    todo = [c for c in clips if c["id"] not in sink.done]
+    captions_path = RUNS / f"captions-{name}.jsonl"
     stats_path = RUNS / f"stats-{name}.json"
-    stats = json.loads(stats_path.read_text()) if stats_path.exists() else {"runs": []}
-    if not todo:
-        print(f"[{name}] all {len(clips)} clips captioned")
-        return
-    cap = make_captioner(name)
-    t0 = time.perf_counter()
-    cap.load()
-    load_s = time.perf_counter() - t0
-    if torch.cuda.is_available():
-        torch.cuda.reset_peak_memory_stats()
-    run = {
-        "load_seconds": round(load_s, 2),
-        "clips": 0,
-        "audio_seconds": {},
-        "compute_seconds": {},
-        "errors": [],
-    }
-    last = time.monotonic()
-    for c in todo:
-        try:
-            wav = decode(c["path"])
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-            t = time.perf_counter()
-            row = cap.caption(wav)
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-            dt = time.perf_counter() - t
-        except Exception as exc:  # counted and reported, never silently dropped
-            run["errors"].append(f"{c['id']}: {type(exc).__name__}: {exc}")
-            continue
-        ds = c["dataset"]
-        run["audio_seconds"][ds] = run["audio_seconds"].get(ds, 0.0) + wav.size / 16000
-        run["compute_seconds"][ds] = run["compute_seconds"].get(ds, 0.0) + dt
-        run["clips"] += 1
-        sink.write({"id": c["id"], "seconds": round(dt, 4), **row})
-        if time.monotonic() - last > 60:
-            print(f"[{name}] {len(sink.done)}/{len(clips)}", flush=True)
-            last = time.monotonic()
-    run["peak_vram_mib"] = (
-        round(torch.cuda.max_memory_allocated() / 2**20, 1) if torch.cuda.is_available() else 0.0
+    # Validate existing MOSS cache files read-only before opening JsonlSink in append mode.
+    if captions_path.exists():
+        _read_caption_rows(name, captions_path)
+    stats = (
+        json.loads(stats_path.read_text(encoding="utf-8")) if stats_path.exists() else {"runs": []}
     )
-    stats["runs"].append(run)
-    stats_path.write_text(json.dumps(stats, indent=1), encoding="utf-8")
-    sink.close()
-    print(
-        f"[{name}] done {run['clips']} clips, errors {len(run['errors'])}, "
-        f"peak {run['peak_vram_mib']} MiB"
-    )
+    _check_moss_stats_provenance(name, stats, stats_path)
+
+    sink = JsonlSink(captions_path)
+    try:
+        todo = [c for c in clips if c["id"] not in sink.done]
+        if not todo:
+            print(f"[{name}] all {len(clips)} clips captioned")
+            return
+        cap = make_captioner(name)
+        t0 = time.perf_counter()
+        cap.load()
+        load_s = time.perf_counter() - t0
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+        run: dict[str, Any] = {
+            "load_seconds": round(load_s, 2),
+            "clips": 0,
+            "audio_seconds": {},
+            "compute_seconds": {},
+            "errors": [],
+        }
+        if name in _MOSS_CAPTIONERS:
+            run["loader"] = MOSS_LOADER_VERSION
+        last = time.monotonic()
+        for c in todo:
+            try:
+                wav = decode(c["path"])
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                t = time.perf_counter()
+                row = cap.caption(wav)
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                dt = time.perf_counter() - t
+            except Exception as exc:  # counted and reported, never silently dropped
+                run["errors"].append(f"{c['id']}: {type(exc).__name__}: {exc}")
+                continue
+            ds = c["dataset"]
+            run["audio_seconds"][ds] = run["audio_seconds"].get(ds, 0.0) + wav.size / 16000
+            run["compute_seconds"][ds] = run["compute_seconds"].get(ds, 0.0) + dt
+            run["clips"] += 1
+            sink.write({"id": c["id"], "seconds": round(dt, 4), **row})
+            if time.monotonic() - last > 60:
+                print(f"[{name}] {len(sink.done)}/{len(clips)}", flush=True)
+                last = time.monotonic()
+        run["peak_vram_mib"] = (
+            round(torch.cuda.max_memory_allocated() / 2**20, 1)
+            if torch.cuda.is_available()
+            else 0.0
+        )
+        stats["runs"].append(run)
+        stats_path.write_text(json.dumps(stats, indent=1), encoding="utf-8")
+        print(
+            f"[{name}] done {run['clips']} clips, errors {len(run['errors'])}, "
+            f"peak {run['peak_vram_mib']} MiB"
+        )
+    finally:
+        sink.close()
 
 
 # --------------------------------------------------------------------------- ASR
@@ -594,6 +749,44 @@ def clotho_manifest(data: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(rows).encode("utf-8")).hexdigest()
 
 
+def _system_captions_digest(clips: list[dict[str, Any]], caps: dict[str, str]) -> str:
+    """Hash a system's ordered Clotho captions for per-system retrieval cache validation."""
+    ordered = [(c["id"], caps[c["id"]]) for c in clips]
+    return hashlib.sha256(json.dumps(ordered).encode("utf-8")).hexdigest()
+
+
+def _reconcile_retrieval_cache(
+    captions_digests: dict[str, str],
+    cached_results: dict[str, Any],
+) -> tuple[list[str], bool]:
+    """Prune orphaned ``omnievie+*`` cache entries and return systems that must be scored."""
+    stale_keys = [
+        s for s in list(cached_results) if s.startswith("omnievie+") and s not in captions_digests
+    ]
+    for s in stale_keys:
+        cached_results.pop(s, None)
+    todo = [
+        s
+        for s, digest in captions_digests.items()
+        if s not in cached_results or cached_results[s].get("captions_sha256") != digest
+    ]
+    return todo, bool(stale_keys)
+
+
+def _clotho_caption_digests(clips: list[dict[str, Any]]) -> dict[str, str]:
+    """Return ``omnievie+<name> -> captions_sha256`` for every complete, valid caption file."""
+    digests: dict[str, str] = {}
+    for name in CAPTIONERS:
+        path = RUNS / f"captions-{name}.jsonl"
+        if not path.exists():
+            continue
+        rows = _read_caption_rows(name, path)
+        caps = {r["id"]: r["caption"] for r in rows}
+        if all(c["id"] in caps for c in clips):
+            digests[f"omnievie+{name}"] = _system_captions_digest(clips, caps)
+    return digests
+
+
 def _ranks(scores: np.ndarray, targets: list[int]) -> list[int]:
     """1-based rank of each query's own clip (``targets[i]``) in row i, ties counted against."""
     return [
@@ -627,19 +820,25 @@ def retrieval(gdn_kernel: str = "torch") -> None:
         out_path.write_text(json.dumps({"manifest": manifest, "systems": results}), "utf-8")
 
     docs_by_system: dict[str, list[str]] = {}
+    captions_digests: dict[str, str] = {}
     for name in CAPTIONERS:
         path = RUNS / f"captions-{name}.jsonl"
         if not path.exists():
             continue
-        caps = {r["id"]: r["caption"] for r in map(json.loads, path.read_text().splitlines())}
+        rows = _read_caption_rows(name, path)
+        caps = {r["id"]: r["caption"] for r in rows}
         if not all(c["id"] in caps for c in clips):
             print(f"skip {name}: not every Clotho clip is captioned")
             continue
-        docs_by_system[f"omnievie+{name}"] = [
+        system = f"omnievie+{name}"
+        captions_digests[system] = _system_captions_digest(clips, caps)
+        docs_by_system[system] = [
             format_audio_window_document(transcript="", features=f, caption=caps[c["id"]])
             for c, f in zip(clips, feats, strict=True)
         ]
-    todo = [s for s in docs_by_system if s not in results]
+    todo, pruned = _reconcile_retrieval_cache(captions_digests, results)
+    if pruned and not todo:
+        save()
     if todo:
         backend = OmniEVIE4BBackend()
         try:
@@ -653,7 +852,10 @@ def retrieval(gdn_kernel: str = "torch") -> None:
                         for q in encoded
                     ]
                 )
-                results[system] = {"ranks": _ranks(scores, targets)}
+                results[system] = {
+                    "ranks": _ranks(scores, targets),
+                    "captions_sha256": captions_digests[system],
+                }
                 save()
         finally:
             backend.unload_gpu()
@@ -693,7 +895,7 @@ def attribute_scores(name: str, data: dict[str, Any]) -> dict[str, Any] | None:
     path = RUNS / f"captions-{name}.jsonl"
     if not path.exists():
         return None
-    rows = {r["id"]: r for r in map(json.loads, path.read_text().splitlines())}
+    rows = {r["id"]: r for r in _read_caption_rows(name, path)}
     out: dict[str, Any] = {}
     preds: dict[str, dict[str, tuple[np.ndarray, np.ndarray]]] = {}
     for ds in ("crema-d", "ravdess"):
@@ -821,9 +1023,14 @@ def report(out: Path) -> None:
     for name in CAPTIONERS:
         scores = attribute_scores(name, data)
         stats_path = RUNS / f"stats-{name}.json"
-        stats = json.loads(stats_path.read_text()) if stats_path.exists() else {"runs": []}
+        stats = (
+            json.loads(stats_path.read_text(encoding="utf-8"))
+            if stats_path.exists()
+            else {"runs": []}
+        )
         if scores is None:
             continue
+        _check_moss_stats_provenance(name, stats, stats_path)
         runs = stats["runs"]
         audio = Counter()
         compute = Counter()
@@ -841,11 +1048,17 @@ def report(out: Path) -> None:
     for s in rep["captioners"].values():
         s.pop("_preds")
     clotho_path = RUNS / "clotho-retrieval.json"
-    saved = json.loads(clotho_path.read_text()) if clotho_path.exists() else {}
+    saved = json.loads(clotho_path.read_text(encoding="utf-8")) if clotho_path.exists() else {}
     if saved and saved.get("manifest") != clotho_manifest(data):
         print("Clotho ranks are for another corpus or query set; rerun `retrieval`")
     elif saved:
+        clotho_digests = _clotho_caption_digests(data["clotho"])
         for system, r in saved["systems"].items():
+            if system.startswith("omnievie+") and (
+                system not in clotho_digests or r.get("captions_sha256") != clotho_digests[system]
+            ):
+                print(f"{system}: cached Clotho ranks are stale; rerun `retrieval`")
+                continue
             ranks = np.array(r["ranks"])
             rep["clotho"][system] = {
                 "mrr": float(np.mean(1 / ranks)),
