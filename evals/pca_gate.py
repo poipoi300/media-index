@@ -31,19 +31,20 @@ import argparse
 import json
 import random
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from functools import partial
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, cast
 
 import numpy as np
 
-_HERE = Path(__file__).resolve().parent
-_REPO = _HERE.parent
-for p in (str(_HERE), str(_REPO), str(_REPO / "src")):
+_REPO = Path(__file__).resolve().parents[1]
+for p in (str(_REPO), str(_REPO / "src")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from multimodal_eval import knn_correct_3d, pca_3d_project  # noqa: E402
+from evals.multimodal_eval import knn_correct_3d, pca_3d_project  # noqa: E402
 
 from media_index.multivector import muvera_fde  # noqa: E402
 
@@ -60,8 +61,31 @@ INFO_MODELS = ("qwen3-vl-2b", "ovis-omni-3b")
 # --------------------------------------------------------------------------- label sets
 
 
+class _ImageSample(Protocol):
+    @property
+    def key(self) -> str: ...
+
+    @property
+    def path(self) -> Path: ...
+
+    @property
+    def class_name(self) -> str: ...
+
+
+class _ImageSplit(Protocol):
+    @property
+    def samples(self) -> Sequence[_ImageSample]: ...
+
+
+class _LoadImageSplits(Protocol):
+    def __call__(self, *, dataset_dir: Path | None) -> tuple[str, _ImageSplit, _ImageSplit]: ...
+
+
 def imagenette_items() -> dict[str, list[dict[str, Any]]]:
-    from image_layout_eval import load_dataset_splits
+    # The standalone image evaluator has optional dependencies outside the default type check.
+    load_dataset_splits = cast(
+        _LoadImageSplits, import_module("evals.image_layout_eval").load_dataset_splits
+    )
 
     _, val, test = load_dataset_splits(dataset_dir=None)
     return {
@@ -92,77 +116,48 @@ def bakeoff_items(dataset: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     return {"msrvtt": videos, "mixed": mixed}
 
 
-# --------------------------------------------------------------------------- 2048D mean pass
-
-
-class OmniEVIEMeanHighD:
-    """Mean of the unit-normalized 2048D OmniEVIE token vectors of one item."""
-
-    name = "omnievie-4b-mean2048"
-    model_id = "tencent/OmniEVIE-4B"
-    representation = "single_vector"
-    chunk_size = 16
-
-    def __init__(self) -> None:
-        from bakeoff_encoders import LiveEncoder
-
-        self._driver = LiveEncoder()
-        self._driver.encode_chunk = self.encode_chunk  # type: ignore[method-assign]
-        self._driver.chunk_size = self.chunk_size
-        self.backend: Any = None
-
-    def load(self) -> None:
-        from media_index.omnievie_backend import OmniEVIE4BBackend
-
-        self.backend = OmniEVIE4BBackend(head_dim=2048, max_batch_size=8)
-        self.backend._ensure_loaded("gpu")
-
-    def unload(self) -> None:
-        from bakeoff_encoders import free_cuda
-
-        self.backend.unload_gpu()
-        self.backend = None
-        free_cuda()
-
-    @staticmethod
-    def _mean(tokens: Any) -> np.ndarray:
-        import torch.nn.functional as F
-
-        v = F.normalize(tokens.float(), dim=-1).mean(dim=0)
-        return F.normalize(v, dim=0).cpu().numpy().astype(np.float32)
-
-    def encode_chunk(self, kind: str, inputs: list[Any]) -> list[np.ndarray]:
-        import torch
-
-        if kind in ("image", "page"):
-            pairs = self.backend._image_token_batches(inputs, device="gpu")
-            return [self._mean(tokens) for tokens, _ in pairs]
-        if kind == "video":
-            model = self.backend._ensure_loaded("gpu")
-            out = []
-            for frames, _, times in inputs:
-                grouped: dict[int, list[Any]] = {}
-                for frame, t in zip(frames, times, strict=True):
-                    grouped.setdefault(int(t // 60.0), []).append(frame)
-                parts = [model.video_tokens(grouped[k])[0] for k in sorted(grouped)]
-                out.append(self._mean(torch.cat(parts)))
-            return out
-        return [self._mean(torch.from_numpy(t)) for t in self.backend.text_token_vectors(inputs)]
-
-    def encode_kind(self, *args: Any, **kwargs: Any) -> Any:
-        return self._driver.encode_kind(*args, **kwargs)
-
-
 # --------------------------------------------------------------------------- encoding
+
+
+class _EncodeStats(Protocol):
+    errors: list[str]
+
+
+class _Encoder(Protocol):
+    representation: str
+
+    def load(self) -> None: ...
+
+    def unload(self) -> None: ...
+
+    def encode_kind(
+        self,
+        kind: str,
+        items: Sequence[dict[str, Any]],
+        done: dict[str, np.ndarray],
+        *,
+        checkpoint: Callable[[dict[str, np.ndarray]], None],
+        checkpoint_every_s: float,
+    ) -> _EncodeStats: ...
+
+
+class _EncoderFactory(Protocol):
+    OmniEVIEMeanHighD: Callable[[], _Encoder]
+
+    def make_encoder(self, name: str) -> _Encoder: ...
 
 
 def encode_sets(
     model: str, sets: dict[str, list[dict[str, Any]]], run_dir: Path, checkpoint_every: float
 ) -> None:
-    from bakeoff_encoders import make_encoder
-    from run_bakeoff import load_reps, save_reps
+    from evals.run_bakeoff import load_reps, save_reps
 
-    enc: Any = OmniEVIEMeanHighD() if model == "omnievie-4b-mean2048" else make_encoder(model)
+    encoders = cast(_EncoderFactory, import_module("evals.bakeoff_encoders"))
+    enc = (
+        encoders.OmniEVIEMeanHighD()
+        if model == "omnievie-4b-mean2048"
+        else encoders.make_encoder(model)
+    )
     single = enc.representation == "single_vector"
     mdir = run_dir / model
     mdir.mkdir(parents=True, exist_ok=True)
@@ -185,7 +180,7 @@ def encode_sets(
                     kind,
                     kind_items,
                     done,
-                    checkpoint=lambda d, p=ckpt: save_reps(p, d),
+                    checkpoint=partial(save_reps, ckpt),
                     checkpoint_every_s=checkpoint_every,
                 )
                 print(
@@ -200,7 +195,7 @@ def representations(
     set_name: str, items: list[dict[str, Any]], run_dir: Path, bakeoff_run_dir: Path
 ) -> dict[str, np.ndarray]:
     """Stack every variant's matrix for one label set, in ``items`` order."""
-    from run_bakeoff import load_reps
+    from evals.run_bakeoff import load_reps
 
     def reps(model: str, single: bool) -> dict[str, np.ndarray]:
         # Item ids are unique across label sets, so every checkpoint of the model can be merged.

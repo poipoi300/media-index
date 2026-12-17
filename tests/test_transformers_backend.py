@@ -9,6 +9,7 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -50,6 +51,23 @@ def _load_eval_module() -> Any:
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+def _mock_eval_torch(monkeypatch: pytest.MonkeyPatch, mod: Any, fake_torch: object) -> None:
+    real_torch = sys.modules.get("torch")
+    mann_whitney_p: Callable[[Sequence[float], Sequence[float]], float | None] = mod._mann_whitney_p
+
+    def mann_whitney_without_fake_torch(a: Sequence[float], b: Sequence[float]) -> float | None:
+        # SciPy checks sys.modules for torch during both import and calculation.
+        with monkeypatch.context() as stats_patch:
+            if real_torch is None:
+                stats_patch.delitem(sys.modules, "torch")
+            else:
+                stats_patch.setitem(sys.modules, "torch", real_torch)
+            return mann_whitney_p(a, b)
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(mod, "_mann_whitney_p", mann_whitney_without_fake_torch)
 
 
 class _FakeTensor:
@@ -878,7 +896,7 @@ def test_eval_benchmark_rejects_mixed_finite_and_nan_vectors(
 
         cuda = _Cuda()
 
-    monkeypatch.setitem(sys.modules, "torch", _FakeBenchTorch())
+    _mock_eval_torch(monkeypatch, mod, _FakeBenchTorch())
     monkeypatch.setattr(mod, "_nvidia_smi_pid_vram_mib", lambda _pid, **_kw: 1200)
 
     class _NanCpuBackend(StubImageBackend):
@@ -1024,7 +1042,7 @@ def test_eval_held_out_test_failure_does_not_alter_selection(
 
         cuda = _Cuda()
 
-    monkeypatch.setitem(sys.modules, "torch", _FakeTestTorch())
+    _mock_eval_torch(monkeypatch, mod, _FakeTestTorch())
     monkeypatch.setattr(
         mod,
         "_nvidia_smi_pid_vram_mib",
@@ -1541,7 +1559,7 @@ def test_eval_harness_handles_vision_only_candidates(
 
         cuda = _Cuda()
 
-    monkeypatch.setitem(sys.modules, "torch", _FakeCudaTorch())
+    _mock_eval_torch(monkeypatch, mod, _FakeCudaTorch())
     monkeypatch.setattr(
         mod,
         "_nvidia_smi_pid_vram_mib",

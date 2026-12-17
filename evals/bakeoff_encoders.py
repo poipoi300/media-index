@@ -22,10 +22,11 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
+from numpy.typing import NDArray
 from PIL import Image
 
 if __package__:
@@ -431,6 +432,50 @@ class OvisOmniEncoder(SentenceTransformerEncoder):
         for start in range(0, len(queries), self.batch_size):
             reps += self._embed([ovis_prompt(q) for q in queries[start : start + self.batch_size]])
         return reps
+
+
+class OmniEVIEMeanHighD(LiveEncoder):
+    """Mean of the unit-normalized 2048D OmniEVIE token vectors of one item."""
+
+    name = "omnievie-4b-mean2048"
+    model_id = "tencent/OmniEVIE-4B"
+
+    def __init__(self) -> None:
+        self.backend: Any = None
+
+    def load(self) -> None:
+        from media_index.omnievie_backend import OmniEVIE4BBackend
+
+        self.backend = OmniEVIE4BBackend(head_dim=2048, max_batch_size=8)
+        self.backend._ensure_loaded("gpu")
+
+    def unload(self) -> None:
+        self.backend.unload_gpu()
+        self.backend = None
+        free_cuda()
+
+    @staticmethod
+    def _mean(tokens: Any) -> NDArray[np.float32]:
+        import torch.nn.functional as F
+
+        v = F.normalize(tokens.float(), dim=-1).mean(dim=0)
+        return cast(NDArray[np.float32], F.normalize(v, dim=0).cpu().numpy().astype(np.float32))
+
+    def encode_chunk(self, kind: str, inputs: list[Any]) -> list[np.ndarray]:
+        if kind in ("image", "page"):
+            pairs = self.backend._image_token_batches(inputs, device="gpu")
+            return [self._mean(tokens) for tokens, _ in pairs]
+        if kind == "video":
+            model = self.backend._ensure_loaded("gpu")
+            out = []
+            for frames, _, times in inputs:
+                grouped: dict[int, list[Any]] = {}
+                for frame, t in zip(frames, times, strict=True):
+                    grouped.setdefault(int(t // 60.0), []).append(frame)
+                parts = [model.video_tokens(grouped[k])[0] for k in sorted(grouped)]
+                out.append(self._mean(torch.cat(parts)))
+            return out
+        return [self._mean(torch.from_numpy(t)) for t in self.backend.text_token_vectors(inputs)]
 
 
 def make_encoder(name: str) -> LiveEncoder:
