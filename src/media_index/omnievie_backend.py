@@ -37,6 +37,24 @@ from media_index.transformers_backend import composite_to_rgb
 
 DEFAULT_OMNIEVIE_MODEL_ID = "tencent/OmniEVIE-4B"
 TEXT_WINDOW_CHUNKS = 8  # matches omnievie.encoder.TEXT_WINDOW_CHUNKS (about 1K tokens)
+# Empirically measured on RTX 5090 (bf16 weights ~8,765 MiB + active CUDA context ~648 MiB
+# + ~315 MiB driver margin = 9,728 MiB; ~0.305 MiB/token live activations + up to ~0.32 MiB/token
+# mixed-shape PyTorch caching-allocator retention, padded to 0.80 MiB/token for diverse shapes).
+OMNIEVIE_BASE_VRAM_MIB = 9728
+OMNIEVIE_VISUAL_MIB_PER_TOKEN = 0.80
+
+
+def image_batch_token_budget(peak_vram_mib: int, *, max_batch_tokens: int = 16384) -> int:
+    """Visual token budget per forward pass derived from ``peak_vram_mib``.
+
+    ``max_batch_tokens`` acts as an upper ceiling; when ``peak_vram_mib`` is at or below
+    ``OMNIEVIE_BASE_VRAM_MIB`` the budget floors at ``1`` (so ``_image_batch_limit`` runs
+    one image at a time).
+    """
+    cap = max(1, int(max_batch_tokens))
+    headroom_mib = max(0, int(peak_vram_mib) - OMNIEVIE_BASE_VRAM_MIB)
+    vram_budget = int(headroom_mib / OMNIEVIE_VISUAL_MIB_PER_TOKEN)
+    return max(1, min(cap, vram_budget))
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,12 +105,18 @@ class OmniEVIE4BBackend:
         peak_vram_mib: int = 12288,
         allow_gpu: bool = True,
     ) -> None:
+        """Configure OmniEVIE-4B batching and VRAM budget.
+
+        ``peak_vram_mib`` bounds the visual/page batch token budget via
+        :func:`image_batch_token_budget` (with ``max_batch_tokens`` as the upper ceiling).
+        Text batches in :meth:`text_token_vectors` continue using ``max_batch_tokens`` directly.
+        """
         self._model_id = model_id
         self._head_dim = int(head_dim)
         self._max_batch_size = max(1, int(max_batch_size))
         self._max_batch_tokens = max(1, int(max_batch_tokens))
-        self._max_image_tokens = int(max_image_tokens)
-        self._peak_vram_mib = int(peak_vram_mib)
+        self._max_image_tokens = max(1, int(max_image_tokens))
+        self._peak_vram_mib = max(0, int(peak_vram_mib))
         self._allow_gpu = allow_gpu
         self._model: Any = None
         self._gate: Any = None
@@ -216,14 +240,21 @@ class OmniEVIE4BBackend:
         return [arr for arr in out if arr is not None]
 
     def _image_batch_limit(self, width: int, height: int) -> int:
-        """Images per forward pass so a bucket stays within ``max_batch_tokens``.
+        """Images per forward pass so a bucket stays within the VRAM-derived token budget.
 
         Visual tokens are bounded by one per 32x32 px after the processor's resize, capped at
-        ``max_image_tokens``: full-size document pages (4096 tokens) run four at a time with
-        the default 16384-token budget instead of eight.
+        ``max_image_tokens``. The effective token budget is
+        ``image_batch_token_budget(self._peak_vram_mib, max_batch_tokens=self._max_batch_tokens)``:
+        at the default ``peak_vram_mib=12288`` (3,200 visual tokens), small photos (e.g. 500x375,
+        192 tokens) keep full ``max_batch_size=8`` batching while rendered document pages
+        (2,700-4,096 tokens) run one at a time to stay inside the VRAM budget across mixed page
+        sizes. Higher ``peak_vram_mib`` budgets scale page batches up toward ``max_batch_tokens``.
         """
         tokens = min(self._max_image_tokens, -(-width // 32) * -(-height // 32))
-        return max(1, min(self._max_batch_size, self._max_batch_tokens // max(1, tokens)))
+        budget = image_batch_token_budget(
+            self._peak_vram_mib, max_batch_tokens=self._max_batch_tokens
+        )
+        return max(1, min(self._max_batch_size, budget // max(1, tokens)))
 
     def _image_token_batches(
         self, images: Sequence[Image.Image], *, device: DeviceUsed
