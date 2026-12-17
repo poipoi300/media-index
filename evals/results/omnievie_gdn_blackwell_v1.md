@@ -9,8 +9,10 @@ arms compare the joint effect of FLA and causal-conv1d.
 ## Protocol fixed before running on the GPU
 
 - **Model.** Tencent OmniEVIE-4B safetensors snapshot
-  `5a23e3fef7af4c5938bb181eb5c6fbc7bf17e7b2`, SHA-256
+  `5a23e3fef7af4c5938bb181eb5c6fbc7bf17e7b2`. The weights have SHA-256
   `4ae9745b6a403a593b47c4a48ca78d02ff16e9a495880154223875d578d2cc9a`.
+  The full snapshot manifest has SHA-256
+  `30ca3b98ccfd132fbac7565703470aeecd32bb32061a23891538f1b1d5d1b54b`.
   The loader is [OmniEVIE 1.0.0](https://github.com/Tencent/OmniEVIE/tree/af998169e5c5edd50ab1f2b6aa21d2c47e21654a)
   (Apache-2.0). Run offline with the cached model, processor, and query gate
   from that snapshot. Both arms use BF16, the same FlashAttention 2 dense
@@ -81,39 +83,87 @@ launching pytest so the run verified the selector's own default behavior.
 The existing FDA localization xfail remained in place, and the FP32,
 BF16, localization, and mixed-page VRAM checks all ran.
 
-## Partial ABBA results
+## ABBA results
 
-**Four of eight planned blocks finished cleanly.** The accepted set is
-blocks 0–3, with eight measured legs per arm and all 40 inputs completed
-in every leg. One block 1 attempt was excluded after its monitor found an
-unrelated CUDA context. Its replacement used the originally assigned order.
-Block 4 stopped after its first leg when a new desktop graphics context
-held 708 MiB. That leg is preserved and excluded from the table.
+**All eight planned blocks finished cleanly**, with 16 legs per arm and
+all 40 inputs completed in each leg. The effective batch shapes matched
+across arms. Each leg used four 2-page forwards, eight photo forwards
+with 1–6 photos each, and two 8-window text forwards. Every measured leg
+passed its untimed dispatch and coverage checks. The locked GPU preflights
+recorded 30,337–30,410 MiB free and 0–14% device utilization.
 
-Observed items per second are shown as median (minimum–maximum). The
-four-block sample is descriptive. It cannot support the preregistered
-eight-block timing decision.
+Three measured attempts were excluded in full. Block 1 saw an unadmitted
+CUDA context. A new 708 MiB desktop context appeared in all three timed
+workloads of block 4's first leg and failed admission for the next leg.
+Block 7 saw a 518 MiB CUDA context from a separate `ffmpeg`
+process during the third leg's page measurement. Each replacement reused
+the assigned order. Two GUI-lock conflicts stopped launches before any
+measured leg. Accepted block 1 saw two 9 MiB contexts in one pre-model
+baseline, with neither present in timed samples.
 
-| Workload | Torch items/s | IEEE FLA items/s | Minimum mean-vector cosine |
-| --- | ---: | ---: | ---: |
-| Page | 1.372 (1.322–1.424) | 1.575 (1.262–1.726) | 0.997688 |
-| Photo | 28.370 (21.386–32.997) | 40.851 (30.152–42.893) | 0.999306 |
-| Text | 20.461 (19.771–20.937) | 31.016 (29.622–32.329) | 0.998976 |
+Rates are medians with observed minima and maxima. The paired ratio uses
+the geometric mean across blocks. Its range shows the observed block
+ratios. The exact p-value tests the 70 balanced assignments. Pages were the
+preregistered primary workload. Photo and text comparisons are descriptive
+secondary results.
 
-Allocator and process values are maxima in MiB across the eight accepted
-legs for each arm. The process peak is sampled every 200 ms, so it can
-miss brief allocations. The warmed allocator carries cached blocks from
-pages into the following photo and text workloads within a leg.
+| Workload | Torch items/s | IEEE FLA items/s | FLA/Torch paired ratio (block range) | Exact two-sided p | Minimum mean-vector cosine |
+| --- | --- | --- | --- | --- | --- |
+| Page | 1.409 (1.226–1.540) | 1.635 (1.262–1.798) | 1.139 (1.027–1.263) | 0.0286 | 0.997688 |
+| Photo | 31.443 (21.386–36.518) | 41.611 (20.463–46.277) | 1.289 (0.817–1.918) | 0.0286 | 0.999306 |
+| Text | 21.561 (19.771–23.211) | 32.089 (29.622–34.643) | 1.495 (1.453–1.568) | 0.0286 | 0.998976 |
+
+The table below reports maxima in MiB across the 16 legs for each arm.
+Process VRAM was sampled every 200 ms and can miss brief allocations.
+The warmed allocator carries cached blocks from pages into the following
+photo and text workloads within a leg.
 
 | Workload | Torch allocated / reserved / process | IEEE FLA allocated / reserved / process |
-| --- | ---: | ---: |
+| --- | --- | --- |
 | Page | 10,863.6 / 11,250 / 11,966 | 10,333.8 / 10,608 / 11,322 |
 | Photo | 9,218.7 / 11,250 / 11,966 | 9,013.1 / 10,612 / 11,328 |
 | Text | 10,267.3 / 11,250 / 11,966 | 9,544.1 / 10,612 / 11,328 |
 
-Pages and text fell below the 0.999 mean-vector agreement floor in the
-accepted blocks. The complete eight-block comparison and the separately
-preregistered legacy Triton 3.6 replay are pending a GPU window.
+The primary page throughput gain was **13.9%**. Peak page allocation
+fell by 529.8 MiB, below the alternative 1 GiB target. Each paired workload
+estimate met the observed slowdown and reserved-memory guardrails, although
+one photo block was 18.3% slower. Pages and text failed the 0.999
+mean-vector agreement floor. The daemon keeps its Torch default. Held-out
+retrieval against existing Torch-built indexes was outside this comparison.
+
+The per-leg measurements, realized batch shapes, and preregistered conditions
+are in the [results JSON](omnievie_gdn_blackwell_v1.json).
+
+## Legacy Triton 3.6 control
+
+Both arms completed on Torch `2.10.0+cu130`, Triton `3.6.0`,
+Transformers `5.17.0`, and FlashAttention `2.8.3`. A BF16 text trace
+confirmed native Gated DeltaNet for FLA `0.6.1` and reference Gated
+DeltaNet for Torch. Both used the Torch causal convolution. FLA emitted
+its Blackwell minimum-version warning during import.
+
+For each arm, encode the same 40 inputs at batch caps of 1 and 8. Compute
+cosine between each aligned pair of token vectors, including only visual
+tokens for images and unpadded tokens for text. Each arm completed the same
+forward shapes at each respective cap. Realized multi-item batches used
+two pages, up to six photos, and eight text items.
+
+| Workload | Aligned tokens | Torch mean / 1st percentile / min | FLA mean / 1st percentile / min |
+| --- | ---: | ---: | ---: |
+| Page | 29,256 | 0.955131 / 0.220678 / -0.201345 | 0.955148 / 0.212500 / -0.202922 |
+| Photo | 2,880 | 0.985872 / 0.416256 / -0.008972 | 0.986272 / 0.488507 / -0.001870 |
+| Text | 6,122 | 0.998897 / 0.986255 / 0.513542 | 0.998219 / 0.985679 / 0.352385 |
+
+In this sample, FLA had slightly lower mean text agreement. Visual
+lower-tail agreement was poor in both legacy arms. The issue's historical
+0.992 and 0.9996 figures remain unverified because the exact inputs and
+reduction used to produce them are unspecified. The historical replay
+used token-level singleton-to-batch cosine. The modern ABBA table
+measures agreement of per-item mean vectors at matched batch shapes.
+
+The legacy Torch and FLA arms peaked at 12,902 and 11,504 MiB of sampled
+process VRAM across the complete replay, including loading and tracing.
+These peaks use a different measurement window from the modern table.
 
 ## Reproduction
 
