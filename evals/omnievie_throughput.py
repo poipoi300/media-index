@@ -91,6 +91,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--runs", type=int, default=7)
     parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--peak-vram-mib", type=int, default=None)
     parser.add_argument("--gdn-kernel", choices=("torch", "fla"), default="torch")
     args = parser.parse_args(argv)
     if args.gdn_kernel == "torch":
@@ -105,7 +106,10 @@ def main(argv: list[str] | None = None) -> int:
     work = load_workloads(dataset)
     base = OmniEVIE4BBackend(max_batch_size=1)
     model = base._ensure_loaded("gpu")
-    sides = {"bs1": base, "bucketed8": OmniEVIE4BBackend(max_batch_size=8)}
+    bucketed_kwargs: dict[str, Any] = {"max_batch_size": 8}
+    if args.peak_vram_mib is not None:
+        bucketed_kwargs["peak_vram_mib"] = args.peak_vram_mib
+    sides = {"bs1": base, "bucketed8": OmniEVIE4BBackend(**bucketed_kwargs)}
     sides["bucketed8"]._model = model
     sides["bucketed8"]._gate = base._gate
     sides["bucketed8"]._device_loaded = "gpu"
@@ -120,6 +124,18 @@ def main(argv: list[str] | None = None) -> int:
         "warmup_per_side": args.warmup,
         "min_effect": MIN_EFFECT,
         "gdn_kernel": args.gdn_kernel,
+        "peak_vram_mib_config": sides["bucketed8"].peak_vram_mib,
+        "effective_batch_limits": {
+            kind: {
+                side: (
+                    sides[side]._image_batch_limit(*work[kind][0].size)
+                    if kind in ("page", "image") and work[kind]
+                    else None
+                )
+                for side in sides
+            }
+            for kind in ("page", "image")
+        },
         "load_average_start": os.getloadavg(),
         "nproc": os.cpu_count(),
         "workloads": {k: len(v) for k, v in work.items()},
