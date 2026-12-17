@@ -147,7 +147,8 @@ flash-linear-attention on Triton 3.6 is unsupported on SM 12.0.
 Known limitations: public data stands in for the personal catalog. Ovis-Omni-Embedding-3B
 ships no reference encoder, so its prompt is reconstructed from ms-swift's `*_emb` templates
 (`"Represent the user's input."` system prompt, empty assistant turn, `<|endoftext|>` pooled).
-Video-span localization is not scored, because QVHighlights is gated.
+The original bakeoff could not score video spans because QVHighlights is gated.
+See the [known-film MomentBench diagnostic](#media-index14-video-timestamp-localization).
 
 ### Result (2026-12-05)
 
@@ -215,6 +216,87 @@ frames per 60 s segment, the bakeoff took OmniEVIE's 16-per-minute keyframes, so
 video retrieval is not measured here. It is the default `--model` since this result. OmniEVIE stays a
 library backend (not a CLI option) until it handles GPU yield leases and its storage key
 covers hybrid configurations.
+
+## `media-index#14` Video Timestamp Localization
+
+This fixed-cohort diagnostic gives OmniEVIE-4B each query’s target film and asks for its
+highest-ranked time span. Use these results to assess known-film localization accuracy independently
+of corpus retrieval, abstention, and production backend selection. The films are real Blender
+open movies. MomentBench's [model-annotated spans and queries](https://github.com/mixpeek/momentbench/blob/f5c39a6ffe9a9d104e59a0f8366e55d70421d160/docs/labels.md)
+await human review. Thirty-one of the 96 labels were edited after an earlier cross-check. Prior
+model exposure to these public films and labels is unknown.
+
+**Source.** Use MomentBench at `f5c39a6ffe9a9d104e59a0f8366e55d70421d160`, with its
+[scored film queries](https://github.com/mixpeek/momentbench/blob/f5c39a6ffe9a9d104e59a0f8366e55d70421d160/data/queries/scored/film_v0.2_scored.json),
+[asset manifest](https://github.com/mixpeek/momentbench/blob/f5c39a6ffe9a9d104e59a0f8366e55d70421d160/data/corpus_manifests/sample_manifest.json),
+and [licenses and attribution](https://github.com/mixpeek/momentbench/blob/f5c39a6ffe9a9d104e59a0f8366e55d70421d160/ATTRIBUTION.md).
+Place the two JSON files at the data directory root, with the five exact movie files under
+`videos/` using the manifest filenames. The [public dataset mirror](https://huggingface.co/datasets/Mixpeek/momentbench/tree/36b851acba1a287eb757cf87dad221d3aa684a62/videos)
+serves the files directly, with the same SHA-256 as the manifest's originals. The runner checks
+both JSON hashes and every movie hash locally before opening a video. It uses video frames and
+query text. The Tears of Steel soundtrack has its own CC BY-ND 3.0 terms.
+
+| Film | Positives | Credits and film license |
+| --- | ---: | --- |
+| Big Buck Bunny | 12 | Blender Foundation, CC BY 3.0 |
+| Sintel | 17 | Blender Foundation, CC BY 3.0 |
+| Tears of Steel | 35 | Blender Foundation, CC BY 3.0 |
+| Elephants Dream | 23 | Blender Foundation, Netherlands Media Art Institute and Orange Open Movie Project, CC BY 2.5 |
+| Cosmos Laundromat: First Cycle | 9 | Blender Foundation and Gooseberry Project, CC BY |
+
+The [Gooseberry project](https://gooseberry.blender.org/sharing/) publishes CC BY 3.0 terms.
+MomentBench credits its verified copy under CC BY 4.0. Both sources confirm an attribution
+license. The diagnostic uses only the manifest-confirmed CC BY films and keeps all scored
+public positives that have their gold intervals in one of those films. All 96 included queries
+have one interval. The two films with pending rights and the no-answer rows are outside this
+cohort. Sort rows by query ID and use the gold `t_in` and `t_out` in full-film seconds.
+
+**Pre-registered protocol (2026-12-17).** Use the official OmniEVIE deploy keyframe/fill sampler
+with container duration and 60-second windows. Restrict seeks to the visible duration. All five
+pinned movies have a zero-based timeline. Encode the visual frames with native 64-D video tokens
+and cache ST-HAC centroids and their temporal group assignments. Use the video-target text prompt,
+QueryGate, quantized centroid matches, the upstream 0.38 noise floor and its augmentation-token
+mask to compute a single evidence curve across the full film. Start at the earliest highest
+positive peak and extend through adjacent groups with heat at least 80% of that peak. Map groups
+to seconds using the centers of successive pairs of decoded presentation timestamps, repeating
+the final timestamp in an odd window. Group boundaries are the midpoints between consecutive
+pair centers, including across windows, with edges at zero and the visible film duration. Zero
+heat yields no prediction. Prediction uses the query text and the supplied film.
+
+The primary metric is micro R@1 at tIoU ≥ 0.50, with R@1 at ≥ 0.70 and mean tIoU as secondary
+measures. A missing prediction or failed row stays in the denominator as a miss. Report results
+and counts by film and query tier. Tier 2 includes 25 dialogue-and-visual queries, although the
+model sees frames alone. Compare with a query-independent 7.5-second span centered using the
+manifest duration, where 7.5 seconds is two nominal 16-per-minute sample spacings. Also report
+the maximum IoU obtainable by any contiguous span on the same timing grid as a retrospective
+ceiling. The oracle reports its coverage and scores only queries with an available timing grid.
+Use a single fixed pass with the cohort and rules above for this accuracy diagnostic.
+
+Run with the GPU evaluation environment above, FFmpeg and the local OmniEVIE-4B snapshot
+`5a23e3fef7af4c5938bb181eb5c6fbc7bf17e7b2` (Apache-2.0). The runner verifies the SHA-256 of its
+weights, gate and input configurations, uses BF16 and the torch Gated DeltaNet path, and sets the
+run directory key from the source, model, decoder, runtime and runner fingerprints. Checkpoints
+are written on a 120-second budget and at film boundaries. Each film's predictions are saved
+before scoring.
+
+```sh
+P=~/.cache/media-index/venvs/gpu-eval/bin/python
+DATA=~/.cache/media-index/evals/momentbench-film-v1
+SNAPSHOT=~/.cache/huggingface/hub/models--tencent--OmniEVIE-4B/snapshots/5a23e3fef7af4c5938bb181eb5c6fbc7bf17e7b2
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 "$P" -I evals/run_bakeoff.py \
+  --video-localization "$DATA" --video-model-snapshot "$SNAPSHOT" \
+  --run-dir ~/.cache/media-index/evals/runs/momentbench-film-v1 \
+  --report evals/results/video_localization_v1
+```
+
+### Result (2026-12-17)
+
+OmniEVIE-4B reached **3/96** at tIoU ≥ 0.50 and **2/96** at tIoU ≥ 0.70, with mean
+tIoU 0.096. The centered span reached 1/96 at both thresholds. The oracle on the
+same timing grid reached 52/96 and 23/96. The grid limits attainable recall, and
+the model missed many moments that the grid could represent. All 96 queries
+produced a prediction with zero processing errors.
+[Run report](results/video_localization_v1.md) · [Per-query results](results/video_localization_v1.json)
 
 ## `media-index#10` Calibrated Mixed-Corpus Rerun (pre-registered 2026-12-16)
 
