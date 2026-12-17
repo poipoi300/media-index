@@ -284,7 +284,7 @@ mixed runner and `retrieval` subcommand replay the historical Ovis conditions. T
 mixed condition publishes ranks with completion metadata in its `result.json`. The corrected
 native command does not read or rewrite the archived captioner or ASR caches.
 
-See the [NSynth reproduction result](results/ovis_last_token_v1.md).
+See the [NSynth reproduction and original retrieval reruns](results/ovis_last_token_v1.md).
 
 ## `media-index#14` Video Timestamp Localization
 
