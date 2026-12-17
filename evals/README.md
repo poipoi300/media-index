@@ -819,6 +819,62 @@ Report: [`results/audio_sound_pass_v1.md`](results/audio_sound_pass_v1.md)
   (at ~28.7 GiB in a separate vLLM venv), tracked in `poipoi300/media-index#39`; the upstream
   `#3` `audio_bakeoff.py` `inv_timescales` meta-buffer fix is tracked in `#40`.
 
+## `media-index#15` OmniEVIE-4B Mixed-Size Page VRAM Budget (pre-registered 2026-12-16)
+
+In `#2`, `OmniEVIE4BBackend` (`max_batch_size=8`, `max_batch_tokens=16384`, `peak_vram_mib=12288`)
+peaked at `17.5 GiB` (`17,938 MiB`) indexing the 2,470 mixed-size ViDoRe V3 pages from
+`public-bakeoff-v1`, above the `16 GiB` Spatial Renderer coexistence budget, even though
+same-size `1700×2200` pages showed no measurable speedup from batching (`1.44 → 1.48` pages/s,
+`p = 0.54`). `OmniEVIE4BBackend._image_batch_limit` now derives its visual batch token budget
+from `peak_vram_mib` via `image_batch_token_budget` (`OMNIEVIE_BASE_VRAM_MIB = 9728`,
+`OMNIEVIE_VISUAL_MIB_PER_TOKEN = 0.80`), capped by `max_batch_tokens`. At default
+`peak_vram_mib = 12288` (`3,200` visual tokens), small photos (e.g. Flickr30k `≤ 256` tokens)
+keep `bs = 8` and text keeps `max_batch_tokens = 16384`, while document pages (`2,728–4,096`
+estimated tokens) run `bs = 1`; at `peak_vram_mib = 16384` (`8,320` tokens), pages scale up to
+`bs = 2–3`.
+
+[`omnievie_page_vram.py`](omnievie_page_vram.py) evaluates this offline against the cached
+`public-bakeoff-v1` pages (read-only; original `public-bakeoff-v1` caches and reports untouched),
+storing raw artifacts under `~/.cache/media-index/evals/runs/omnievie-page-vram-v1/<condition>/`:
+
+```sh
+P=~/.cache/media-index/venvs/gpu-eval/bin/python
+HF_HUB_OFFLINE=1 $P -I evals/omnievie_page_vram.py run-pages --condition full-12g
+HF_HUB_OFFLINE=1 $P -I evals/omnievie_page_vram.py run-pages --condition mixed-16g
+HF_HUB_OFFLINE=1 $P -I evals/omnievie_page_vram.py run-pages --condition mixed-legacy-16k
+HF_HUB_OFFLINE=1 $P -I evals/omnievie_page_vram.py run-abba --runs 6 --warmup 2
+$P -I evals/omnievie_page_vram.py report --out evals/results/omnievie_page_vram_v1
+```
+
+**Conditions & decoupling:**
+
+- **Clean-process VRAM runs** (separate processes, zero `torch.cuda.empty_cache()` calls during
+  encoding, `chunk_size = 16`, `--gdn-kernel torch`, atomic checkpoints every 120 s, recording
+  `torch.cuda.max_memory_allocated`, `torch.cuda.max_memory_reserved`, and background-polled
+  `libnvidia-ml.so.1` per-process VRAM):
+  1. `full-12g`: production default (`peak_vram_mib = 12288`) across all 2,470 mixed pages.
+  2. `mixed-16g`: `peak_vram_mib = 16384` across 10 representative mixed-size chunks (160 pages
+     covering all 7 page sizes, exercising multi-page `bs = 2–3` batches).
+  3. `mixed-legacy-16k`: uncapped baseline (`peak_vram_mib = 32768`, `max_batch_tokens = 16384`,
+     `bs = 4–6`) on the same 160 mixed pages.
+- **Decoupled ABBA throughput** (`abba-mixed`, no VRAM claims from this shared-model process):
+  6 timed runs per side (3 balanced ABBA blocks after 2 warmups, exact permutation Mann-Whitney U
+  at α = 0.05, `min_effect = 10%`) comparing `vram_budgeted` (`12288`) vs `legacy_16k` (`32768`)
+  on 32 preloaded mixed-size pages (two 16-page chunks spanning `1700×2200`, `1654×2339`,
+  `1386×1970`, and `1386×1969`), plus a 64-photo non-regression check confirming `bs = 8`.
+
+**Acceptance criteria, fixed before running:**
+
+1. `full-12g` encodes all 2,470 pages with `0` errors in a single unbroken run (`resumed_from == 0`).
+2. `full-12g` peaks strictly `< 16,384 MiB` (`16 GiB`) and `<= 12,288 MiB` across all three VRAM
+   metrics (`max_memory_allocated`, `max_memory_reserved`, and NVML process peak); `mixed-16g`
+   exercises `bs >= 2` and peaks `< 16,384 MiB` across all three metrics.
+3. Output parity against frozen `public-bakeoff-v1/omnievie-4b/reps-page.npz`: zero structural
+   invariant errors (`int8`, `(K, 64)`, `1 <= K <= 128`, non-zero norms), reconstructed 64D mean
+   cosine `mean >= 0.995` and `p01 >= 0.99`, with `min` and symmetric centroid self-MaxSim reported.
+4. `abba-mixed` has `0` errors, no foreign compute GPU process during timed windows, and
+   `vram_budgeted` executes `bs = 8` on the 64 Flickr30k photos.
+
 ## Extending for `media-index#2` (Full 4-Modality Bakeoff)
 
 `#2` plugs multi-vector and 4-modality encoders (`tencent/OmniEVIE-4B` in 64D
