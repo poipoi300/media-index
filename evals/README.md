@@ -206,8 +206,8 @@ Reports: [`results/bakeoff_public_v1.md`](results/bakeoff_public_v1.md),
   in fp32 the GPU tests show right-padded text batches match batch 1 within 1e-4 (and
   that the check fails when pads leak), and same-geometry image buckets match within 5e-3
   max abs (cosine > 0.9999, GEMM-shape rounding rather than padding).
-- **Ovis** scores near chance on every kind. Its prompt is reconstructed (no reference
-  encoder ships), so this most likely measures the reconstruction, not the model.
+- **Ovis** scores near chance on every kind. The later token audit found incorrect pooling
+  in mixed-length batches. See the #12 reproduction protocol below.
 
 Production serves the winner through `TransformersLayoutBackend`:
 `media-index --backend transformers --model Qwen/Qwen3-VL-Embedding-2B` (or
@@ -219,6 +219,72 @@ frames per 60 s segment, the bakeoff took OmniEVIE's 16-per-minute keyframes, so
 video retrieval is not measured here. It is the default `--model` since this result. OmniEVIE stays a
 library backend (not a CLI option) until it handles GPU yield leases and its storage key
 covers hybrid configurations.
+
+## `media-index#12` Ovis last-token reproduction (protocol fixed before GPU inference)
+
+The Ovis author confirmed that the training template uses the same default system message,
+empty assistant turn, and final `<|endoftext|>` token as the old adapter. Transformers 5.17
+left-pads in `Qwen2_5OmniProcessor` even when the tokenizer is set to right padding. The old
+mask-sum offset selected another token for 344 of 400 mixed-bakeoff queries and 254 of 300
+Clotho queries. Selecting the last attended position produced `<|endoftext|>` on every query
+in the offline token audit. [Author confirmation](https://huggingface.co/ATH-MaaS/Ovis-VL-Embedding-2B/discussions/1#6b06b0164bfae2f39a0d1248)
+
+1. Use native 2048-D Ovis weights from `ATH-MaaS/Ovis-Omni-Embedding-3B` at
+   `9726d1ad56420a07ba745aafaf5d7030963cda4e` (Apache-2.0). The model and processor file
+   identities match the September public release `431718635cc484166bec806c9e5e0dabd39a73ba`.
+   The leaderboard identifies the same model release by name and does not publish a weight
+   revision. Its September submission reports 979/1,000 NSynth Hit@1 and the August v0.1
+   submission is a distinct model. Score-file SHA-256 is
+   `4eac4dba823728aa0db1911bbaa9cf39eae46c2bf6787cbb1bb280963799eea5`.
+   [Checkpoint](https://huggingface.co/ATH-MaaS/Ovis-Omni-Embedding-3B/tree/9726d1ad56420a07ba745aafaf5d7030963cda4e) ·
+   [September score](https://huggingface.co/spaces/TIGER-Lab/MMEB-Leaderboard/blob/43a1430e346c025fc7538ca1d10c6258e3d91913/scores/Ovis-Omni-Embedding-v1-3B.json) ·
+   [August score](https://huggingface.co/spaces/TIGER-Lab/MMEB-Leaderboard/blob/891ccc526b308a1dd144649e8f667c219742ca41/scores/Ovis-Omni-Embedding-v0.1-3B.json)
+2. Use all 1,000 test clips, the ordered ten candidate labels and the official relevance
+   judgments in `audio_tasks/NSynth.tar` from `VLM2Vec/MMEB-V3` at
+   `4a5560b2b64384204b6fea8a82ea986eba51f5aa`. Archive SHA-256 is
+   `69baad51808235e8b54c7e543e89cdf34dea0e689d5727113eb66c81f25a748d`. Original NSynth
+   audio is CC BY 4.0 (Engel et al., Magenta). Materialize the same PCM16 signal as the
+   task loader. Put the official instrument-recognition instruction after the query audio
+   block in the user turn and encode the candidate labels using the default system prompt.
+   The paper describes pairing the task instruction with the query and does not specify
+   its NSynth message placement. [Archive](https://huggingface.co/datasets/VLM2Vec/MMEB-V3/blob/4a5560b2b64384204b6fea8a82ea986eba51f5aa/audio_tasks/NSynth.tar) ·
+   [Dataset and license](https://magenta.withgoogle.com/datasets/nsynth#license) ·
+   [Task loader](https://github.com/TIGER-AI-Lab/VLM2Vec/blob/2638a8413fda4b98668a29ea763b4898814bfea7/src/data/eval_dataset/audio_cls_dataset.py) ·
+   [Instructions](https://github.com/TIGER-AI-Lab/VLM2Vec/blob/2638a8413fda4b98668a29ea763b4898814bfea7/src/data/eval_dataset/audio_instruction_utils.py) ·
+   [Ovis evaluation protocol](https://arxiv.org/html/2609.25165v1#S5.SS1)
+3. Score dot products of normalized last-token vectors against all ten labels. Pass if
+   all 1,000 queries have finite scores and Hit@1 is within 20 hits of 979/1,000 (two
+   percentage points). Run the fixed configuration once. If it passes, rerun Ovis on the
+   original #2 mixed corpus (4,770 items and 400 queries) and on the original #3 Clotho
+   corpus (300 clips and 300 queries). Keep the original prompts and ranking rules so the
+   reruns isolate the pooling correction. Use the historical rankings for paired comparison.
+
+The Ovis loader uses local safetensors and the stock Transformers processor and thinker.
+Cache the pinned checkpoint's safetensors and processor/configuration files before running.
+Extract `nsynth-1k/eval/{query,qrels,corpus_labels}.parquet` from the checksum-verified archive.
+Use the GPU evaluation environment above and choose new output directories for the conditions.
+
+```sh
+EVALS=~/.cache/media-index/evals
+P=~/.cache/media-index/venvs/gpu-eval/bin/python
+NEW=$EVALS/runs/ovis-last-token-v1
+HF_HUB_OFFLINE=1 $P evals/ovis_nsynth.py \
+  --task-dir /path/to/nsynth-1k/eval --run-dir "$NEW" &&
+HF_HUB_OFFLINE=1 $P evals/run_bakeoff.py \
+  --dataset "$EVALS/public-bakeoff-v1/dataset.json" --run-dir "$NEW/mixed" \
+  --models ovis-omni-3b-last-token-v1 --nsynth-run-dir "$NEW" &&
+HF_HUB_OFFLINE=1 $P evals/audio_bakeoff.py native-ovis \
+  --run-dir "$NEW/clotho" --nsynth-run-dir "$NEW"
+```
+
+The corrected conditions bind checkpoints to the input manifests and encode from verified
+temporary copies of the media, so an input replacement cannot mix vectors into the checkpoint.
+Their keys are `ovis-omni-3b-last-token-v1` and `ovis-native-audio-last-token-v1`. The original `ovis-omni-3b`
+mixed runner and `retrieval` subcommand replay the historical Ovis conditions. The corrected
+mixed condition publishes ranks with completion metadata in its `result.json`. The corrected
+native command does not read or rewrite the archived captioner or ASR caches.
+
+See the [NSynth reproduction and original retrieval reruns](results/ovis_last_token_v1.md).
 
 ## `media-index#14` Video Timestamp Localization
 

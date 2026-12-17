@@ -10,11 +10,9 @@ preprocessing and recommended prompts:
   are scored with the video-target query encoding, everything else with the general one.
 - ``tencent/WeMM-Embedding-4B`` and ``Qwen/Qwen3-VL-Embedding-2B``: their Sentence
   Transformers configurations (``trust_remote_code`` for WeMM).
-- ``ATH-MaaS/Ovis-Omni-Embedding-3B``: no official inference code exists. The adapter follows
-  the model card (Qwen2.5-Omni thinker, final hidden state of the last non-padding token,
-  L2-normalized) and ms-swift's ``qwen3_vl_emb`` template layout that its ``args.json``
-  template name mirrors (system instruction, user content, empty assistant turn closed by
-  ``<|endoftext|>``).
+- ``ATH-MaaS/Ovis-Omni-Embedding-3B``: Qwen2.5-Omni thinker with the authors' embedding
+  template (system instruction, user content, empty assistant turn and ``<|endoftext|>``).
+  The corrected condition pools the last attended token and L2-normalizes it.
 """
 
 from __future__ import annotations
@@ -30,6 +28,11 @@ import numpy as np
 import torch
 from numpy.typing import NDArray
 from PIL import Image
+
+if __package__:
+    from .ovis_protocol import OVIS_LAST_TOKEN, OVIS_LEGACY, OVIS_MODEL_ID, OVIS_REVISION
+else:
+    from ovis_protocol import OVIS_LAST_TOKEN, OVIS_LEGACY, OVIS_MODEL_ID, OVIS_REVISION
 
 VideoFrames = list[Image.Image]
 
@@ -333,8 +336,10 @@ def ovis_prompt(content: str, instruction: str = OVIS_INSTRUCTION) -> str:
 class OvisOmniEncoder(SentenceTransformerEncoder):
     """Qwen2.5-Omni thinker, last non-padding token of the final hidden state."""
 
-    def __init__(self, *, batch_size: int = 8) -> None:
-        super().__init__("ovis-omni-3b", "ATH-MaaS/Ovis-Omni-Embedding-3B", batch_size=batch_size)
+    def __init__(self, *, batch_size: int = 8, legacy: bool = False) -> None:
+        name = OVIS_LEGACY if legacy else OVIS_LAST_TOKEN
+        super().__init__(name, OVIS_MODEL_ID, batch_size=batch_size)
+        self.legacy = legacy
         self.processor: Any = None
 
     def load(self) -> None:
@@ -345,7 +350,10 @@ class OvisOmniEncoder(SentenceTransformerEncoder):
             Qwen2_5OmniThinkerForConditionalGeneration,
         )
 
-        root = Path(snapshot_download(self.model_id)) / "model"
+        root = (
+            Path(snapshot_download(self.model_id, revision=OVIS_REVISION, local_files_only=True))
+            / "model"
+        )
         # Load only the thinker: the full Omni class insists on the talker's spk_dict.pt,
         # which this embedding checkpoint does not ship. Talker/token2wav weights are skipped.
         thinker, info = Qwen2_5OmniThinkerForConditionalGeneration.from_pretrained(
@@ -353,6 +361,7 @@ class OvisOmniEncoder(SentenceTransformerEncoder):
             config=Qwen2_5OmniConfig.from_pretrained(root).thinker_config,
             dtype=torch.bfloat16,
             attn_implementation="flash_attention_2",
+            use_safetensors=True,
             key_mapping={r"^thinker\.": ""},
             output_loading_info=True,
         )
@@ -373,12 +382,21 @@ class OvisOmniEncoder(SentenceTransformerEncoder):
         batch = {k: v.cuda() if hasattr(v, "cuda") else v for k, v in batch.items()}
         out = self.model(**batch, output_hidden_states=True, use_cache=False)
         hidden = out.hidden_states[-1]
-        last = batch["attention_mask"].sum(dim=1) - 1
+        mask = batch["attention_mask"]
+        if self.legacy:
+            # Reproduce the embeddings already stored under the historical cache key.
+            last = mask.sum(dim=1) - 1
+        else:
+            # The processor can left-pad even if the tokenizer is set to right padding.
+            positions = torch.arange(mask.shape[1], device=mask.device)
+            last = (positions * mask).amax(dim=1)
         vec = hidden[torch.arange(hidden.shape[0], device=hidden.device), last].float()
         vec = torch.nn.functional.normalize(vec, dim=-1)
         return [v for v in vec.cpu().numpy()]
 
     def encode_chunk(self, kind: str, inputs: list[Any]) -> list[np.ndarray]:
+        if kind == "audio_native":
+            return self.encode_native_audio(inputs)
         out: list[np.ndarray] = []
         # Pages run one at a time: the shipped 12.8 MP budget makes a batch of 8 pages OOM.
         step = 1 if kind in ("video", "page") else self.batch_size
@@ -395,14 +413,18 @@ class OvisOmniEncoder(SentenceTransformerEncoder):
                     fps=len(frames) / max(duration, 1e-3),
                     do_sample_frames=False,
                 )
-            elif kind == "audio_native":
-                out += self._embed(
-                    [ovis_prompt(OVIS_PLACEHOLDER["audio"])] * len(part),
-                    audio=part,
-                    sampling_rate=16000,
-                )
             else:
                 out += self._embed([ovis_prompt(t) for t in part])
+        return out
+
+    def encode_native_audio(
+        self, inputs: list[np.ndarray], *, query_text: str = ""
+    ) -> list[np.ndarray]:
+        prompt = ovis_prompt(OVIS_PLACEHOLDER["audio"] + query_text)
+        out = []
+        for start in range(0, len(inputs), self.batch_size):
+            part = inputs[start : start + self.batch_size]
+            out.extend(self._embed([prompt] * len(part), audio=part, sampling_rate=16000))
         return out
 
     def encode_queries(self, queries: Sequence[str]) -> list[Any]:
@@ -465,9 +487,9 @@ def make_encoder(name: str) -> LiveEncoder:
         return SentenceTransformerEncoder(
             "qwen3-vl-2b", "Qwen/Qwen3-VL-Embedding-2B", frame_metadata=True
         )
-    if name == "ovis-omni-3b":
-        return OvisOmniEncoder()
+    if name in (OVIS_LEGACY, OVIS_LAST_TOKEN):
+        return OvisOmniEncoder(legacy=name == OVIS_LEGACY)
     raise ValueError(f"unknown encoder {name!r}")
 
 
-ENCODER_NAMES = ("omnievie-4b", "wemm-4b", "ovis-omni-3b", "qwen3-vl-2b")
+ENCODER_NAMES = ("omnievie-4b", "wemm-4b", OVIS_LEGACY, "qwen3-vl-2b")
