@@ -539,6 +539,68 @@ def test_hybrid_vram_budget_counts_both_resident_models() -> None:
     assert backend.peak_vram_mib == 12288 + 3840
 
 
+class _VersionedRetrievalStub(MultiVectorStubBackend):
+    """Multi-vector stub with a configurable preprocess version."""
+
+    def __init__(self, *, model_id: str = "retrieval-stub", preprocess_version: str = "v1") -> None:
+        super().__init__(dim=64, model_id=model_id)
+        self._preprocess_version = preprocess_version
+
+
+def _hybrid(retrieval: MultiVectorStubBackend) -> HybridLayoutRetrievalBackend:
+    return HybridLayoutRetrievalBackend(
+        retrieval_backend=retrieval,
+        layout_backend=StubImageBackend(dim=64, model_id="layout-stub"),
+    )
+
+
+def test_hybrid_space_is_never_its_layout_backends_plain_space() -> None:
+    # The space also holds the retrieval backend's records, so a plain layout space lacks them.
+    hybrid = _hybrid(_VersionedRetrievalStub())
+    assert hybrid.layout_space_id("mean") != hybrid.layout_backend.layout_space_id("mean")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"preprocess_version": "v2"},
+        {"model_id": "other"},
+    ],
+    ids=["preprocess-version", "model"],
+)
+async def test_changing_the_retrieval_backend_reembeds_hybrid_files(
+    tmp_path: Path, changed: dict[str, str]
+) -> None:
+    root = tmp_path / "docs"
+    root.mkdir()
+    (root / "aurora.md").write_text("northern lights aurora sky glow", encoding="utf-8")
+    (root / "ocean.md").write_text("deep sea coral reef tide", encoding="utf-8")
+    store = MediaIndexStore(tmp_path / "index.db")
+
+    async def index(retrieval: _VersionedRetrievalStub) -> tuple[int, str]:
+        backend = _hybrid(retrieval)
+        gpu = GpuResourceManager(
+            peak_vram_mib=0,
+            unload_callback=backend.unload_gpu,
+            is_gpu_resident=lambda: False,
+            supports_gpu=False,
+        )
+        res = await MediaIndexer(store=store, backend=backend, gpu=gpu).index_folders([str(root)])
+        return int(res["indexed"]), backend.layout_space_id("mean")
+
+    try:
+        assert (await index(_VersionedRetrievalStub()))[0] == 2
+        assert (await index(_VersionedRetrievalStub()))[0] == 0
+        indexed, space = await index(_VersionedRetrievalStub(**changed))
+        assert indexed == 2
+        units = store.load_unit_vectors(layout_space_id=space)
+        assert len(units) == 2
+        assert all(u.multi_vector_blob is not None for u in units)
+    finally:
+        store.close()
+
+
 @pytest.mark.asyncio
 async def test_vseg_in_a_folder_name_does_not_route_photos_to_video_queries(
     tmp_path: Path,

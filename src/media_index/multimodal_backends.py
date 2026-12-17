@@ -22,7 +22,7 @@ from media_index.multivector import (
     muvera_fde,
     normalized_maxsim,
 )
-from media_index.protocol import DeviceUsed, PoolMode
+from media_index.protocol import DeviceUsed, PoolMode, make_layout_space_id
 
 QueryTarget = Literal["general", "video"]
 LayoutProjectionMode = Literal["mu_avg", "mean_2048d", "muvera_fde"]
@@ -452,7 +452,9 @@ class HybridLayoutRetrievalBackend:
 
     @property
     def preprocess_version(self) -> str:
-        return self.layout_backend.preprocess_version
+        return (
+            f"{self.retrieval_backend.preprocess_version}+{self.layout_backend.preprocess_version}"
+        )
 
     @property
     def dim(self) -> int:
@@ -503,7 +505,12 @@ class HybridLayoutRetrievalBackend:
         return (self.layout_backend,)
 
     def layout_space_id(self, pool: PoolMode = "mean") -> str:
-        return self.layout_backend.layout_space_id(pool)
+        # The space holds the retrieval backend's multi-vector records beside the layout
+        # vectors, so both backends' identities key its freshness: a hybrid never shares a
+        # plain layout backend's space, and a new retrieval model or preprocessing re-embeds.
+        return make_layout_space_id(
+            self.model_id, self.representation, self.preprocess_version, pool
+        )
 
     def encode_image_bytes(
         self,

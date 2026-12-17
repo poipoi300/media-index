@@ -18,7 +18,9 @@ object on a single line.
 
 Every vector-producing or text-scoring response includes:
 
-- `layout_space_id`: canonical string `"{model_id}:{representation}:{preprocess_version}:{pool}"`
+- `layout_space_id`: canonical string `"{model_id}:{representation}:{preprocess_version}:{pool}"`.
+  Treat it as an opaque key: a hybrid backend's representation (`hybrid:{retrieval}+{layout}`)
+  holds a colon of its own, so splitting the id on `:` does not recover its parts.
 - `model_id`: embedding model identifier
 - `dim`: integer vector dimension
 
