@@ -136,6 +136,26 @@ class IndexedFileMeta:
 
 
 @dataclass(frozen=True, slots=True)
+class IndexedMediaFileRow:
+    """Stored file + vector metadata for offline enrichment passes."""
+
+    path: str
+    root_path: str
+    size: int
+    mtime_ns: int
+    file_sha256: str
+    kind: str
+    width: int | None
+    height: int | None
+    layout_space_id: str
+    pipeline_sig: str
+    extraction_key: str
+    decode_fallback: bool
+    updated_at: float
+    indexed_at: float
+
+
+@dataclass(frozen=True, slots=True)
 class FailedFileMeta:
     """Per-layout failure record for unreadable or undecodable files."""
 
@@ -1416,6 +1436,8 @@ class MediaIndexStore:
                     "DELETE FROM file_vectors WHERE path = ? AND layout_space_id = ?",
                     (rec.path, other),
                 )
+            if stale:
+                self._bump_vector_generation_in_tx()
         self._conn.execute("DELETE FROM fts_files WHERE path = ?", (rec.path,))
         self._conn.execute(
             "INSERT INTO fts_files (path, filename, stem) VALUES (?, ?, ?)",
@@ -2042,6 +2064,143 @@ class MediaIndexStore:
                 )
             )
         return out
+
+    def list_indexed_files_by_kind(
+        self,
+        layout_space_id: str,
+        kinds: Sequence[str],
+        *,
+        roots: Sequence[str] | None = None,
+    ) -> list[IndexedMediaFileRow]:
+        """List indexed files of the given kinds and layout, optionally scoped to roots."""
+        if not kinds:
+            return []
+        clauses = ["fv.layout_space_id = ?"]
+        params: list[object] = [layout_space_id]
+        placeholders = ",".join("?" for _ in kinds)
+        clauses.append(f"f.kind IN ({placeholders})")
+        params.extend(kinds)
+        if roots:
+            root_sql, root_params = _build_root_filter_sql(roots)
+            clauses.append(root_sql)
+            params.extend(root_params)
+
+        sql = f"""
+            SELECT
+                f.path, f.root_path, f.kind, f.width, f.height,
+                fv.layout_space_id, fv.source_size, fv.source_mtime_ns, fv.source_sha256,
+                fv.pipeline_sig, fv.extraction_key, fv.decode_fallback,
+                fv.updated_at, f.indexed_at
+            FROM file_vectors fv
+            JOIN files f ON f.path = fv.path
+            WHERE {" AND ".join(clauses)}
+            ORDER BY f.path
+        """
+        rows = self._conn.execute(sql, params).fetchall()
+        out: list[IndexedMediaFileRow] = []
+        for row in rows:
+            out.append(
+                IndexedMediaFileRow(
+                    path=str(row["path"]),
+                    root_path=str(row["root_path"]),
+                    size=int(row["source_size"]),
+                    mtime_ns=int(row["source_mtime_ns"]),
+                    file_sha256=str(row["source_sha256"]),
+                    kind=str(row["kind"]),
+                    width=int(row["width"]) if row["width"] is not None else None,
+                    height=int(row["height"]) if row["height"] is not None else None,
+                    layout_space_id=str(row["layout_space_id"]),
+                    pipeline_sig=str(row["pipeline_sig"]),
+                    extraction_key=str(row["extraction_key"]),
+                    decode_fallback=bool(row["decode_fallback"]),
+                    updated_at=float(row["updated_at"]),
+                    indexed_at=float(row["indexed_at"]),
+                )
+            )
+        return out
+
+    def get_file_units_with_vectors(self, path: str, layout_space_id: str) -> list[UnitRecord]:
+        """Return all stored units for ``path`` ordered numerically by ``unit_index``."""
+        rows = self._conn.execute(
+            """
+            SELECT
+                u.unit_id, u.kind, u.unit_index, u.page, u.box_json,
+                u.start_sec, u.end_sec, u.char_start, u.char_end,
+                u.text, u.transcript, u.features_json, u.caption,
+                uv.dim, uv.vector_blob, uv.multi_vector_blob
+            FROM units u
+            LEFT JOIN unit_vectors uv
+                ON uv.unit_id = u.unit_id AND uv.layout_space_id = ?
+            WHERE u.path = ?
+            ORDER BY u.unit_index ASC, u.unit_id ASC
+            """,
+            (layout_space_id, path),
+        ).fetchall()
+        out: list[UnitRecord] = []
+        for row in rows:
+            raw_box = row["box_json"]
+            box: tuple[float, float, float, float] | None = None
+            if raw_box:
+                parsed = json.loads(raw_box)
+                if isinstance(parsed, list) and len(parsed) == 4:
+                    box = (
+                        float(parsed[0]),
+                        float(parsed[1]),
+                        float(parsed[2]),
+                        float(parsed[3]),
+                    )
+            vec_blob = row["vector_blob"]
+            vec = np.frombuffer(vec_blob, dtype=np.float32).copy() if vec_blob is not None else None
+            mv_blob = row["multi_vector_blob"]
+            mv: MultiVectorRecord | None = None
+            if mv_blob is not None and row["dim"] is not None:
+                mv = MultiVectorRecord.from_bytes(bytes(mv_blob), dim=int(row["dim"]))
+            out.append(
+                UnitRecord(
+                    unit_id=str(row["unit_id"]),
+                    kind=str(row["kind"]),
+                    unit_index=int(row["unit_index"]),
+                    page=int(row["page"]) if row["page"] is not None else None,
+                    box=box,
+                    start_sec=float(row["start_sec"]) if row["start_sec"] is not None else None,
+                    end_sec=float(row["end_sec"]) if row["end_sec"] is not None else None,
+                    char_start=int(row["char_start"]) if row["char_start"] is not None else None,
+                    char_end=int(row["char_end"]) if row["char_end"] is not None else None,
+                    text=str(row["text"]),
+                    transcript=str(row["transcript"]),
+                    features_json=(
+                        str(row["features_json"]) if row["features_json"] is not None else None
+                    ),
+                    caption=str(row["caption"]),
+                    vector=vec,
+                    multi_vector=mv,
+                )
+            )
+        return out
+
+    def check_file_vector_snapshot(self, snapshot: IndexedMediaFileRow) -> bool:
+        """Check the layout vector and the shared file/unit write timestamp."""
+        return (
+            self._conn.execute(
+                """
+            SELECT 1 FROM file_vectors v JOIN files f ON f.path = v.path
+            WHERE v.path = ? AND v.layout_space_id = ?
+              AND v.source_size = ? AND v.source_mtime_ns = ? AND v.source_sha256 = ?
+              AND v.pipeline_sig = ? AND v.updated_at = ? AND f.indexed_at = ?
+            """,
+                (
+                    snapshot.path,
+                    snapshot.layout_space_id,
+                    snapshot.size,
+                    snapshot.mtime_ns,
+                    snapshot.file_sha256,
+                    snapshot.pipeline_sig,
+                    snapshot.updated_at,
+                    snapshot.indexed_at,
+                ),
+            ).fetchone()
+            is not None
+        )
 
     def fts_search_units(
         self,

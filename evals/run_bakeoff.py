@@ -119,7 +119,7 @@ def snapshot_media(paths: list[Path], directory: Path, expected_hash: str) -> li
 def runtime_info() -> dict[str, Any]:
     import importlib.metadata as md
 
-    import torch
+    import torch  # type: ignore[import-not-found]
 
     def ver(pkg: str) -> str | None:
         try:
@@ -166,7 +166,7 @@ def runtime_info() -> dict[str, Any]:
 def run_model(
     name: str, dataset: dict[str, Any], run_dir: Path, *, checkpoint_every: float
 ) -> None:
-    from bakeoff_encoders import make_encoder
+    from bakeoff_encoders import make_encoder  # type: ignore[import-not-found]
 
     enc = make_encoder(name)
     mdir = run_dir / name
@@ -379,8 +379,8 @@ def page_localization(enc: Any, dataset: dict[str, Any]) -> dict[str, Any]:
 
 
 def per_query_metrics(
-    rankings: dict[str, Any], queries: list[dict], field: str = "first_relevant_rank"
-) -> dict[str, dict[str, float]]:
+    rankings: dict[str, Any], queries: list[dict[str, Any]], field: str = "first_relevant_rank"
+) -> dict[str, dict[str, Any]]:
     out = {}
     for q in queries:
         r = rankings[q["query_id"]].get(field)
@@ -402,7 +402,12 @@ def macro(metric: str, pq: dict[str, dict[str, Any]], ids: list[str] | None = No
 
 
 def paired_bootstrap(
-    a: dict, b: dict, metric: str, *, n_boot: int = 10_000, seed: int = 0
+    a: dict[str, dict[str, Any]],
+    b: dict[str, dict[str, Any]],
+    metric: str,
+    *,
+    n_boot: int = 10_000,
+    seed: int = 0,
 ) -> dict[str, float]:
     """95% CI of macro(metric, a) - macro(metric, b), resampling queries within each kind."""
     rng = np.random.default_rng(seed)
@@ -615,11 +620,16 @@ def render_markdown(report: dict[str, Any], runtime: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--dataset", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--dataset", type=Path)
+    source.add_argument("--video-localization", type=Path, help="Pinned MomentBench data directory")
+    parser.add_argument(
+        "--video-model-snapshot", type=Path, help="Local pinned OmniEVIE-4B snapshot"
+    )
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--models", nargs="*", default=None)
     parser.add_argument("--checkpoint-every", type=float, default=120.0)
-    parser.add_argument("--report", type=Path, default=None, help="Write <path>.json/.md and exit")
+    parser.add_argument("--report", type=Path, default=None, help="Write <path>.json and <path>.md")
     parser.add_argument("--nsynth-run-dir", type=Path, help="Passing NSynth run for corrected Ovis")
     parser.add_argument(
         "--gdn-kernel",
@@ -632,6 +642,27 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.gdn_kernel == "torch":
         sys.modules["fla"] = None  # type: ignore[assignment]  # ImportError -> torch fallback
+    if args.video_localization is not None:
+        if args.video_model_snapshot is None or args.report is None:
+            parser.error("--video-localization requires --video-model-snapshot and --report")
+        if args.models is not None or args.gdn_kernel != "torch":
+            parser.error(
+                "the video localization condition uses OmniEVIE-4B and the torch GDN kernel"
+            )
+        if not np.isfinite(args.checkpoint_every) or args.checkpoint_every <= 0:
+            parser.error("--checkpoint-every must be positive and finite")
+        from evals.video_localization import run
+
+        run(
+            args.video_localization,
+            args.video_model_snapshot,
+            args.run_dir,
+            args.report,
+            args.checkpoint_every,
+        )
+        return 0
+    if args.video_model_snapshot is not None:
+        parser.error("--video-model-snapshot requires --video-localization")
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from bakeoff_encoders import ENCODER_NAMES
 

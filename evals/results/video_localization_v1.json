@@ -1,0 +1,2008 @@
+{
+ "condition": {
+  "dataset_revision": "f5c39a6ffe9a9d104e59a0f8366e55d70421d160",
+  "dataset_sha256": {
+   "sample_manifest.json": "9d133abb16f760f3ef0611882b43b604d9323702ebb0fd976b58ca6cab80b2cf",
+   "film_v0.2_scored.json": "55c77588154db39206908ec5fbdd8c00a36d21fc7fcba425b8fce1347d60f0af"
+  },
+  "media_sha256": {
+   "big-buck-bunny": "b2acb9bddcb384f9762f919af8f6d8b4be781e40ad2f35a37cc12beef55b9a27",
+   "sintel": "f12c070e295b38cfc94ebd61ac3357c3bac82d1015985f1e8da93a4c6496c46d",
+   "tears-of-steel": "efa9062d9cdb7a338e40ad530dfdf234806743f29ae6a1a136b97ece4e588e8f",
+   "elephants-dream": "6fc295e0e92835316ec95929ccfc664b05ed2434f673e6f5e684f98f7558a547",
+   "cosmos-laundromat": "ed4f43b895920072f8e995520d85f8470708a2909258ab5b6d102e7a3f5fca0f"
+  },
+  "model_id": "tencent/OmniEVIE-4B",
+  "model_revision": "5a23e3fef7af4c5938bb181eb5c6fbc7bf17e7b2",
+  "model_sha256": {
+   "model.safetensors": "4ae9745b6a403a593b47c4a48ca78d02ff16e9a495880154223875d578d2cc9a",
+   "query_gate.safetensors": "f0893ab8e0cdf4096878c3a83e1eda203c67fa207127b30295fed067346dc037",
+   "config.json": "4cbb61b2d54ae7e6aa50781ece7b6e46ffae2f72ae28bdef1ebc4d8ed6e9065b",
+   "processor_config.json": "c6420c5c83b775ef54535f4f88998b989bb3b2748cf71d66d0aac36122e86978",
+   "tokenizer.json": "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
+   "tokenizer_config.json": "de0f3d44f2a4c4bb415754f6d59f65b15cbdc6ab788892992665775e319951d3",
+   "chat_template.jinja": "96bea55d993af1ddc0ee265e8fa7e64be48e371b3bec45d15940ac65d09d2335"
+  },
+  "omnievie_code_revision": "af998169e5c5edd50ab1f2b6aa21d2c47e21654a",
+  "omnievie_python_sha256": {
+   "__init__.py": "5a92b7e932fbb3e1cce5d791b834e2725d1e7e029a637cf160540f94c276b973",
+   "backbone.py": "3d41368a9fc8df3345ff89e627b11c50e742b10e946cd521970a8338eeaa1347",
+   "cli.py": "e086ce1f53456952f63a85ff28ff03589f20155423440f426271e032fdc4840c",
+   "encoder.py": "ea592866ef95f1093eef8afcdc7b6390d4164f18249c6ded502be4e61fb45850",
+   "gate.py": "ff24b6ec1832aafb38c2c62626cbdc71eebc236c330ff4122c600857dd740c1f",
+   "index.py": "d62a7c0a5f6f651d6fafb429d0b1d514d0210de3b7a80fe28fb6f5fe07063cf9",
+   "localize.py": "e37af5765c56a3f2f66544209333de557af44f939dd9376ccf9c28bffc75bcf0",
+   "media.py": "f37512d1b382eca4227e0d169f2073b5b21bf37218b5d0ae8098f12502a3fafc",
+   "pooling.py": "ae6fb774839e3d6dbbdefadc6945c2ce6fe568bb7e04a76174f061384381ccda",
+   "processing.py": "06ac8c88cb8f1acd388bee4a7ced05c1f8cea7f54d7b42ed73b9ff04395c57c0",
+   "prompts.py": "d058bdcdd97cd165f14d2e202feea8fc819dccb480385a88dbd58658aaceebf6"
+  },
+  "runner_sha256": "e97e99cf71d69d4cc4ef78f6faeaf5fa7c81c5a207a8600cf1d323bd73fb868f",
+  "ffmpeg": "ffmpeg version n9.1 Copyright (c) 2000-2026 the FFmpeg developers",
+  "ffprobe": "ffprobe version n9.1 Copyright (c) 2007-2026 the FFmpeg developers",
+  "runtime": {
+   "python": "3.12.16",
+   "torch": "2.10.0+cu130",
+   "cuda_runtime": "13.0",
+   "gpu": "NVIDIA GeForce RTX 5090",
+   "compute_capability": "12.0",
+   "nvidia_smi": "NVIDIA GeForce RTX 5090, 620.85.02, 32607 MiB",
+   "packages": {
+    "transformers": "5.17.0",
+    "sentence-transformers": "6.3.0",
+    "flash-attn": "2.8.3",
+    "flash-linear-attention": "0.6.1",
+    "triton": "3.6.0",
+    "omnievie": "1.0.0",
+    "accelerate": "1.16.0",
+    "faster-whisper": "1.2.1"
+   },
+   "gdn_kernel": "torch"
+  }
+ },
+ "git_commit_at_run": "b7359beef665c56cb42b1d786fe3687314aac749",
+ "peak_cuda_allocated_mib": 9830.5,
+ "by_film": {
+  "big-buck-bunny": {
+   "queries": 12,
+   "hits_50": 1,
+   "hits_70": 1,
+   "r1_iou_50": 0.08333333333333333,
+   "r1_iou_70": 0.08333333333333333,
+   "mean_iou": 0.13524313505246593
+  },
+  "cosmos-laundromat": {
+   "queries": 9,
+   "hits_50": 1,
+   "hits_70": 0,
+   "r1_iou_50": 0.1111111111111111,
+   "r1_iou_70": 0.0,
+   "mean_iou": 0.14276726064747608
+  },
+  "elephants-dream": {
+   "queries": 23,
+   "hits_50": 0,
+   "hits_70": 0,
+   "r1_iou_50": 0.0,
+   "r1_iou_70": 0.0,
+   "mean_iou": 0.09606383559468536
+  },
+  "sintel": {
+   "queries": 17,
+   "hits_50": 0,
+   "hits_70": 0,
+   "r1_iou_50": 0.0,
+   "r1_iou_70": 0.0,
+   "mean_iou": 0.09072312052146739
+  },
+  "tears-of-steel": {
+   "queries": 35,
+   "hits_50": 1,
+   "hits_70": 1,
+   "r1_iou_50": 0.02857142857142857,
+   "r1_iou_70": 0.02857142857142857,
+   "mean_iou": 0.07402341080225915
+  }
+ },
+ "by_tier": {
+  "1": {
+   "queries": 57,
+   "hits_50": 1,
+   "hits_70": 1,
+   "r1_iou_50": 0.017543859649122806,
+   "r1_iou_70": 0.017543859649122806,
+   "mean_iou": 0.07247650148745134
+  },
+  "2": {
+   "queries": 25,
+   "hits_50": 1,
+   "hits_70": 1,
+   "r1_iou_50": 0.04,
+   "r1_iou_70": 0.04,
+   "mean_iou": 0.14173037474593328
+  },
+  "4": {
+   "queries": 14,
+   "hits_50": 1,
+   "hits_70": 0,
+   "r1_iou_50": 0.07142857142857142,
+   "r1_iou_70": 0.0,
+   "mean_iou": 0.11257026133182833
+  }
+ },
+ "films": {
+  "big-buck-bunny": {
+   "temporal_groups": 80,
+   "visible_duration_sec": 596.458333
+  },
+  "cosmos-laundromat": {
+   "temporal_groups": 108,
+   "visible_duration_sec": 730.5
+  },
+  "elephants-dream": {
+   "temporal_groups": 90,
+   "visible_duration_sec": 653.791667
+  },
+  "sintel": {
+   "temporal_groups": 124,
+   "visible_duration_sec": 888.032
+  },
+  "tears-of-steel": {
+   "temporal_groups": 109,
+   "visible_duration_sec": 734.166667
+  }
+ },
+ "model": {
+  "queries": 96,
+  "hits_50": 3,
+  "hits_70": 2,
+  "r1_iou_50": 0.03125,
+  "r1_iou_70": 0.020833333333333332,
+  "mean_iou": 0.09635837095915266
+ },
+ "baseline": {
+  "queries": 96,
+  "hits_50": 1,
+  "hits_70": 1,
+  "r1_iou_50": 0.010416666666666666,
+  "r1_iou_70": 0.010416666666666666,
+  "mean_iou": 0.01168193838699033
+ },
+ "oracle": {
+  "queries": 96,
+  "hits_50": 52,
+  "hits_70": 23,
+  "r1_iou_50": 0.5416666666666666,
+  "r1_iou_70": 0.23958333333333334,
+  "mean_iou": 0.5195859999832536
+ },
+ "oracle_coverage": 96,
+ "no_prediction": 0,
+ "errors": {},
+ "rows": [
+  {
+   "query_id": "q-film-0100",
+   "asset_id": "big-buck-bunny",
+   "tier": 1,
+   "gold_sec": [
+    [
+     63.79,
+     69.42
+    ]
+   ],
+   "pred_sec": [
+    58.0,
+    80.5
+   ],
+   "error": null,
+   "iou": 0.25022222222222235,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.42562432138979384
+  },
+  {
+   "query_id": "q-film-0101",
+   "asset_id": "big-buck-bunny",
+   "tier": 4,
+   "gold_sec": [
+    [
+     47.71,
+     63.79
+    ]
+   ],
+   "pred_sec": [
+    58.0,
+    118.0
+   ],
+   "error": null,
+   "iou": 0.08237302603499787,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.7470489038785835
+  },
+  {
+   "query_id": "q-film-0103",
+   "asset_id": "big-buck-bunny",
+   "tier": 1,
+   "gold_sec": [
+    [
+     105.6,
+     112.03
+    ]
+   ],
+   "pred_sec": [
+    58.0,
+    118.0
+   ],
+   "error": null,
+   "iou": 0.10716666666666678,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.5426356589147292
+  },
+  {
+   "query_id": "q-film-0110",
+   "asset_id": "big-buck-bunny",
+   "tier": 1,
+   "gold_sec": [
+    [
+     212.6,
+     213.6
+    ]
+   ],
+   "pred_sec": [
+    185.5,
+    223.0
+   ],
+   "error": null,
+   "iou": 0.02666666666666667,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.13333333333333333
+  },
+  {
+   "query_id": "q-film-0115",
+   "asset_id": "big-buck-bunny",
+   "tier": 1,
+   "gold_sec": [
+    [
+     264.5,
+     266.17
+    ]
+   ],
+   "pred_sec": [
+    245.5,
+    275.5
+   ],
+   "error": null,
+   "iou": 0.0556666666666672,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.2226666666666688
+  },
+  {
+   "query_id": "q-film-0120",
+   "asset_id": "big-buck-bunny",
+   "tier": 4,
+   "gold_sec": [
+    [
+     292.2,
+     297.2
+    ]
+   ],
+   "pred_sec": [
+    260.5,
+    275.5
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.2781186094069491,
+   "oracle_iou": 0.6666666666666666
+  },
+  {
+   "query_id": "q-film-0123",
+   "asset_id": "big-buck-bunny",
+   "tier": 1,
+   "gold_sec": [
+    [
+     334.33,
+     336.88
+    ]
+   ],
+   "pred_sec": [
+    358.0,
+    418.0
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.17000000000000076
+  },
+  {
+   "query_id": "q-film-0130",
+   "asset_id": "big-buck-bunny",
+   "tier": 1,
+   "gold_sec": [
+    [
+     580.92,
+     596.46
+    ]
+   ],
+   "pred_sec": [
+    583.0,
+    596.458333
+   ],
+   "error": null,
+   "iou": 0.8660445945945928,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.8660445945945928
+  },
+  {
+   "query_id": "q-film-1000",
+   "asset_id": "sintel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     49.7,
+     54.2
+    ]
+   ],
+   "pred_sec": [
+    61.677,
+    116.01025
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.40755332155957075
+  },
+  {
+   "query_id": "q-film-1001",
+   "asset_id": "sintel",
+   "tier": 4,
+   "gold_sec": [
+    [
+     57.08,
+     62.25
+    ]
+   ],
+   "pred_sec": [
+    0.0,
+    61.677
+   ],
+   "error": null,
+   "iou": 0.07384738955823296,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.7878143133462281
+  },
+  {
+   "query_id": "q-film-1004",
+   "asset_id": "sintel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     134.04,
+     138.12
+    ]
+   ],
+   "pred_sec": [
+    124.52074999999999,
+    139.6355
+   ],
+   "error": null,
+   "iou": 0.26993499727087833,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.5948083281208092
+  },
+  {
+   "query_id": "q-film-1006",
+   "asset_id": "sintel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     182.0,
+     184.38
+    ]
+   ],
+   "pred_sec": [
+    183.29149999999998,
+    197.35425
+   ],
+   "error": null,
+   "iou": 0.07089242392171613,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.259344012204423
+  },
+  {
+   "query_id": "q-film-1009",
+   "asset_id": "sintel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     191.88,
+     194.62
+    ]
+   ],
+   "pred_sec": [
+    183.29149999999998,
+    201.625
+   ],
+   "error": null,
+   "iou": 0.14945318678921138,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.29890637357842276
+  },
+  {
+   "query_id": "q-film-1011",
+   "asset_id": "sintel",
+   "tier": 4,
+   "gold_sec": [
+    [
+     197.62,
+     205.0
+    ]
+   ],
+   "pred_sec": [
+    183.29149999999998,
+    201.625
+   ],
+   "error": null,
+   "iou": 0.1844899463343848,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.897946768060836
+  },
+  {
+   "query_id": "q-film-1016",
+   "asset_id": "sintel",
+   "tier": 4,
+   "gold_sec": [
+    [
+     271.62,
+     275.62
+    ]
+   ],
+   "pred_sec": [
+    239.67700000000002,
+    295.2605
+   ],
+   "error": null,
+   "iou": 0.07196380220748969,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.5182389937106896
+  },
+  {
+   "query_id": "q-film-1022",
+   "asset_id": "sintel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     380.54,
+     382.92
+    ]
+   ],
+   "pred_sec": [
+    119.85425000000001,
+    179.01049999999998
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.3764184887904756
+  },
+  {
+   "query_id": "q-film-1026",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     56.67,
+     64.46
+    ]
+   ],
+   "pred_sec": [
+    59.1875,
+    79.46874975
+   ],
+   "error": null,
+   "iou": 0.2312626814108521,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.6665240641711223
+  },
+  {
+   "query_id": "q-film-1031",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     102.42,
+     116.71
+    ]
+   ],
+   "pred_sec": [
+    65.375,
+    119.291667
+   ],
+   "error": null,
+   "iou": 0.2650386382377826,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.7617101474876592
+  },
+  {
+   "query_id": "q-film-1033",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     152.88,
+     158.54
+    ]
+   ],
+   "pred_sec": [
+    486.34375024999997,
+    506.83333325
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.4760438146606196
+  },
+  {
+   "query_id": "q-film-1038",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     189.5,
+     193.08
+    ]
+   ],
+   "pred_sec": [
+    125.47916699999999,
+    240.395833
+   ],
+   "error": null,
+   "iou": 0.031153009607849325,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.4902710469645779
+  },
+  {
+   "query_id": "q-film-1041",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     312.38,
+     315.38
+    ]
+   ],
+   "pred_sec": [
+    301.5,
+    355.8854165
+   ],
+   "error": null,
+   "iou": 0.05516184655862659,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.27166388075694947
+  },
+  {
+   "query_id": "q-film-1043",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     330.29,
+     338.92
+    ]
+   ],
+   "pred_sec": [
+    65.375,
+    119.291667
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.5994789985679033
+  },
+  {
+   "query_id": "q-film-1049",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     380.0,
+     383.12
+    ]
+   ],
+   "pred_sec": [
+    660.895833,
+    721.875
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.25166014117646995
+  },
+  {
+   "query_id": "q-film-1050",
+   "asset_id": "tears-of-steel",
+   "tier": 4,
+   "gold_sec": [
+    [
+     383.12,
+     386.96
+    ]
+   ],
+   "pred_sec": [
+    361.2916665,
+    420.416667
+   ],
+   "error": null,
+   "iou": 0.06494714532814211,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.5602431542827552
+  },
+  {
+   "query_id": "q-film-1053",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     444.88,
+     461.79
+    ]
+   ],
+   "pred_sec": [
+    541.8854165,
+    592.0
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.7845343302014459
+  },
+  {
+   "query_id": "q-film-1055",
+   "asset_id": "tears-of-steel",
+   "tier": 4,
+   "gold_sec": [
+    [
+     482.1,
+     485.6
+    ]
+   ],
+   "pred_sec": [
+    721.875,
+    734.166667
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.5968028249576481
+  },
+  {
+   "query_id": "q-film-1057",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     505.88,
+     509.96
+    ]
+   ],
+   "pred_sec": [
+    361.2916665,
+    420.416667
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.3999360635279183
+  },
+  {
+   "query_id": "q-film-1058",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     531.21,
+     537.71
+    ]
+   ],
+   "pred_sec": [
+    125.47916699999999,
+    180.46875024999997
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.464631433260018
+  },
+  {
+   "query_id": "q-film-1061",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     597.62,
+     601.08
+    ]
+   ],
+   "pred_sec": [
+    599.04166675,
+    634.458333
+   ],
+   "error": null,
+   "iou": 0.05533185364278152,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.2453175760985695
+  },
+  {
+   "query_id": "q-film-2002",
+   "asset_id": "elephants-dream",
+   "tier": 1,
+   "gold_sec": [
+    [
+     69.71,
+     80.54
+    ]
+   ],
+   "pred_sec": [
+    381.62499975000003,
+    418.25
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.7600000000000009
+  },
+  {
+   "query_id": "q-film-2005",
+   "asset_id": "elephants-dream",
+   "tier": 1,
+   "gold_sec": [
+    [
+     233.17,
+     238.88
+    ]
+   ],
+   "pred_sec": [
+    242.291667,
+    301.291667
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.475833333333334
+  },
+  {
+   "query_id": "q-film-2008",
+   "asset_id": "elephants-dream",
+   "tier": 1,
+   "gold_sec": [
+    [
+     305.75,
+     307.62
+    ]
+   ],
+   "pred_sec": [
+    68.0,
+    111.5
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.2571919888684019
+  },
+  {
+   "query_id": "q-film-2009",
+   "asset_id": "elephants-dream",
+   "tier": 1,
+   "gold_sec": [
+    [
+     358.54,
+     363.08
+    ]
+   ],
+   "pred_sec": [
+    359.583333,
+    381.62499975000003
+   ],
+   "error": null,
+   "iou": 0.15146922407915558,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.40928604796278195
+  },
+  {
+   "query_id": "q-film-2013",
+   "asset_id": "elephants-dream",
+   "tier": 1,
+   "gold_sec": [
+    [
+     408.21,
+     409.71
+    ]
+   ],
+   "pred_sec": [
+    301.291667,
+    352.333333
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.20689655172413793
+  },
+  {
+   "query_id": "q-film-2018",
+   "asset_id": "elephants-dream",
+   "tier": 1,
+   "gold_sec": [
+    [
+     477.0,
+     481.25
+    ]
+   ],
+   "pred_sec": [
+    447.583333,
+    481.125
+   ],
+   "error": null,
+   "iou": 0.12252475126213111,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.7644787408655243
+  },
+  {
+   "query_id": "q-film-2023",
+   "asset_id": "elephants-dream",
+   "tier": 1,
+   "gold_sec": [
+    [
+     512.0,
+     515.92
+    ]
+   ],
+   "pred_sec": [
+    242.291667,
+    301.291667
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.5406896551724082
+  },
+  {
+   "query_id": "q-film-2026",
+   "asset_id": "cosmos-laundromat",
+   "tier": 4,
+   "gold_sec": [
+    [
+     58.21,
+     86.33
+    ]
+   ],
+   "pred_sec": [
+    70.24999975,
+    88.01041649999999
+   ],
+   "error": null,
+   "iou": 0.5395897822434799,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.9138523985708742
+  },
+  {
+   "query_id": "q-film-2028",
+   "asset_id": "cosmos-laundromat",
+   "tier": 1,
+   "gold_sec": [
+    [
+     361.96,
+     367.83
+    ]
+   ],
+   "pred_sec": [
+    361.302083,
+    405.65624975000003
+   ],
+   "error": null,
+   "iou": 0.13234382314261373,
+   "baseline_iou": 0.7826666666666673,
+   "oracle_iou": 0.8725983724976968
+  },
+  {
+   "query_id": "q-film-2029",
+   "asset_id": "cosmos-laundromat",
+   "tier": 1,
+   "gold_sec": [
+    [
+     367.83,
+     381.83
+    ]
+   ],
+   "pred_sec": [
+    62.68749975,
+    121.34374975
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.060680809077455315,
+   "oracle_iou": 0.8211482172828664
+  },
+  {
+   "query_id": "q-film-2034",
+   "asset_id": "cosmos-laundromat",
+   "tier": 4,
+   "gold_sec": [
+    [
+     489.75,
+     501.08
+    ]
+   ],
+   "pred_sec": [
+    480.45833325,
+    530.87499975
+   ],
+   "error": null,
+   "iou": 0.2247272734701724,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.6973186665949537
+  },
+  {
+   "query_id": "q-film-3000",
+   "asset_id": "big-buck-bunny",
+   "tier": 1,
+   "gold_sec": [
+    [
+     75.54,
+     79.96
+    ]
+   ],
+   "pred_sec": [
+    58.0,
+    118.0
+   ],
+   "error": null,
+   "iou": 0.07366666666666646,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.5893333333333317
+  },
+  {
+   "query_id": "q-film-3003",
+   "asset_id": "big-buck-bunny",
+   "tier": 1,
+   "gold_sec": [
+    [
+     243.5,
+     250.75
+    ]
+   ],
+   "pred_sec": [
+    238.0,
+    283.0
+   ],
+   "error": null,
+   "iou": 0.16111111111111112,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.5526315789473685
+  },
+  {
+   "query_id": "q-film-3012",
+   "asset_id": "big-buck-bunny",
+   "tier": 1,
+   "gold_sec": [
+    [
+     453.2,
+     457.3
+    ]
+   ],
+   "pred_sec": [
+    238.0,
+    283.0
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.27333333333333487
+  },
+  {
+   "query_id": "q-film-4001",
+   "asset_id": "sintel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     74.04,
+     81.46
+    ]
+   ],
+   "pred_sec": [
+    61.677,
+    119.85425000000001
+   ],
+   "error": null,
+   "iou": 0.12754126398205462,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.617896928097221
+  },
+  {
+   "query_id": "q-film-4004",
+   "asset_id": "sintel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     155.83,
+     162.08
+    ]
+   ],
+   "pred_sec": [
+    0.0,
+    61.677
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.5139048044942532
+  },
+  {
+   "query_id": "q-film-4008",
+   "asset_id": "sintel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     554.92,
+     557.12
+    ]
+   ],
+   "pred_sec": [
+    482.09350000000006,
+    531.86425
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.19252647238995724
+  },
+  {
+   "query_id": "q-film-4012",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     209.7,
+     211.2
+    ]
+   ],
+   "pred_sec": [
+    301.5,
+    355.8854165
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.20991254623498729
+  },
+  {
+   "query_id": "q-film-4013",
+   "asset_id": "tears-of-steel",
+   "tier": 4,
+   "gold_sec": [
+    [
+     289.54,
+     297.5
+    ]
+   ],
+   "pred_sec": [
+    180.46875024999997,
+    208.291667
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.7563861180904518
+  },
+  {
+   "query_id": "q-film-4014",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     341.21,
+     346.46
+    ]
+   ],
+   "pred_sec": [
+    186.63541675,
+    235.208333
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.398116698090594
+  },
+  {
+   "query_id": "q-film-4016",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     338.92,
+     341.21
+    ]
+   ],
+   "pred_sec": [
+    180.46875024999997,
+    215.4375
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.30876403106678185
+  },
+  {
+   "query_id": "q-film-4017",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     378.0,
+     380.0
+    ]
+   ],
+   "pred_sec": [
+    374.17708325,
+    402.104167
+   ],
+   "error": null,
+   "iou": 0.07161506793562,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.2882882882882883
+  },
+  {
+   "query_id": "q-film-4021",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     438.58,
+     441.21
+    ]
+   ],
+   "pred_sec": [
+    541.8854165,
+    599.04166675
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.3078571640572805
+  },
+  {
+   "query_id": "q-film-4022",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     427.79,
+     431.46
+    ]
+   ],
+   "pred_sec": [
+    193.9375,
+    235.208333
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.5076657177559749
+  },
+  {
+   "query_id": "q-film-4027",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     556.83,
+     564.29
+    ]
+   ],
+   "pred_sec": [
+    186.63541675,
+    208.291667
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.8421489414050188
+  },
+  {
+   "query_id": "q-film-5001",
+   "asset_id": "elephants-dream",
+   "tier": 2,
+   "gold_sec": [
+    [
+     174.33,
+     178.29
+    ]
+   ],
+   "pred_sec": [
+    578.28125,
+    586.28125
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.5462068965517213
+  },
+  {
+   "query_id": "q-film-5004",
+   "asset_id": "elephants-dream",
+   "tier": 1,
+   "gold_sec": [
+    [
+     312.38,
+     315.12
+    ]
+   ],
+   "pred_sec": [
+    308.5625,
+    345.333333
+   ],
+   "error": null,
+   "iou": 0.07451558141203955,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.36432134578709774
+  },
+  {
+   "query_id": "q-film-5006",
+   "asset_id": "elephants-dream",
+   "tier": 1,
+   "gold_sec": [
+    [
+     385.67,
+     387.29
+    ]
+   ],
+   "pred_sec": [
+    381.62499975000003,
+    388.95833325
+   ],
+   "error": null,
+   "iou": 0.22090908588843106,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.22090908588843106
+  },
+  {
+   "query_id": "q-film-5008",
+   "asset_id": "elephants-dream",
+   "tier": 1,
+   "gold_sec": [
+    [
+     428.17,
+     440.67
+    ]
+   ],
+   "pred_sec": [
+    418.25,
+    481.125
+   ],
+   "error": null,
+   "iou": 0.1988071570576541,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.8062306407079589
+  },
+  {
+   "query_id": "q-film-5009",
+   "asset_id": "elephants-dream",
+   "tier": 1,
+   "gold_sec": [
+    [
+     456.62,
+     460.33
+    ]
+   ],
+   "pred_sec": [
+    481.125,
+    538.625
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.5117241379310317
+  },
+  {
+   "query_id": "q-film-5010",
+   "asset_id": "elephants-dream",
+   "tier": 2,
+   "gold_sec": [
+    [
+     440.67,
+     443.96
+    ]
+   ],
+   "pred_sec": [
+    432.99999975000003,
+    475.8541665
+   ],
+   "error": null,
+   "iou": 0.07677199790613043,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.45379310344827084
+  },
+  {
+   "query_id": "q-film-5013",
+   "asset_id": "cosmos-laundromat",
+   "tier": 2,
+   "gold_sec": [
+    [
+     296.08,
+     303.96
+    ]
+   ],
+   "pred_sec": [
+    180.79166650000002,
+    238.68749975000003
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.7287861271676296
+  },
+  {
+   "query_id": "q-film-6000",
+   "asset_id": "sintel",
+   "tier": 2,
+   "gold_sec": [
+    [
+     134.04,
+     138.12
+    ]
+   ],
+   "pred_sec": [
+    124.52074999999999,
+    153.13524999999998
+   ],
+   "error": null,
+   "iou": 0.1425850530325539,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.5948083281208092
+  },
+  {
+   "query_id": "q-film-6002",
+   "asset_id": "tears-of-steel",
+   "tier": 2,
+   "gold_sec": [
+    [
+     25.0,
+     40.25
+    ]
+   ],
+   "pred_sec": [
+    19.5625,
+    40.98958325
+   ],
+   "error": null,
+   "iou": 0.7117160941632127,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.8586319315107852
+  },
+  {
+   "query_id": "q-film-6003",
+   "asset_id": "tears-of-steel",
+   "tier": 2,
+   "gold_sec": [
+    [
+     56.67,
+     64.46
+    ]
+   ],
+   "pred_sec": [
+    59.1875,
+    79.46874975
+   ],
+   "error": null,
+   "iou": 0.2312626814108521,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.6665240641711223
+  },
+  {
+   "query_id": "q-film-6004",
+   "asset_id": "tears-of-steel",
+   "tier": 2,
+   "gold_sec": [
+    [
+     201.17,
+     206.67
+    ]
+   ],
+   "pred_sec": [
+    180.46875024999997,
+    240.395833
+   ],
+   "error": null,
+   "iou": 0.09177820357023797,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.7564469740642518
+  },
+  {
+   "query_id": "q-film-6006",
+   "asset_id": "tears-of-steel",
+   "tier": 2,
+   "gold_sec": [
+    [
+     289.54,
+     295.12
+    ]
+   ],
+   "pred_sec": [
+    180.46875024999997,
+    240.395833
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.7315753931410559
+  },
+  {
+   "query_id": "q-film-6007",
+   "asset_id": "tears-of-steel",
+   "tier": 2,
+   "gold_sec": [
+    [
+     324.08,
+     328.46
+    ]
+   ],
+   "pred_sec": [
+    301.5,
+    361.2916665
+   ],
+   "error": null,
+   "iou": 0.07325435560489009,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.6332530273072995
+  },
+  {
+   "query_id": "q-film-6008",
+   "asset_id": "tears-of-steel",
+   "tier": 2,
+   "gold_sec": [
+    [
+     338.92,
+     341.21
+    ]
+   ],
+   "pred_sec": [
+    59.1875,
+    119.291667
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.30876403106678185
+  },
+  {
+   "query_id": "q-film-6009",
+   "asset_id": "tears-of-steel",
+   "tier": 2,
+   "gold_sec": [
+    [
+     356.3,
+     362.3
+    ]
+   ],
+   "pred_sec": [
+    301.5,
+    361.2916665
+   ],
+   "error": null,
+   "iou": 0.08209977796052643,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.7781746858545086
+  },
+  {
+   "query_id": "q-film-6011",
+   "asset_id": "tears-of-steel",
+   "tier": 2,
+   "gold_sec": [
+    [
+     418.79,
+     425.5
+    ]
+   ],
+   "pred_sec": [
+    420.416667,
+    475.39583325
+   ],
+   "error": null,
+   "iou": 0.08980228199361384,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.6513961668622101
+  },
+  {
+   "query_id": "q-film-6014",
+   "asset_id": "tears-of-steel",
+   "tier": 2,
+   "gold_sec": [
+    [
+     556.8,
+     560.8
+    ]
+   ],
+   "pred_sec": [
+    549.145833,
+    563.583333
+   ],
+   "error": null,
+   "iou": 0.27705627705627706,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.5470085470085471
+  },
+  {
+   "query_id": "q-film-6015",
+   "asset_id": "elephants-dream",
+   "tier": 2,
+   "gold_sec": [
+    [
+     87.62,
+     98.12
+    ]
+   ],
+   "pred_sec": [
+    68.0,
+    111.5
+   ],
+   "error": null,
+   "iou": 0.2413793103448276,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.6904761904761905
+  },
+  {
+   "query_id": "q-film-6020",
+   "asset_id": "elephants-dream",
+   "tier": 2,
+   "gold_sec": [
+    [
+     359.1,
+     364.84
+    ]
+   ],
+   "pred_sec": [
+    359.583333,
+    381.62499975000003
+   ],
+   "error": null,
+   "iou": 0.23337034665227874,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.6584551840691125
+  },
+  {
+   "query_id": "q-film-6021",
+   "asset_id": "elephants-dream",
+   "tier": 2,
+   "gold_sec": [
+    [
+     352.54,
+     358.54
+    ]
+   ],
+   "pred_sec": [
+    89.75,
+    104.25
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.8275862068965517
+  },
+  {
+   "query_id": "q-film-6022",
+   "asset_id": "elephants-dream",
+   "tier": 2,
+   "gold_sec": [
+    [
+     399.46,
+     405.08
+    ]
+   ],
+   "pred_sec": [
+    359.583333,
+    410.75
+   ],
+   "error": null,
+   "iou": 0.10983713283493729,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.4575311438278627
+  },
+  {
+   "query_id": "q-film-6023",
+   "asset_id": "elephants-dream",
+   "tier": 2,
+   "gold_sec": [
+    [
+     409.71,
+     415.17
+    ]
+   ],
+   "pred_sec": [
+    381.62499975000003,
+    418.25
+   ],
+   "error": null,
+   "iou": 0.1490784972759158,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.517564402810305
+  },
+  {
+   "query_id": "q-film-6025",
+   "asset_id": "elephants-dream",
+   "tier": 2,
+   "gold_sec": [
+    [
+     429.1,
+     441.15
+    ]
+   ],
+   "pred_sec": [
+    418.25,
+    481.125
+   ],
+   "error": null,
+   "iou": 0.1916500994035778,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.721627383717197
+  },
+  {
+   "query_id": "q-film-6030",
+   "asset_id": "cosmos-laundromat",
+   "tier": 2,
+   "gold_sec": [
+    [
+     336.9,
+     339.4
+    ]
+   ],
+   "pred_sec": [
+    301.06249975000003,
+    361.302083
+   ],
+   "error": null,
+   "iou": 0.04150095112087287,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.37383177570093457
+  },
+  {
+   "query_id": "q-film-7002",
+   "asset_id": "tears-of-steel",
+   "tier": 2,
+   "gold_sec": [
+    [
+     383.12,
+     385.42
+    ]
+   ],
+   "pred_sec": [
+    361.2916665,
+    420.416667
+   ],
+   "error": null,
+   "iou": 0.038900633920502234,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.33556230595061237
+  },
+  {
+   "query_id": "q-film-7008",
+   "asset_id": "elephants-dream",
+   "tier": 2,
+   "gold_sec": [
+    [
+     443.96,
+     451.17
+    ]
+   ],
+   "pred_sec": [
+    418.25,
+    481.125
+   ],
+   "error": null,
+   "iou": 0.11467196819085546,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.49724137931034734
+  },
+  {
+   "query_id": "q-film-7009",
+   "asset_id": "elephants-dream",
+   "tier": 2,
+   "gold_sec": [
+    [
+     488.7,
+     501.98
+    ]
+   ],
+   "pred_sec": [
+    487.625,
+    538.625
+   ],
+   "error": null,
+   "iou": 0.2603921568627457,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.9158620689655192
+  },
+  {
+   "query_id": "q-film-7011",
+   "asset_id": "cosmos-laundromat",
+   "tier": 2,
+   "gold_sec": [
+    [
+     586.3,
+     601.34
+    ]
+   ],
+   "pred_sec": [
+    557.96874975,
+    601.34374975
+   ],
+   "error": null,
+   "iou": 0.3467435158501459,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.9899183213945671
+  },
+  {
+   "query_id": "q-film-8001",
+   "asset_id": "big-buck-bunny",
+   "tier": 1,
+   "gold_sec": [
+    [
+     471.33,
+     472.88
+    ]
+   ],
+   "pred_sec": [
+    58.0,
+    118.0
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.2066666666666682
+  },
+  {
+   "query_id": "q-film-8002",
+   "asset_id": "sintel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     214.92,
+     219.46
+    ]
+   ],
+   "pred_sec": [
+    183.29149999999998,
+    221.91675
+   ],
+   "error": null,
+   "iou": 0.11753969229972668,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.507914388823382
+  },
+  {
+   "query_id": "q-film-8003",
+   "asset_id": "sintel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     259.21,
+     263.25
+    ]
+   ],
+   "pred_sec": [
+    119.85425000000001,
+    179.01049999999998
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.2919636873210187
+  },
+  {
+   "query_id": "q-film-8004",
+   "asset_id": "sintel",
+   "tier": 4,
+   "gold_sec": [
+    [
+     194.62,
+     197.62
+    ]
+   ],
+   "pred_sec": [
+    179.01049999999998,
+    201.625
+   ],
+   "error": null,
+   "iou": 0.13265825023767924,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.6154408868381092
+  },
+  {
+   "query_id": "q-film-8006",
+   "asset_id": "sintel",
+   "tier": 4,
+   "gold_sec": [
+    [
+     308.92,
+     314.96
+    ]
+   ],
+   "pred_sec": [
+    299.8855,
+    349.73974999999996
+   ],
+   "error": null,
+   "iou": 0.12115316146567176,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.5168135535209976
+  },
+  {
+   "query_id": "q-film-8007",
+   "asset_id": "sintel",
+   "tier": 4,
+   "gold_sec": [
+    [
+     328.2,
+     332.2
+    ]
+   ],
+   "pred_sec": [
+    299.8855,
+    349.73974999999996
+   ],
+   "error": null,
+   "iou": 0.08023388176534602,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.4092642282163448
+  },
+  {
+   "query_id": "q-film-8009",
+   "asset_id": "tears-of-steel",
+   "tier": 4,
+   "gold_sec": [
+    [
+     346.46,
+     350.21
+    ]
+   ],
+   "pred_sec": [
+    19.5625,
+    40.98958325
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.48017777090836816
+  },
+  {
+   "query_id": "q-film-8011",
+   "asset_id": "tears-of-steel",
+   "tier": 2,
+   "gold_sec": [
+    [
+     390.17,
+     392.5
+    ]
+   ],
+   "pred_sec": [
+    361.2916665,
+    420.416667
+   ],
+   "error": null,
+   "iou": 0.03940803349337788,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.3289411687307947
+  },
+  {
+   "query_id": "q-film-8012",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     461.79,
+     464.83
+    ]
+   ],
+   "pred_sec": [
+    462.5104165,
+    480.47916675
+   ],
+   "error": null,
+   "iou": 0.12411379977654534,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.31137090789608507
+  },
+  {
+   "query_id": "q-film-8013",
+   "asset_id": "tears-of-steel",
+   "tier": 1,
+   "gold_sec": [
+    [
+     500.9,
+     502.4
+    ]
+   ],
+   "pred_sec": [
+    480.47916675,
+    506.83333325
+   ],
+   "error": null,
+   "iou": 0.056916996407380176,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.21818181818181817
+  },
+  {
+   "query_id": "q-film-8016",
+   "asset_id": "elephants-dream",
+   "tier": 1,
+   "gold_sec": [
+    [
+     315.12,
+     317.79
+    ]
+   ],
+   "pred_sec": [
+    68.0,
+    111.5
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.20779225680975594
+  },
+  {
+   "query_id": "q-film-8020",
+   "asset_id": "elephants-dream",
+   "tier": 1,
+   "gold_sec": [
+    [
+     423.29,
+     426.58
+    ]
+   ],
+   "pred_sec": [
+    418.25,
+    469.583333
+   ],
+   "error": null,
+   "iou": 0.06409090950708314,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.2753101140456175
+  },
+  {
+   "query_id": "q-film-8024",
+   "asset_id": "cosmos-laundromat",
+   "tier": 1,
+   "gold_sec": [
+    [
+     316.71,
+     320.25
+    ]
+   ],
+   "pred_sec": [
+    180.79166650000002,
+    238.68749975000003
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.6190163934426265
+  },
+  {
+   "query_id": "q-film-8027",
+   "asset_id": "cosmos-laundromat",
+   "tier": 1,
+   "gold_sec": [
+    [
+     516.92,
+     518.46
+    ]
+   ],
+   "pred_sec": [
+    718.68749975,
+    730.5
+   ],
+   "error": null,
+   "iou": 0.0,
+   "baseline_iou": 0.0,
+   "oracle_iou": 0.18526315789474615
+  }
+ ]
+}

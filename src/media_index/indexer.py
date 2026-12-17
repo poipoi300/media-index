@@ -5517,12 +5517,15 @@ class MediaIndexer:
         layout_space_id: str | None,
         space_weights: dict[str, float] | None,
     ) -> tuple[dict[str, Any], list[VectorRow]]:
+        # Read before the rows so a concurrent eviction cannot give stale vectors the
+        # new generation. The client's next incremental read can detect the eviction.
+        generation = self.store.vector_generation()
         active = self.backend.layout_space_id(pool)
         if space_weights is None:
             sid = layout_space_id or active
             rows = self.store.load_vectors(layout_space_id=sid, roots=roots, since_updated_at=since)
             if sid == active:
-                return self._layout_meta(pool), rows
+                return {**self._layout_meta(pool), "generation": generation}, rows
         else:
             weights = validate_weights(space_weights)
             components = self.store.load_vectors(layout_space_id=list(weights), roots=roots)
@@ -5542,7 +5545,12 @@ class MediaIndexer:
             dims = {s: d for s, d, _ in self.store.list_layout_spaces()}
             selected = list(space_weights or {sid: 1.0})
             dim = sum(dims[s] for s in selected) if all(s in dims for s in selected) else 0
-        return {"layout_space_id": sid, "model_id": sid.split(":")[0], "dim": dim}, rows
+        return {
+            "layout_space_id": sid,
+            "model_id": sid.split(":")[0],
+            "dim": dim,
+            "generation": generation,
+        }, rows
 
     async def embed_text(
         self,
@@ -5584,7 +5592,6 @@ class MediaIndexer:
         return {
             **meta,
             "cursor": cursor,
-            "generation": self.store.vector_generation(),
             "vectors": {row.path: row.vector.astype(float).tolist() for row in rows},
         }
 
@@ -6031,7 +6038,6 @@ class MediaIndexer:
             payload={
                 **meta,
                 "cursor": cursor,
-                "generation": self.store.vector_generation(),
                 "items": items,
                 "binary_streams": descriptors,
                 "total_binary_bytes": total_bytes,

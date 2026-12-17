@@ -9,7 +9,7 @@ import json
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -87,7 +87,7 @@ def require_pass(run_dir: Path) -> None:
 
 def load_task(task_dir: Path) -> tuple[Any, list[str], dict[str, int]]:
     """Read the three official files from the extracted NSynth test archive."""
-    import polars as pl
+    import polars as pl  # type: ignore[import-not-found]
 
     tables = {}
     for name, expected in FILES.items():
@@ -117,7 +117,7 @@ def load_task(task_dir: Path) -> tuple[Any, list[str], dict[str, int]]:
 
 
 def decode_query(audio: dict[str, Any]) -> np.ndarray:
-    import soundfile as sf
+    import soundfile as sf  # type: ignore[import-not-found]
 
     waveform = np.asarray(audio["array"], dtype=np.float32)
     if audio["sampling_rate"] != 16000 or waveform.shape != (64000,):
@@ -126,7 +126,7 @@ def decode_query(audio: dict[str, Any]) -> np.ndarray:
     buffer = io.BytesIO()
     sf.write(buffer, waveform, 16000, format="WAV", subtype="PCM_16")
     buffer.seek(0)
-    return sf.read(buffer, dtype="float32")[0]
+    return cast(np.ndarray, sf.read(buffer, dtype="float32")[0])
 
 
 def predictions(scores: np.ndarray, expected_queries: int) -> np.ndarray:
@@ -136,7 +136,7 @@ def predictions(scores: np.ndarray, expected_queries: int) -> np.ndarray:
 
 
 def run(task_dir: Path, run_dir: Path) -> bool:
-    from bakeoff_encoders import OvisOmniEncoder
+    from bakeoff_encoders import OvisOmniEncoder  # type: ignore[import-not-found]
 
     queries, labels, targets_by_id = load_task(task_dir)
     ids = queries["query-id"].to_list()

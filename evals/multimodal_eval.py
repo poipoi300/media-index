@@ -144,8 +144,14 @@ def pca_3d_project(vectors: np.ndarray) -> np.ndarray:
     return np.asarray(proj, dtype=np.float64)
 
 
-def knn_correct_3d(coords_3d: np.ndarray, labels: Sequence[str], *, k: int = 5) -> np.ndarray:
-    """Per-item leave-one-out k-NN vote correctness in 3D PCA space (ties -> smallest label)."""
+def knn_correct_3d(
+    coords_3d: np.ndarray,
+    labels: Sequence[str],
+    *,
+    k: int = 5,
+    groups: Sequence[str] | None = None,
+) -> np.ndarray:
+    """Per-item 3D k-NN vote correctness, optionally excluding same-group neighbors."""
     n = len(labels)
     if n < 2:
         return np.zeros(n, dtype=bool)
@@ -153,9 +159,16 @@ def knn_correct_3d(coords_3d: np.ndarray, labels: Sequence[str], *, k: int = 5) 
     diffs = coords_3d[:, None, :] - coords_3d[None, :, :]
     dists = np.sum(diffs * diffs, axis=2)
     np.fill_diagonal(dists, np.inf)
+    if groups is not None:
+        source_ids = np.asarray(groups)
+        dists[source_ids[:, None] == source_ids[None, :]] = np.inf
     correct = np.zeros(n, dtype=bool)
     for i in range(n):
         nn = np.argsort(dists[i], kind="stable")[:eff_k]
+        if groups is not None:
+            nn = nn[np.isfinite(dists[i, nn])]
+            if not nn.size:
+                continue
         votes: dict[str, int] = defaultdict(int)
         for j in nn:
             votes[labels[int(j)]] += 1
