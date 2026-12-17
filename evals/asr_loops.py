@@ -149,7 +149,9 @@ def trailing_insertions(ref: Sequence[str], hyp: Sequence[str]) -> int:
     return max(k for k in range(m + 1) if prev[m - k] + k == prev[m])
 
 
-def loop_reasons(ref: Sequence[str], hyp: Sequence[str]) -> list[str]:
+def loop_reasons(
+    ref: Sequence[str], hyp: Sequence[str], *, trailing: int | None = None
+) -> list[str]:
     """Why a hypothesis counts as a repetition loop (empty when it does not).
 
     - ``repeat``: a word 4-gram occurs at least twice in the hypothesis and more often than in
@@ -168,7 +170,9 @@ def loop_reasons(ref: Sequence[str], hyp: Sequence[str]) -> list[str]:
         reasons.append("repeat")
     if len(hyp) - len(ref) >= max(5, math.ceil(0.25 * len(ref))):
         reasons.append("runaway")
-    if trailing_insertions(ref, hyp) >= APPENDED_WORDS:
+    if trailing is None:
+        trailing = trailing_insertions(ref, hyp)
+    if trailing >= APPENDED_WORDS:
         reasons.append("appended")
     return reasons
 

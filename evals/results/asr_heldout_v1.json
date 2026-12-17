@@ -1,0 +1,2945 @@
+{
+ "reported_at_utc": "2026-12-17T05:52:12.199640+00:00",
+ "dataset": {
+  "name": "asr-heldout-v1",
+  "sha256": "de086ee35cb822dc57a74f703d23655e93cd5ab27e68a68e07ea706463d66357",
+  "normalizer_sha256": "bf1c507dc8724ca9cf9903640dacfb69dae2f00edee4f21ceba106a7392f26dd",
+  "disjoint_check": {
+   "v1_dataset_checked": true,
+   "speaker_overlap": 0,
+   "utterance_overlap": 0
+  },
+  "decode_parity": {
+   "stratum_a": [
+    {
+     "file": "3997-182399-0010.flac",
+     "prod_samples": 130560,
+     "librosa_samples": 130560,
+     "sample_diff": 0,
+     "pearson_r": 1.0
+    },
+    {
+     "file": "3005-163399-0010.flac",
+     "prod_samples": 35680,
+     "librosa_samples": 35680,
+     "sample_diff": 0,
+     "pearson_r": 1.0
+    },
+    {
+     "file": "4294-35475-0017.flac",
+     "prod_samples": 124000,
+     "librosa_samples": 124000,
+     "sample_diff": 0,
+     "pearson_r": 1.0
+    },
+    {
+     "file": "6938-70848-0021.flac",
+     "prod_samples": 73040,
+     "librosa_samples": 73040,
+     "sample_diff": 0,
+     "pearson_r": 1.0
+    }
+   ],
+   "stratum_b1": [
+    {
+     "file": "4344338.mp3",
+     "prod_samples": 43534629,
+     "librosa_samples": 43534629,
+     "sample_diff": 0,
+     "pearson_r": 1.0
+    },
+    {
+     "file": "4359971.mp3",
+     "prod_samples": 60158592,
+     "librosa_samples": 60158592,
+     "sample_diff": 0,
+     "pearson_r": 1.0
+    },
+    {
+     "file": "4360717.mp3",
+     "prod_samples": 72180480,
+     "librosa_samples": 72180480,
+     "sample_diff": 0,
+     "pearson_r": 1.0
+    },
+    {
+     "file": "4364366.mp3",
+     "prod_samples": 56096043,
+     "librosa_samples": 56096043,
+     "sample_diff": 0,
+     "pearson_r": 1.0
+    }
+   ]
+  },
+  "provenance": {
+   "stratum_a": {
+    "repo": "openslr/librispeech_asr",
+    "file": "all/test.other/0000.parquet",
+    "license": "CC-BY-4.0",
+    "citation": "Panayotov et al., LibriSpeech, ICASSP 2015 (OpenSLR SLR12)"
+   },
+   "stratum_b": {
+    "repo": "distil-whisper/earnings21",
+    "files": [
+     "full/test-00000-of-00002-898460a55d4a6c5a.parquet",
+     "full/test-00001-of-00002-86e85af4df8a40ca.parquet"
+    ],
+    "license": "CC-BY-SA-4.0",
+    "citation": "Del Rio et al., Earnings-21, Interspeech 2021 (revdotcom/speech-datasets)"
+   }
+  },
+  "stratum_a_count": 600,
+  "stratum_b1_count": 15,
+  "stratum_b2_calls": [
+   "earnings21:4344338",
+   "earnings21:4359971",
+   "earnings21:4360717",
+   "earnings21:4364366"
+  ],
+  "stratum_b2_probes": 16
+ },
+ "incomplete_runs": [],
+ "input_integrity": {
+  "audio_bytes_bound": false,
+  "decode_fingerprint_present": false
+ },
+ "stratum_run_identity": {
+  "model_snapshots": {
+   "small": "536b0662742c02347bc0e980a01041f333bce120",
+   "large-v3-turbo": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+  },
+  "decode_source_sha256": null,
+  "pcm_decode_sha256": null,
+  "faster_whisper": "1.2.1",
+  "ctranslate2": "4.9.2",
+  "transcribe_kwargs": [
+   {
+    "vad_filter": true,
+    "word_timestamps": true
+   }
+  ],
+  "git_commits": [
+   "d00ac84e555f069a2a716df488090e8ca5ab4088"
+  ]
+ },
+ "stratum_a": {
+  "models": {
+   "small": {
+    "wer_mean": 0.07866605756052993,
+    "wer_min": 0.07738693467336684,
+    "wer_max": 0.08058474189127456,
+    "loops_mean": 2.0,
+    "short_appends_mean": 13.333333333333334,
+    "hypotheses_varying_across_seeds": 3,
+    "varying_without_fallback": [],
+    "standalone_peak_vram_mib": 1472,
+    "per_seed": [
+     {
+      "utterances": 600,
+      "errors": 854,
+      "ref_words": 10945,
+      "wer": 0.07802649611694838,
+      "wer_v3_simple": 0.0864402098867716,
+      "wer_quote_aware": 0.08551965387093804,
+      "wer_without_loops": 0.0754699679046309,
+      "loops": {
+       "librispeech-other:5764-299665-0073": [
+        "repeat"
+       ],
+       "librispeech-other:6128-63240-0017": [
+        "repeat",
+        "runaway",
+        "appended"
+       ]
+      },
+      "loop_count": 2,
+      "short_appends": {
+       "librispeech-other:3528-168669-0126": "lasol",
+       "librispeech-other:2609-169640-0021": "it sent",
+       "librispeech-other:3528-168669-0103": "suit",
+       "librispeech-other:1998-29454-0032": "shone",
+       "librispeech-other:1688-142285-0088": "did",
+       "librispeech-other:3005-163399-0009": ".",
+       "librispeech-other:3528-168669-0067": ".",
+       "librispeech-other:7018-75789-0017": "the",
+       "librispeech-other:4350-10919-0028": ".",
+       "librispeech-other:8461-278226-0004": "papa",
+       "librispeech-other:4852-28330-0004": "heady",
+       "librispeech-other:2414-128291-0008": "0 alco",
+       "librispeech-other:3528-168669-0066": "."
+      },
+      "short_append_count": 13,
+      "quote_aware_loop_count": 3,
+      "quote_aware_short_append_count": 8,
+      "high_wer_unflagged": {
+       "librispeech-other:3005-163399-0010": 0.5,
+       "librispeech-other:3997-182399-0015": 0.312,
+       "librispeech-other:2609-169640-0004": 0.217,
+       "librispeech-other:6432-63722-0035": 0.474,
+       "librispeech-other:533-1066-0004": 0.227,
+       "librispeech-other:5442-41169-0011": 0.375,
+       "librispeech-other:4198-12259-0018": 0.5,
+       "librispeech-other:6938-70848-0023": 0.333,
+       "librispeech-other:4852-28311-0008": 0.429,
+       "librispeech-other:7105-2330-0015": 0.25,
+       "librispeech-other:8188-269288-0050": 1.0,
+       "librispeech-other:7902-96595-0002": 0.4,
+       "librispeech-other:1688-142285-0014": 0.25,
+       "librispeech-other:8461-258277-0009": 0.211,
+       "librispeech-other:4852-28319-0002": 0.364,
+       "librispeech-other:2033-164916-0008": 0.231,
+       "librispeech-other:3331-159605-0034": 0.6,
+       "librispeech-other:6938-70848-0010": 0.364,
+       "librispeech-other:2414-128292-0007": 0.4,
+       "librispeech-other:3331-159609-0005": 0.227,
+       "librispeech-other:3331-159605-0019": 0.25,
+       "librispeech-other:7975-280063-0011": 0.25,
+       "librispeech-other:6070-63485-0013": 0.5,
+       "librispeech-other:3764-168670-0020": 0.8,
+       "librispeech-other:4198-12259-0005": 0.333,
+       "librispeech-other:6938-70848-0014": 0.286,
+       "librispeech-other:3997-180294-0023": 0.5,
+       "librispeech-other:8461-258277-0011": 0.4,
+       "librispeech-other:6070-86744-0025": 0.235,
+       "librispeech-other:7975-280076-0005": 0.321,
+       "librispeech-other:2414-159411-0023": 0.25,
+       "librispeech-other:7902-96592-0004": 0.278,
+       "librispeech-other:3538-163622-0000": 0.25,
+       "librispeech-other:2609-156975-0013": 0.312,
+       "librispeech-other:3331-159605-0018": 0.211,
+       "librispeech-other:1998-29454-0019": 0.308,
+       "librispeech-other:2609-156975-0037": 0.45,
+       "librispeech-other:5764-299665-0095": 0.333,
+       "librispeech-other:3538-163622-0021": 1.0,
+       "librispeech-other:2414-128291-0000": 0.4,
+       "librispeech-other:3997-180297-0031": 0.25,
+       "librispeech-other:4852-28311-0026": 0.444,
+       "librispeech-other:5484-24318-0033": 0.231,
+       "librispeech-other:1998-29454-0017": 0.545,
+       "librispeech-other:4198-12259-0042": 0.25,
+       "librispeech-other:8131-117017-0015": 0.333,
+       "librispeech-other:367-130732-0010": 0.5,
+       "librispeech-other:3005-163391-0025": 0.238,
+       "librispeech-other:533-1066-0018": 0.308,
+       "librispeech-other:533-131564-0024": 0.375,
+       "librispeech-other:1688-142285-0066": 0.444,
+       "librispeech-other:6128-63244-0010": 0.231,
+       "librispeech-other:8188-269288-0010": 0.25,
+       "librispeech-other:7105-2340-0027": 0.333,
+       "librispeech-other:7902-96595-0004": 0.5,
+       "librispeech-other:8461-281231-0010": 0.333,
+       "librispeech-other:2414-159411-0035": 0.25,
+       "librispeech-other:6070-86745-0005": 0.4,
+       "librispeech-other:1998-29455-0031": 0.263,
+       "librispeech-other:3005-163391-0010": 0.32,
+       "librispeech-other:533-131564-0001": 0.238,
+       "librispeech-other:3997-182399-0016": 0.5,
+       "librispeech-other:7018-75788-0009": 0.286,
+       "librispeech-other:2414-159411-0026": 0.6,
+       "librispeech-other:7975-280085-0010": 0.208,
+       "librispeech-other:6070-63485-0018": 0.667,
+       "librispeech-other:2414-128292-0011": 0.429,
+       "librispeech-other:2414-128291-0014": 0.4,
+       "librispeech-other:7902-96595-0022": 0.4,
+       "librispeech-other:7902-96592-0046": 0.429,
+       "librispeech-other:2609-169640-0005": 0.421,
+       "librispeech-other:5764-299665-0047": 1.0,
+       "librispeech-other:6432-63723-0033": 0.222,
+       "librispeech-other:1998-29454-0009": 0.667,
+       "librispeech-other:2609-169640-0009": 0.238,
+       "librispeech-other:3997-182399-0018": 0.417,
+       "librispeech-other:4852-28330-0025": 0.286,
+       "librispeech-other:3331-159605-0033": 0.25
+      },
+      "non_english_count": 11,
+      "fallback_items": 4,
+      "hypotheses_with_digits": 21,
+      "timestamps_ok": true,
+      "timestamp_violations": 0,
+      "total_words": 10847,
+      "features_ok": true,
+      "seed": 0,
+      "peak_process_vram_mib": 1472,
+      "foreign_gpu_peak_mib": 269,
+      "model_snapshot": "536b0662742c02347bc0e980a01041f333bce120"
+     },
+     {
+      "utterances": 600,
+      "errors": 882,
+      "ref_words": 10945,
+      "wer": 0.08058474189127456,
+      "wer_v3_simple": 0.08883365552793887,
+      "wer_quote_aware": 0.08791309951210531,
+      "wer_without_loops": 0.07557230854095799,
+      "loops": {
+       "librispeech-other:5764-299665-0073": [
+        "repeat"
+       ],
+       "librispeech-other:7105-2330-0041": [
+        "runaway",
+        "appended"
+       ],
+       "librispeech-other:6128-63240-0017": [
+        "appended"
+       ]
+      },
+      "loop_count": 3,
+      "short_appends": {
+       "librispeech-other:3528-168669-0126": "level",
+       "librispeech-other:2609-169640-0021": "it sent",
+       "librispeech-other:3528-168669-0103": "suit",
+       "librispeech-other:1998-29454-0032": "shone",
+       "librispeech-other:1688-142285-0088": "did",
+       "librispeech-other:3005-163399-0009": ".",
+       "librispeech-other:3528-168669-0067": ".",
+       "librispeech-other:7018-75789-0017": "the",
+       "librispeech-other:4350-10919-0028": ".",
+       "librispeech-other:8461-278226-0004": "papa",
+       "librispeech-other:4852-28330-0004": "heady",
+       "librispeech-other:2414-128291-0008": "0 alco",
+       "librispeech-other:3528-168669-0066": "."
+      },
+      "short_append_count": 13,
+      "quote_aware_loop_count": 3,
+      "quote_aware_short_append_count": 8,
+      "high_wer_unflagged": {
+       "librispeech-other:3005-163399-0010": 0.5,
+       "librispeech-other:3997-182399-0015": 0.312,
+       "librispeech-other:2609-169640-0004": 0.217,
+       "librispeech-other:6432-63722-0035": 0.474,
+       "librispeech-other:533-1066-0004": 0.227,
+       "librispeech-other:5442-41169-0011": 0.375,
+       "librispeech-other:4198-12259-0018": 0.5,
+       "librispeech-other:6938-70848-0023": 0.333,
+       "librispeech-other:4852-28311-0008": 0.429,
+       "librispeech-other:7105-2330-0015": 0.25,
+       "librispeech-other:8188-269288-0050": 1.0,
+       "librispeech-other:7902-96595-0002": 0.4,
+       "librispeech-other:1688-142285-0014": 0.25,
+       "librispeech-other:8461-258277-0009": 0.211,
+       "librispeech-other:4852-28319-0002": 0.364,
+       "librispeech-other:2033-164916-0008": 0.231,
+       "librispeech-other:3331-159605-0034": 0.6,
+       "librispeech-other:6938-70848-0010": 0.364,
+       "librispeech-other:2414-128292-0007": 0.4,
+       "librispeech-other:3331-159609-0005": 0.227,
+       "librispeech-other:3331-159605-0019": 0.25,
+       "librispeech-other:7975-280063-0011": 0.25,
+       "librispeech-other:6070-63485-0013": 0.5,
+       "librispeech-other:3764-168670-0020": 0.8,
+       "librispeech-other:4198-12259-0005": 0.333,
+       "librispeech-other:6938-70848-0014": 0.286,
+       "librispeech-other:3997-180294-0023": 0.5,
+       "librispeech-other:8461-258277-0011": 0.4,
+       "librispeech-other:6070-86744-0025": 0.235,
+       "librispeech-other:7975-280076-0005": 0.321,
+       "librispeech-other:2414-159411-0023": 0.25,
+       "librispeech-other:7902-96592-0004": 0.278,
+       "librispeech-other:3538-163622-0000": 0.25,
+       "librispeech-other:2609-156975-0013": 0.312,
+       "librispeech-other:3331-159605-0018": 0.211,
+       "librispeech-other:1998-29454-0019": 0.308,
+       "librispeech-other:2609-156975-0037": 0.45,
+       "librispeech-other:5764-299665-0095": 0.333,
+       "librispeech-other:3538-163622-0021": 1.0,
+       "librispeech-other:2414-128291-0000": 0.4,
+       "librispeech-other:3997-180297-0031": 0.25,
+       "librispeech-other:4852-28311-0026": 0.444,
+       "librispeech-other:5484-24318-0033": 0.231,
+       "librispeech-other:1998-29454-0017": 0.545,
+       "librispeech-other:4198-12259-0042": 0.25,
+       "librispeech-other:8131-117017-0015": 0.333,
+       "librispeech-other:367-130732-0010": 0.5,
+       "librispeech-other:3005-163391-0025": 0.238,
+       "librispeech-other:533-1066-0018": 0.308,
+       "librispeech-other:533-131564-0024": 0.375,
+       "librispeech-other:1688-142285-0066": 0.444,
+       "librispeech-other:6128-63244-0010": 0.231,
+       "librispeech-other:8188-269288-0010": 0.25,
+       "librispeech-other:7105-2340-0027": 0.333,
+       "librispeech-other:7902-96595-0004": 0.5,
+       "librispeech-other:8461-281231-0010": 0.333,
+       "librispeech-other:2414-159411-0035": 0.25,
+       "librispeech-other:6070-86745-0005": 0.4,
+       "librispeech-other:1998-29455-0031": 0.263,
+       "librispeech-other:3005-163391-0010": 0.32,
+       "librispeech-other:533-131564-0001": 0.238,
+       "librispeech-other:3997-182399-0016": 0.5,
+       "librispeech-other:7018-75788-0009": 0.286,
+       "librispeech-other:2414-159411-0026": 0.6,
+       "librispeech-other:7975-280085-0010": 0.208,
+       "librispeech-other:6070-63485-0018": 0.667,
+       "librispeech-other:2414-128292-0011": 0.429,
+       "librispeech-other:2414-128291-0014": 0.4,
+       "librispeech-other:7902-96595-0022": 0.4,
+       "librispeech-other:7902-96592-0046": 0.429,
+       "librispeech-other:2609-169640-0005": 0.421,
+       "librispeech-other:5764-299665-0047": 1.0,
+       "librispeech-other:6432-63723-0033": 0.222,
+       "librispeech-other:1998-29454-0009": 0.667,
+       "librispeech-other:2609-169640-0009": 0.238,
+       "librispeech-other:3997-182399-0018": 0.417,
+       "librispeech-other:4852-28330-0025": 0.286,
+       "librispeech-other:3331-159605-0033": 0.25
+      },
+      "non_english_count": 11,
+      "fallback_items": 4,
+      "hypotheses_with_digits": 21,
+      "timestamps_ok": true,
+      "timestamp_violations": 0,
+      "total_words": 10848,
+      "features_ok": true,
+      "seed": 1,
+      "peak_process_vram_mib": 1472,
+      "foreign_gpu_peak_mib": 3346,
+      "model_snapshot": "536b0662742c02347bc0e980a01041f333bce120"
+     },
+     {
+      "utterances": 600,
+      "errors": 847,
+      "ref_words": 10945,
+      "wer": 0.07738693467336684,
+      "wer_v3_simple": 0.08597993187885483,
+      "wer_quote_aware": 0.08505937586302126,
+      "wer_without_loops": 0.07734553775743708,
+      "loops": {
+       "librispeech-other:5764-299665-0073": [
+        "repeat"
+       ]
+      },
+      "loop_count": 1,
+      "short_appends": {
+       "librispeech-other:3528-168669-0126": "lasol",
+       "librispeech-other:2609-169640-0021": "it sent",
+       "librispeech-other:3528-168669-0103": "suit",
+       "librispeech-other:1998-29454-0032": "shone",
+       "librispeech-other:1688-142285-0088": "did",
+       "librispeech-other:3005-163399-0009": ".",
+       "librispeech-other:3528-168669-0067": ".",
+       "librispeech-other:7018-75789-0017": "the",
+       "librispeech-other:4350-10919-0028": ".",
+       "librispeech-other:8461-278226-0004": "papa",
+       "librispeech-other:6128-63240-0017": "r llywodraeth",
+       "librispeech-other:4852-28330-0004": "heady",
+       "librispeech-other:2414-128291-0008": "0 alco",
+       "librispeech-other:3528-168669-0066": "."
+      },
+      "short_append_count": 14,
+      "quote_aware_loop_count": 2,
+      "quote_aware_short_append_count": 8,
+      "high_wer_unflagged": {
+       "librispeech-other:3005-163399-0010": 0.5,
+       "librispeech-other:3997-182399-0015": 0.312,
+       "librispeech-other:2609-169640-0004": 0.217,
+       "librispeech-other:6432-63722-0035": 0.474,
+       "librispeech-other:533-1066-0004": 0.227,
+       "librispeech-other:5442-41169-0011": 0.375,
+       "librispeech-other:4198-12259-0018": 0.5,
+       "librispeech-other:6938-70848-0023": 0.333,
+       "librispeech-other:4852-28311-0008": 0.429,
+       "librispeech-other:7105-2330-0015": 0.25,
+       "librispeech-other:8188-269288-0050": 1.0,
+       "librispeech-other:7902-96595-0002": 0.4,
+       "librispeech-other:1688-142285-0014": 0.25,
+       "librispeech-other:8461-258277-0009": 0.211,
+       "librispeech-other:4852-28319-0002": 0.364,
+       "librispeech-other:2033-164916-0008": 0.231,
+       "librispeech-other:3331-159605-0034": 0.6,
+       "librispeech-other:6938-70848-0010": 0.364,
+       "librispeech-other:2414-128292-0007": 0.4,
+       "librispeech-other:3331-159609-0005": 0.227,
+       "librispeech-other:3331-159605-0019": 0.25,
+       "librispeech-other:7975-280063-0011": 0.25,
+       "librispeech-other:6070-63485-0013": 0.5,
+       "librispeech-other:3764-168670-0020": 0.8,
+       "librispeech-other:4198-12259-0005": 0.333,
+       "librispeech-other:6938-70848-0014": 0.286,
+       "librispeech-other:3997-180294-0023": 0.5,
+       "librispeech-other:8461-258277-0011": 0.4,
+       "librispeech-other:6070-86744-0025": 0.235,
+       "librispeech-other:7975-280076-0005": 0.321,
+       "librispeech-other:2414-159411-0023": 0.25,
+       "librispeech-other:7902-96592-0004": 0.278,
+       "librispeech-other:3538-163622-0000": 0.25,
+       "librispeech-other:2609-156975-0013": 0.312,
+       "librispeech-other:3331-159605-0018": 0.211,
+       "librispeech-other:1998-29454-0019": 0.308,
+       "librispeech-other:2609-156975-0037": 0.45,
+       "librispeech-other:5764-299665-0095": 0.333,
+       "librispeech-other:3538-163622-0021": 1.0,
+       "librispeech-other:2414-128291-0000": 0.4,
+       "librispeech-other:3997-180297-0031": 0.25,
+       "librispeech-other:4852-28311-0026": 0.444,
+       "librispeech-other:5484-24318-0033": 0.231,
+       "librispeech-other:1998-29454-0017": 0.545,
+       "librispeech-other:4198-12259-0042": 0.25,
+       "librispeech-other:8131-117017-0015": 0.333,
+       "librispeech-other:367-130732-0010": 0.5,
+       "librispeech-other:3005-163391-0025": 0.238,
+       "librispeech-other:533-1066-0018": 0.308,
+       "librispeech-other:533-131564-0024": 0.375,
+       "librispeech-other:1688-142285-0066": 0.444,
+       "librispeech-other:6128-63244-0010": 0.231,
+       "librispeech-other:8188-269288-0010": 0.25,
+       "librispeech-other:7105-2340-0027": 0.333,
+       "librispeech-other:7902-96595-0004": 0.5,
+       "librispeech-other:8461-281231-0010": 0.333,
+       "librispeech-other:2414-159411-0035": 0.25,
+       "librispeech-other:6070-86745-0005": 0.4,
+       "librispeech-other:1998-29455-0031": 0.263,
+       "librispeech-other:3005-163391-0010": 0.32,
+       "librispeech-other:533-131564-0001": 0.238,
+       "librispeech-other:3997-182399-0016": 0.5,
+       "librispeech-other:7018-75788-0009": 0.286,
+       "librispeech-other:2414-159411-0026": 0.6,
+       "librispeech-other:7975-280085-0010": 0.208,
+       "librispeech-other:6070-63485-0018": 0.667,
+       "librispeech-other:2414-128292-0011": 0.429,
+       "librispeech-other:2414-128291-0014": 0.4,
+       "librispeech-other:7902-96595-0022": 0.4,
+       "librispeech-other:7902-96592-0046": 0.429,
+       "librispeech-other:2609-169640-0005": 0.421,
+       "librispeech-other:5764-299665-0047": 1.0,
+       "librispeech-other:6432-63723-0033": 0.222,
+       "librispeech-other:1998-29454-0009": 0.667,
+       "librispeech-other:2609-169640-0009": 0.238,
+       "librispeech-other:3997-182399-0018": 0.417,
+       "librispeech-other:4852-28330-0025": 0.286,
+       "librispeech-other:3331-159605-0033": 0.25
+      },
+      "non_english_count": 11,
+      "fallback_items": 4,
+      "hypotheses_with_digits": 21,
+      "timestamps_ok": true,
+      "timestamp_violations": 0,
+      "total_words": 10840,
+      "features_ok": true,
+      "seed": 2,
+      "peak_process_vram_mib": 1472,
+      "foreign_gpu_peak_mib": 307,
+      "model_snapshot": "536b0662742c02347bc0e980a01041f333bce120"
+     }
+    ]
+   },
+   "large-v3-turbo": {
+    "wer_mean": 0.038952337444799756,
+    "wer_min": 0.038556418455915946,
+    "wer_max": 0.039744175422567384,
+    "loops_mean": 0.3333333333333333,
+    "short_appends_mean": 3.6666666666666665,
+    "hypotheses_varying_across_seeds": 1,
+    "varying_without_fallback": [],
+    "standalone_peak_vram_mib": 2720,
+    "per_seed": [
+     {
+      "utterances": 600,
+      "errors": 422,
+      "ref_words": 10945,
+      "wer": 0.038556418455915946,
+      "wer_v3_simple": 0.04823713522967873,
+      "wer_quote_aware": 0.04611985639326153,
+      "wer_without_loops": 0.038556418455915946,
+      "loops": {},
+      "loop_count": 0,
+      "short_appends": {
+       "librispeech-other:3528-168669-0126": "lavon",
+       "librispeech-other:8188-269288-0050": "easily",
+       "librispeech-other:3005-163391-0002": "himself",
+       "librispeech-other:367-293981-0006": "one"
+      },
+      "short_append_count": 4,
+      "quote_aware_loop_count": 0,
+      "quote_aware_short_append_count": 4,
+      "high_wer_unflagged": {
+       "librispeech-other:6938-70848-0021": 0.222,
+       "librispeech-other:3538-142836-0008": 1.0,
+       "librispeech-other:3997-182399-0015": 0.312,
+       "librispeech-other:2609-169640-0004": 0.304,
+       "librispeech-other:4198-12259-0018": 0.25,
+       "librispeech-other:6938-70848-0023": 0.333,
+       "librispeech-other:2414-159411-0014": 0.231,
+       "librispeech-other:4852-28311-0008": 0.286,
+       "librispeech-other:2609-169640-0017": 0.3,
+       "librispeech-other:3331-159605-0034": 0.6,
+       "librispeech-other:3331-159605-0019": 0.25,
+       "librispeech-other:2414-159411-0034": 0.333,
+       "librispeech-other:3997-180294-0023": 0.333,
+       "librispeech-other:2609-169640-0023": 0.273,
+       "librispeech-other:7975-280076-0005": 0.214,
+       "librispeech-other:2609-156975-0013": 0.312,
+       "librispeech-other:5764-299665-0095": 0.333,
+       "librispeech-other:3538-163622-0021": 0.222,
+       "librispeech-other:4852-28311-0026": 0.333,
+       "librispeech-other:367-130732-0010": 0.5,
+       "librispeech-other:2414-128292-0001": 0.25,
+       "librispeech-other:1998-29454-0032": 0.5,
+       "librispeech-other:533-131564-0024": 0.375,
+       "librispeech-other:8188-269290-0028": 0.429,
+       "librispeech-other:1998-29455-0031": 0.263,
+       "librispeech-other:3997-182399-0016": 0.25,
+       "librispeech-other:6070-63485-0018": 0.333,
+       "librispeech-other:7902-96595-0022": 0.4,
+       "librispeech-other:7902-96592-0046": 0.429,
+       "librispeech-other:4852-28330-0004": 0.4,
+       "librispeech-other:2414-128291-0008": 0.5,
+       "librispeech-other:3331-159605-0033": 0.25
+      },
+      "non_english_count": 0,
+      "fallback_items": 1,
+      "hypotheses_with_digits": 12,
+      "timestamps_ok": true,
+      "timestamp_violations": 0,
+      "total_words": 10855,
+      "features_ok": true,
+      "seed": 0,
+      "peak_process_vram_mib": 2720,
+      "foreign_gpu_peak_mib": 465,
+      "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+     },
+     {
+      "utterances": 600,
+      "errors": 435,
+      "ref_words": 10945,
+      "wer": 0.039744175422567384,
+      "wer_v3_simple": 0.04943385805026236,
+      "wer_quote_aware": 0.04731657921384516,
+      "wer_without_loops": 0.03848273328434974,
+      "loops": {
+       "librispeech-other:3005-163391-0002": [
+        "repeat",
+        "appended"
+       ]
+      },
+      "loop_count": 1,
+      "short_appends": {
+       "librispeech-other:3528-168669-0126": "lavon",
+       "librispeech-other:8188-269288-0050": "easily",
+       "librispeech-other:367-293981-0006": "one"
+      },
+      "short_append_count": 3,
+      "quote_aware_loop_count": 1,
+      "quote_aware_short_append_count": 3,
+      "high_wer_unflagged": {
+       "librispeech-other:6938-70848-0021": 0.222,
+       "librispeech-other:3538-142836-0008": 1.0,
+       "librispeech-other:3997-182399-0015": 0.312,
+       "librispeech-other:2609-169640-0004": 0.304,
+       "librispeech-other:4198-12259-0018": 0.25,
+       "librispeech-other:6938-70848-0023": 0.333,
+       "librispeech-other:2414-159411-0014": 0.231,
+       "librispeech-other:4852-28311-0008": 0.286,
+       "librispeech-other:2609-169640-0017": 0.3,
+       "librispeech-other:3331-159605-0034": 0.6,
+       "librispeech-other:3331-159605-0019": 0.25,
+       "librispeech-other:2414-159411-0034": 0.333,
+       "librispeech-other:3997-180294-0023": 0.333,
+       "librispeech-other:2609-169640-0023": 0.273,
+       "librispeech-other:7975-280076-0005": 0.214,
+       "librispeech-other:2609-156975-0013": 0.312,
+       "librispeech-other:5764-299665-0095": 0.333,
+       "librispeech-other:3538-163622-0021": 0.222,
+       "librispeech-other:4852-28311-0026": 0.333,
+       "librispeech-other:367-130732-0010": 0.5,
+       "librispeech-other:2414-128292-0001": 0.25,
+       "librispeech-other:1998-29454-0032": 0.5,
+       "librispeech-other:533-131564-0024": 0.375,
+       "librispeech-other:8188-269290-0028": 0.429,
+       "librispeech-other:1998-29455-0031": 0.263,
+       "librispeech-other:3997-182399-0016": 0.25,
+       "librispeech-other:6070-63485-0018": 0.333,
+       "librispeech-other:7902-96595-0022": 0.4,
+       "librispeech-other:7902-96592-0046": 0.429,
+       "librispeech-other:4852-28330-0004": 0.4,
+       "librispeech-other:2414-128291-0008": 0.5,
+       "librispeech-other:3331-159605-0033": 0.25
+      },
+      "non_english_count": 0,
+      "fallback_items": 1,
+      "hypotheses_with_digits": 12,
+      "timestamps_ok": true,
+      "timestamp_violations": 0,
+      "total_words": 10868,
+      "features_ok": true,
+      "seed": 1,
+      "peak_process_vram_mib": 2656,
+      "foreign_gpu_peak_mib": 6639,
+      "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+     },
+     {
+      "utterances": 600,
+      "errors": 422,
+      "ref_words": 10945,
+      "wer": 0.038556418455915946,
+      "wer_v3_simple": 0.04823713522967873,
+      "wer_quote_aware": 0.04611985639326153,
+      "wer_without_loops": 0.038556418455915946,
+      "loops": {},
+      "loop_count": 0,
+      "short_appends": {
+       "librispeech-other:3528-168669-0126": "lavon",
+       "librispeech-other:8188-269288-0050": "easily",
+       "librispeech-other:3005-163391-0002": "himself",
+       "librispeech-other:367-293981-0006": "one"
+      },
+      "short_append_count": 4,
+      "quote_aware_loop_count": 0,
+      "quote_aware_short_append_count": 4,
+      "high_wer_unflagged": {
+       "librispeech-other:6938-70848-0021": 0.222,
+       "librispeech-other:3538-142836-0008": 1.0,
+       "librispeech-other:3997-182399-0015": 0.312,
+       "librispeech-other:2609-169640-0004": 0.304,
+       "librispeech-other:4198-12259-0018": 0.25,
+       "librispeech-other:6938-70848-0023": 0.333,
+       "librispeech-other:2414-159411-0014": 0.231,
+       "librispeech-other:4852-28311-0008": 0.286,
+       "librispeech-other:2609-169640-0017": 0.3,
+       "librispeech-other:3331-159605-0034": 0.6,
+       "librispeech-other:3331-159605-0019": 0.25,
+       "librispeech-other:2414-159411-0034": 0.333,
+       "librispeech-other:3997-180294-0023": 0.333,
+       "librispeech-other:2609-169640-0023": 0.273,
+       "librispeech-other:7975-280076-0005": 0.214,
+       "librispeech-other:2609-156975-0013": 0.312,
+       "librispeech-other:5764-299665-0095": 0.333,
+       "librispeech-other:3538-163622-0021": 0.222,
+       "librispeech-other:4852-28311-0026": 0.333,
+       "librispeech-other:367-130732-0010": 0.5,
+       "librispeech-other:2414-128292-0001": 0.25,
+       "librispeech-other:1998-29454-0032": 0.5,
+       "librispeech-other:533-131564-0024": 0.375,
+       "librispeech-other:8188-269290-0028": 0.429,
+       "librispeech-other:1998-29455-0031": 0.263,
+       "librispeech-other:3997-182399-0016": 0.25,
+       "librispeech-other:6070-63485-0018": 0.333,
+       "librispeech-other:7902-96595-0022": 0.4,
+       "librispeech-other:7902-96592-0046": 0.429,
+       "librispeech-other:4852-28330-0004": 0.4,
+       "librispeech-other:2414-128291-0008": 0.5,
+       "librispeech-other:3331-159605-0033": 0.25
+      },
+      "non_english_count": 0,
+      "fallback_items": 1,
+      "hypotheses_with_digits": 12,
+      "timestamps_ok": true,
+      "timestamp_violations": 0,
+      "total_words": 10855,
+      "features_ok": true,
+      "seed": 2,
+      "peak_process_vram_mib": 2720,
+      "foreign_gpu_peak_mib": 406,
+      "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+     }
+    ]
+   }
+  },
+  "delta_wer_speaker_ci": {
+   "diff": -0.03971372011573017,
+   "ci_low": -0.04648850759695364,
+   "ci_high": -0.03338712639157241
+  },
+  "delta_wer_utterance_ci": {
+   "diff": -0.03971372011573017,
+   "ci_low": -0.047806980781121056,
+   "ci_high": -0.03257687596090966
+  }
+ },
+ "stratum_b1": {
+  "models": {
+   "small": {
+    "wer_mean": 0.19157225488790097,
+    "wer_min": 0.1915154883120608,
+    "wer_max": 0.19166786175247383,
+    "macro_wer_mean": 0.17709061859866523,
+    "episodes_mean": 19.0,
+    "timestamp_violation_rate_max": 0.0,
+    "hypotheses_varying_across_seeds": 1,
+    "varying_without_fallback": [],
+    "standalone_peak_vram_mib": 1472,
+    "per_seed": [
+     {
+      "calls": 15,
+      "errors": 21367,
+      "ref_words": 111568,
+      "wer": 0.1915154883120608,
+      "macro_wer": 0.1769756656386265,
+      "long_loops": {
+       "earnings21:4359971": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 3,
+        "repeat_4gram_episodes": 2,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4360717": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 2,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4364366": {
+        "reasons": [
+         "local_repeat_4gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 0,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4366522": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4375653": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4384964": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4385072": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4385388": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4386541": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4387332": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4387383": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 2,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4397829": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 2,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       }
+      },
+      "loop_call_count": 12,
+      "total_loop_episodes": 19,
+      "runaway_calls": 0,
+      "v17_loop_calls": 15,
+      "short_append_count": 0,
+      "non_english_count": 0,
+      "fallback_calls": 1,
+      "timestamp_violations": 0,
+      "total_words": 95737,
+      "timestamp_violation_rate": 0.0,
+      "mean_vad_kept_ratio": 0.858,
+      "seed": 0,
+      "peak_process_vram_mib": 1472,
+      "foreign_gpu_peak_mib": 2194,
+      "model_snapshot": "536b0662742c02347bc0e980a01041f333bce120"
+     },
+     {
+      "calls": 15,
+      "errors": 21369,
+      "ref_words": 111568,
+      "wer": 0.19153341459916823,
+      "macro_wer": 0.17701196657337553,
+      "long_loops": {
+       "earnings21:4359971": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 3,
+        "repeat_4gram_episodes": 2,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4360717": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 2,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4364366": {
+        "reasons": [
+         "local_repeat_4gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 0,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4366522": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4375653": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4384964": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4385072": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4385388": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4386541": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4387332": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4387383": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 2,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4397829": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 2,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       }
+      },
+      "loop_call_count": 12,
+      "total_loop_episodes": 19,
+      "runaway_calls": 0,
+      "v17_loop_calls": 15,
+      "short_append_count": 0,
+      "non_english_count": 0,
+      "fallback_calls": 1,
+      "timestamp_violations": 0,
+      "total_words": 95719,
+      "timestamp_violation_rate": 0.0,
+      "mean_vad_kept_ratio": 0.858,
+      "seed": 1,
+      "peak_process_vram_mib": 1472,
+      "foreign_gpu_peak_mib": 2086,
+      "model_snapshot": "536b0662742c02347bc0e980a01041f333bce120"
+     },
+     {
+      "calls": 15,
+      "errors": 21384,
+      "ref_words": 111568,
+      "wer": 0.19166786175247383,
+      "macro_wer": 0.1772842235839936,
+      "long_loops": {
+       "earnings21:4359971": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 3,
+        "repeat_4gram_episodes": 2,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4360717": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 2,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4364366": {
+        "reasons": [
+         "local_repeat_4gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 0,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4366522": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4375653": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4384964": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4385072": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4385388": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4386541": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4387332": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4387383": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 2,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4397829": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 2,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       }
+      },
+      "loop_call_count": 12,
+      "total_loop_episodes": 19,
+      "runaway_calls": 0,
+      "v17_loop_calls": 15,
+      "short_append_count": 0,
+      "non_english_count": 0,
+      "fallback_calls": 1,
+      "timestamp_violations": 0,
+      "total_words": 95713,
+      "timestamp_violation_rate": 0.0,
+      "mean_vad_kept_ratio": 0.858,
+      "seed": 2,
+      "peak_process_vram_mib": 1472,
+      "foreign_gpu_peak_mib": 6574,
+      "model_snapshot": "536b0662742c02347bc0e980a01041f333bce120"
+     }
+    ]
+   },
+   "large-v3-turbo": {
+    "wer_mean": 0.18050576031359053,
+    "wer_min": 0.18040119030546392,
+    "wer_max": 0.18058045317653806,
+    "macro_wer_mean": 0.16669530179127437,
+    "episodes_mean": 15.333333333333334,
+    "timestamp_violation_rate_max": 0.0,
+    "hypotheses_varying_across_seeds": 3,
+    "varying_without_fallback": [],
+    "standalone_peak_vram_mib": 2752,
+    "per_seed": [
+     {
+      "calls": 15,
+      "errors": 20147,
+      "ref_words": 111568,
+      "wer": 0.18058045317653806,
+      "macro_wer": 0.16684871051327615,
+      "long_loops": {
+       "earnings21:4359971": {
+        "reasons": [
+         "local_repeat_4gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 0,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4360717": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4364366": {
+        "reasons": [
+         "local_repeat_4gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 0,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4366522": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4375653": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4385072": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4385388": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram",
+         "appended"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": true,
+        "trailing_insertions": 10
+       },
+       "earnings21:4386541": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4387332": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4387383": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 3,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 2,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4394084": {
+        "reasons": [
+         "appended"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 0,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": true,
+        "trailing_insertions": 21
+       },
+       "earnings21:4397829": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 2,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       }
+      },
+      "loop_call_count": 12,
+      "total_loop_episodes": 16,
+      "runaway_calls": 0,
+      "v17_loop_calls": 15,
+      "short_append_count": 0,
+      "non_english_count": 0,
+      "fallback_calls": 3,
+      "timestamp_violations": 0,
+      "total_words": 96290,
+      "timestamp_violation_rate": 0.0,
+      "mean_vad_kept_ratio": 0.858,
+      "seed": 0,
+      "peak_process_vram_mib": 2752,
+      "foreign_gpu_peak_mib": 6987,
+      "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+     },
+     {
+      "calls": 15,
+      "errors": 20142,
+      "ref_words": 111568,
+      "wer": 0.18053563745876955,
+      "macro_wer": 0.1667551876842712,
+      "long_loops": {
+       "earnings21:4359971": {
+        "reasons": [
+         "local_repeat_4gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 0,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4360717": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4364366": {
+        "reasons": [
+         "local_repeat_4gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 0,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4366522": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4375653": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4385072": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4385388": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram",
+         "appended"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": true,
+        "trailing_insertions": 10
+       },
+       "earnings21:4386541": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4387332": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4387383": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 2,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4394084": {
+        "reasons": [
+         "local_repeat_4gram",
+         "appended"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 0,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": true,
+        "trailing_insertions": 6
+       },
+       "earnings21:4397829": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 2,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       }
+      },
+      "loop_call_count": 12,
+      "total_loop_episodes": 15,
+      "runaway_calls": 0,
+      "v17_loop_calls": 15,
+      "short_append_count": 0,
+      "non_english_count": 0,
+      "fallback_calls": 3,
+      "timestamp_violations": 0,
+      "total_words": 96260,
+      "timestamp_violation_rate": 0.0,
+      "mean_vad_kept_ratio": 0.858,
+      "seed": 1,
+      "peak_process_vram_mib": 2752,
+      "foreign_gpu_peak_mib": 7489,
+      "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+     },
+     {
+      "calls": 15,
+      "errors": 20127,
+      "ref_words": 111568,
+      "wer": 0.18040119030546392,
+      "macro_wer": 0.1664820071762758,
+      "long_loops": {
+       "earnings21:4359971": {
+        "reasons": [
+         "local_repeat_4gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 0,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4360717": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4364366": {
+        "reasons": [
+         "local_repeat_4gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 0,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4366522": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4375653": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4385072": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4385388": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram",
+         "appended"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": true,
+        "trailing_insertions": 10
+       },
+       "earnings21:4386541": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4387332": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 1,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 1,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4387383": {
+        "reasons": [
+         "local_repeat_4gram",
+         "local_repeat_8gram"
+        ],
+        "episodes": 3,
+        "repeat_4gram_episodes": 1,
+        "repeat_8gram_episodes": 2,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       },
+       "earnings21:4397829": {
+        "reasons": [
+         "local_repeat_8gram"
+        ],
+        "episodes": 2,
+        "repeat_4gram_episodes": 0,
+        "repeat_8gram_episodes": 2,
+        "insertion_bursts": 0,
+        "runaway": false,
+        "appended": false,
+        "trailing_insertions": 0
+       }
+      },
+      "loop_call_count": 11,
+      "total_loop_episodes": 15,
+      "runaway_calls": 0,
+      "v17_loop_calls": 15,
+      "short_append_count": 0,
+      "non_english_count": 0,
+      "fallback_calls": 3,
+      "timestamp_violations": 0,
+      "total_words": 96271,
+      "timestamp_violation_rate": 0.0,
+      "mean_vad_kept_ratio": 0.858,
+      "seed": 2,
+      "peak_process_vram_mib": 2752,
+      "foreign_gpu_peak_mib": 6757,
+      "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+     }
+    ]
+   }
+  },
+  "delta_wer_recording_ci": {
+   "diff": -0.011066494574310446,
+   "ci_low": -0.015382467067025618,
+   "ci_high": -0.0067662643180817295
+  },
+  "delta_wer_macro_ci": {
+   "diff": -0.010395316807390842,
+   "ci_low": -0.013926535689011947,
+   "ci_high": -0.006975535938433235
+  },
+  "per_recording": [
+   {
+    "id": "earnings21:4344338",
+    "sector": "Conglomerate",
+    "audio_length_sec": 2721.169,
+    "ref_words": 6946,
+    "small_wer": 0.09300316729052692,
+    "turbo_wer": 0.08407716671465591,
+    "delta_wer": -0.008926000575871007
+   },
+   {
+    "id": "earnings21:4359971",
+    "sector": "Industrial Goods",
+    "audio_length_sec": 3759.944,
+    "ref_words": 9604,
+    "small_wer": 0.15857975843398583,
+    "turbo_wer": 0.15982923781757602,
+    "delta_wer": 0.0012494793835901852
+   },
+   {
+    "id": "earnings21:4360717",
+    "sector": "Consumer Goods",
+    "audio_length_sec": 4511.312,
+    "ref_words": 11915,
+    "small_wer": 0.18304657994125054,
+    "turbo_wer": 0.15694502727654217,
+    "delta_wer": -0.026101552664708372
+   },
+   {
+    "id": "earnings21:4364366",
+    "sector": "Basic Materials",
+    "audio_length_sec": 3506.05,
+    "ref_words": 8261,
+    "small_wer": 0.1427187991768551,
+    "turbo_wer": 0.13049267643142476,
+    "delta_wer": -0.012226122745430335
+   },
+   {
+    "id": "earnings21:4366522",
+    "sector": "Healthcare",
+    "audio_length_sec": 1817.901,
+    "ref_words": 4126,
+    "small_wer": 0.07174018419777024,
+    "turbo_wer": 0.06495395055744062,
+    "delta_wer": -0.006786233640329625
+   },
+   {
+    "id": "earnings21:4375653",
+    "sector": "Healthcare",
+    "audio_length_sec": 3472.184,
+    "ref_words": 9502,
+    "small_wer": 0.46463902336350243,
+    "turbo_wer": 0.4534834771627026,
+    "delta_wer": -0.011155546200799837
+   },
+   {
+    "id": "earnings21:4384964",
+    "sector": "Utilities",
+    "audio_length_sec": 4022.624,
+    "ref_words": 9886,
+    "small_wer": 0.5692899049160429,
+    "turbo_wer": 0.5533077078697147,
+    "delta_wer": -0.015982197046328195
+   },
+   {
+    "id": "earnings21:4385072",
+    "sector": "Technology",
+    "audio_length_sec": 2560.008,
+    "ref_words": 6503,
+    "small_wer": 0.11471628479163463,
+    "turbo_wer": 0.10318314624019684,
+    "delta_wer": -0.011533138551437797
+   },
+   {
+    "id": "earnings21:4385388",
+    "sector": "Consumer Goods",
+    "audio_length_sec": 4346.451,
+    "ref_words": 11384,
+    "small_wer": 0.07615952213633169,
+    "turbo_wer": 0.06561841180604357,
+    "delta_wer": -0.010541110330288123
+   },
+   {
+    "id": "earnings21:4386541",
+    "sector": "Services",
+    "audio_length_sec": 1097.1,
+    "ref_words": 2726,
+    "small_wer": 0.06713132795304476,
+    "turbo_wer": 0.06309611151870873,
+    "delta_wer": -0.004035216434336034
+   },
+   {
+    "id": "earnings21:4387332",
+    "sector": "Services",
+    "audio_length_sec": 1310.192,
+    "ref_words": 4038,
+    "small_wer": 0.0983159980188212,
+    "turbo_wer": 0.08494304110946013,
+    "delta_wer": -0.013372956909361064
+   },
+   {
+    "id": "earnings21:4387383",
+    "sector": "Financial",
+    "audio_length_sec": 2158.072,
+    "ref_words": 3673,
+    "small_wer": 0.16371721571830475,
+    "turbo_wer": 0.15527724838914603,
+    "delta_wer": -0.00843996732915872
+   },
+   {
+    "id": "earnings21:4394084",
+    "sector": "Technology",
+    "audio_length_sec": 1758.024,
+    "ref_words": 3636,
+    "small_wer": 0.27832783278327833,
+    "turbo_wer": 0.26081774844151084,
+    "delta_wer": -0.017510084341767485
+   },
+   {
+    "id": "earnings21:4397800",
+    "sector": "Conglomerate",
+    "audio_length_sec": 2771.672,
+    "ref_words": 7974,
+    "small_wer": 0.08615500376222723,
+    "turbo_wer": 0.08778530223225482,
+    "delta_wer": 0.0016302984700275885
+   },
+   {
+    "id": "earnings21:4397829",
+    "sector": "Conglomerate",
+    "audio_length_sec": 4472.768,
+    "ref_words": 11394,
+    "small_wer": 0.08881867649640161,
+    "turbo_wer": 0.07661927330173776,
+    "delta_wer": -0.012199403194663852
+   }
+  ]
+ },
+ "stratum_b2": {
+  "models": {
+   "small": {
+    "loop_windows_mean": 20.666666666666668,
+    "probe_hallucinations_mean": 0.0,
+    "standalone_peak_vram_mib": 1536,
+    "per_seed": [
+     {
+      "total_windows": 598,
+      "real_windows": 582,
+      "probe_windows": 16,
+      "loop_windows": {
+       "earnings21:4344338#w0003": [
+        "repeat_6gram"
+       ],
+       "earnings21:4344338#w0024": [
+        "repeat_6gram"
+       ],
+       "earnings21:4344338#w0042": [
+        "repeat_6gram"
+       ],
+       "earnings21:4344338#w0067": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0013": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0037": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0039": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0050": [
+        "repeat_4gram",
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0078": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0112": [
+        "repeat_4gram",
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0128": [
+        "repeat_4gram"
+       ],
+       "earnings21:4360717#w0011": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0029": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0030": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0037": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0146": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0052": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0088": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0092": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0102": [
+        "repeat_4gram"
+       ],
+       "earnings21:4364366#w0117": [
+        "repeat_4gram"
+       ]
+      },
+      "loop_window_count": 21,
+      "probe_hallucinations": {},
+      "probe_hallucination_count": 0,
+      "real_silent_eligible": 0,
+      "real_silent_hallucinations": 0,
+      "speech_active_empty_count": 0,
+      "non_english_real_windows": 0,
+      "fallback_windows": 14,
+      "timestamps_ok": true,
+      "timestamp_violations": 0,
+      "features_ok": true,
+      "seed": 0,
+      "peak_process_vram_mib": 1472,
+      "foreign_gpu_peak_mib": 414
+     },
+     {
+      "total_windows": 598,
+      "real_windows": 582,
+      "probe_windows": 16,
+      "loop_windows": {
+       "earnings21:4344338#w0003": [
+        "repeat_6gram"
+       ],
+       "earnings21:4344338#w0042": [
+        "repeat_6gram"
+       ],
+       "earnings21:4344338#w0067": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0013": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0037": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0039": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0050": [
+        "repeat_4gram",
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0078": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0112": [
+        "repeat_4gram",
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0128": [
+        "repeat_4gram"
+       ],
+       "earnings21:4360717#w0011": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0029": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0030": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0037": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0052": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0088": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0092": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0102": [
+        "repeat_4gram"
+       ],
+       "earnings21:4364366#w0117": [
+        "repeat_4gram"
+       ]
+      },
+      "loop_window_count": 19,
+      "probe_hallucinations": {},
+      "probe_hallucination_count": 0,
+      "real_silent_eligible": 0,
+      "real_silent_hallucinations": 0,
+      "speech_active_empty_count": 0,
+      "non_english_real_windows": 0,
+      "fallback_windows": 13,
+      "timestamps_ok": true,
+      "timestamp_violations": 0,
+      "features_ok": true,
+      "seed": 1,
+      "peak_process_vram_mib": 1472,
+      "foreign_gpu_peak_mib": 330
+     },
+     {
+      "total_windows": 598,
+      "real_windows": 582,
+      "probe_windows": 16,
+      "loop_windows": {
+       "earnings21:4344338#w0003": [
+        "repeat_6gram"
+       ],
+       "earnings21:4344338#w0024": [
+        "repeat_6gram"
+       ],
+       "earnings21:4344338#w0042": [
+        "repeat_6gram"
+       ],
+       "earnings21:4344338#w0067": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0013": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0037": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0039": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0050": [
+        "repeat_4gram",
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0078": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0112": [
+        "repeat_4gram",
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0128": [
+        "repeat_4gram"
+       ],
+       "earnings21:4360717#w0011": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0029": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0030": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0037": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0146": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0052": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0056": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0088": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0092": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0102": [
+        "repeat_4gram"
+       ],
+       "earnings21:4364366#w0117": [
+        "repeat_4gram"
+       ]
+      },
+      "loop_window_count": 22,
+      "probe_hallucinations": {},
+      "probe_hallucination_count": 0,
+      "real_silent_eligible": 0,
+      "real_silent_hallucinations": 0,
+      "speech_active_empty_count": 0,
+      "non_english_real_windows": 0,
+      "fallback_windows": 15,
+      "timestamps_ok": true,
+      "timestamp_violations": 0,
+      "features_ok": true,
+      "seed": 2,
+      "peak_process_vram_mib": 1536,
+      "foreign_gpu_peak_mib": 280
+     }
+    ]
+   },
+   "large-v3-turbo": {
+    "loop_windows_mean": 18.666666666666668,
+    "probe_hallucinations_mean": 0.0,
+    "standalone_peak_vram_mib": 2752,
+    "per_seed": [
+     {
+      "total_windows": 598,
+      "real_windows": 582,
+      "probe_windows": 16,
+      "loop_windows": {
+       "earnings21:4344338#w0003": [
+        "repeat_6gram"
+       ],
+       "earnings21:4344338#w0042": [
+        "repeat_6gram"
+       ],
+       "earnings21:4344338#w0067": [
+        "repeat_6gram"
+       ],
+       "earnings21:4344338#w0083": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0013": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0078": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0112": [
+        "repeat_4gram",
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0118": [
+        "repeat_4gram",
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0128": [
+        "repeat_4gram"
+       ],
+       "earnings21:4360717#w0011": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0015": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0029": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0030": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0037": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0146": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0052": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0085": [
+        "repeat_4gram"
+       ],
+       "earnings21:4364366#w0102": [
+        "repeat_4gram"
+       ]
+      },
+      "loop_window_count": 18,
+      "probe_hallucinations": {},
+      "probe_hallucination_count": 0,
+      "real_silent_eligible": 0,
+      "real_silent_hallucinations": 0,
+      "speech_active_empty_count": 0,
+      "non_english_real_windows": 0,
+      "fallback_windows": 13,
+      "timestamps_ok": true,
+      "timestamp_violations": 0,
+      "features_ok": true,
+      "seed": 0,
+      "peak_process_vram_mib": 2752,
+      "foreign_gpu_peak_mib": 6666
+     },
+     {
+      "total_windows": 598,
+      "real_windows": 582,
+      "probe_windows": 16,
+      "loop_windows": {
+       "earnings21:4344338#w0003": [
+        "repeat_6gram"
+       ],
+       "earnings21:4344338#w0042": [
+        "repeat_6gram"
+       ],
+       "earnings21:4344338#w0067": [
+        "repeat_6gram"
+       ],
+       "earnings21:4344338#w0083": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0013": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0078": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0112": [
+        "repeat_4gram",
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0118": [
+        "repeat_4gram",
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0128": [
+        "repeat_4gram"
+       ],
+       "earnings21:4360717#w0011": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0012": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0015": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0029": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0030": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0037": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0146": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0052": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0085": [
+        "repeat_4gram"
+       ],
+       "earnings21:4364366#w0102": [
+        "repeat_4gram"
+       ],
+       "earnings21:4364366#w0117": [
+        "repeat_6gram"
+       ]
+      },
+      "loop_window_count": 20,
+      "probe_hallucinations": {},
+      "probe_hallucination_count": 0,
+      "real_silent_eligible": 0,
+      "real_silent_hallucinations": 0,
+      "speech_active_empty_count": 0,
+      "non_english_real_windows": 0,
+      "fallback_windows": 12,
+      "timestamps_ok": true,
+      "timestamp_violations": 0,
+      "features_ok": true,
+      "seed": 1,
+      "peak_process_vram_mib": 2752,
+      "foreign_gpu_peak_mib": 502
+     },
+     {
+      "total_windows": 598,
+      "real_windows": 582,
+      "probe_windows": 16,
+      "loop_windows": {
+       "earnings21:4344338#w0003": [
+        "repeat_6gram"
+       ],
+       "earnings21:4344338#w0042": [
+        "repeat_6gram"
+       ],
+       "earnings21:4344338#w0067": [
+        "repeat_6gram"
+       ],
+       "earnings21:4344338#w0083": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0013": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0078": [
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0112": [
+        "repeat_4gram",
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0118": [
+        "repeat_4gram",
+        "repeat_6gram"
+       ],
+       "earnings21:4359971#w0128": [
+        "repeat_4gram"
+       ],
+       "earnings21:4360717#w0011": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0012": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0015": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0030": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0037": [
+        "repeat_6gram"
+       ],
+       "earnings21:4360717#w0146": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0052": [
+        "repeat_6gram"
+       ],
+       "earnings21:4364366#w0085": [
+        "repeat_4gram"
+       ],
+       "earnings21:4364366#w0102": [
+        "repeat_4gram"
+       ]
+      },
+      "loop_window_count": 18,
+      "probe_hallucinations": {},
+      "probe_hallucination_count": 0,
+      "real_silent_eligible": 0,
+      "real_silent_hallucinations": 0,
+      "speech_active_empty_count": 0,
+      "non_english_real_windows": 0,
+      "fallback_windows": 13,
+      "timestamps_ok": true,
+      "timestamp_violations": 0,
+      "features_ok": true,
+      "seed": 2,
+      "peak_process_vram_mib": 2752,
+      "foreign_gpu_peak_mib": 1117
+     }
+    ]
+   }
+  }
+ },
+ "vram_check": {
+  "dataset_sha256": "de086ee35cb822dc57a74f703d23655e93cd5ab27e68a68e07ea706463d66357",
+  "timestamp_utc": "2026-12-17T04:14:51.752442+00:00",
+  "in_process_delta": {
+   "small": {
+    "model": "small",
+    "model_snapshot": "536b0662742c02347bc0e980a01041f333bce120",
+    "torch_ctx_mib": 628,
+    "peak_process_vram_mib": 1376,
+    "delta_above_torch_ctx_mib": 748,
+    "calibrated_budget_mib": 1024,
+    "after_unload_vram_mib": 628,
+    "reclaimed_mib": 748,
+    "foreign_gpu_peak_mib": 224,
+    "load_seconds": 0.244
+   },
+   "large-v3-turbo": {
+    "model": "large-v3-turbo",
+    "model_snapshot": "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
+    "torch_ctx_mib": 628,
+    "peak_process_vram_mib": 2784,
+    "delta_above_torch_ctx_mib": 2156,
+    "calibrated_budget_mib": 2560,
+    "after_unload_vram_mib": 628,
+    "reclaimed_mib": 2156,
+    "foreign_gpu_peak_mib": 198,
+    "load_seconds": 0.709
+   }
+  },
+  "git_sha": "d00ac84e555f069a2a716df488090e8ca5ab4088",
+  "git_dirty": false,
+  "coresident_3model": {
+   "model": "large-v3-turbo",
+   "after_qwen3_vl_mib": 5354,
+   "after_clap_batch8_mib": 13916,
+   "with_all_3_models_mib": 16006,
+   "peak_3model_process_vram_mib": 16070,
+   "after_asr_unload_mib": 7056,
+   "after_all_unload_mib": 672,
+   "foreign_gpu_peak_mib": 224,
+   "combined_unload_and_cache_flush_drop_mib": 8950
+  },
+  "identity_verified": false
+ },
+ "abba_rtf": {
+  "dataset_sha256": "de086ee35cb822dc57a74f703d23655e93cd5ab27e68a68e07ea706463d66357",
+  "timestamp_utc": "2026-12-17T04:28:25.801021+00:00",
+  "order": [
+   "small",
+   "large-v3-turbo",
+   "large-v3-turbo",
+   "small",
+   "small",
+   "large-v3-turbo",
+   "large-v3-turbo",
+   "small",
+   "small",
+   "large-v3-turbo",
+   "large-v3-turbo",
+   "small"
+  ],
+  "runs": [
+   {
+    "run_index": 0,
+    "model": "small",
+    "items": 209,
+    "audio_seconds": 3892.194,
+    "wall_seconds": 39.5262,
+    "cpu_seconds": 81.0104,
+    "rtf": 0.010155,
+    "load_seconds": 0.793,
+    "total_words": 9227,
+    "fallback_items": 3,
+    "peak_process_vram_mib": 1472,
+    "foreign_gpu_peak_mib": 236,
+    "loadavg_before": 16.09,
+    "loadavg_after": 9.98,
+    "xid_check": 0,
+    "contaminated": false,
+    "display_gpu_process_count": 1,
+    "other_gpu_process_count": 0
+   },
+   {
+    "run_index": 1,
+    "model": "large-v3-turbo",
+    "items": 209,
+    "audio_seconds": 3892.194,
+    "wall_seconds": 42.0168,
+    "cpu_seconds": 82.6898,
+    "rtf": 0.010795,
+    "load_seconds": 0.909,
+    "total_words": 9279,
+    "fallback_items": 4,
+    "peak_process_vram_mib": 2720,
+    "foreign_gpu_peak_mib": 232,
+    "loadavg_before": 9.26,
+    "loadavg_after": 7.22,
+    "xid_check": 0,
+    "contaminated": false,
+    "display_gpu_process_count": 1,
+    "other_gpu_process_count": 0
+   },
+   {
+    "run_index": 2,
+    "model": "large-v3-turbo",
+    "items": 209,
+    "audio_seconds": 3892.194,
+    "wall_seconds": 41.8928,
+    "cpu_seconds": 82.6149,
+    "rtf": 0.010763,
+    "load_seconds": 0.944,
+    "total_words": 9279,
+    "fallback_items": 4,
+    "peak_process_vram_mib": 2720,
+    "foreign_gpu_peak_mib": 230,
+    "loadavg_before": 7.76,
+    "loadavg_after": 5.16,
+    "xid_check": 0,
+    "contaminated": false,
+    "display_gpu_process_count": 1,
+    "other_gpu_process_count": 0
+   },
+   {
+    "run_index": 3,
+    "model": "small",
+    "items": 209,
+    "audio_seconds": 3892.194,
+    "wall_seconds": 39.5541,
+    "cpu_seconds": 81.1641,
+    "rtf": 0.010162,
+    "load_seconds": 0.762,
+    "total_words": 9227,
+    "fallback_items": 3,
+    "peak_process_vram_mib": 1472,
+    "foreign_gpu_peak_mib": 245,
+    "loadavg_before": 5.16,
+    "loadavg_after": 4.52,
+    "xid_check": 0,
+    "contaminated": false,
+    "display_gpu_process_count": 1,
+    "other_gpu_process_count": 0
+   },
+   {
+    "run_index": 4,
+    "model": "small",
+    "items": 209,
+    "audio_seconds": 3892.194,
+    "wall_seconds": 39.7691,
+    "cpu_seconds": 81.3241,
+    "rtf": 0.010218,
+    "load_seconds": 0.736,
+    "total_words": 9227,
+    "fallback_items": 3,
+    "peak_process_vram_mib": 1472,
+    "foreign_gpu_peak_mib": 256,
+    "loadavg_before": 4.24,
+    "loadavg_after": 4.05,
+    "xid_check": 0,
+    "contaminated": false,
+    "display_gpu_process_count": 1,
+    "other_gpu_process_count": 0
+   },
+   {
+    "run_index": 5,
+    "model": "large-v3-turbo",
+    "items": 209,
+    "audio_seconds": 3892.194,
+    "wall_seconds": 45.9767,
+    "cpu_seconds": 85.5335,
+    "rtf": 0.011813,
+    "load_seconds": 1.04,
+    "total_words": 9279,
+    "fallback_items": 4,
+    "peak_process_vram_mib": 2720,
+    "foreign_gpu_peak_mib": 236,
+    "loadavg_before": 4.13,
+    "loadavg_after": 12.74,
+    "xid_check": 0,
+    "contaminated": false,
+    "display_gpu_process_count": 1,
+    "other_gpu_process_count": 0
+   },
+   {
+    "run_index": 6,
+    "model": "large-v3-turbo",
+    "items": 209,
+    "audio_seconds": 3892.194,
+    "wall_seconds": 46.497,
+    "cpu_seconds": 87.167,
+    "rtf": 0.011946,
+    "load_seconds": 1.413,
+    "total_words": 9279,
+    "fallback_items": 4,
+    "peak_process_vram_mib": 2720,
+    "foreign_gpu_peak_mib": 255,
+    "loadavg_before": 13.8,
+    "loadavg_after": 23.55,
+    "xid_check": 0,
+    "contaminated": false,
+    "display_gpu_process_count": 1,
+    "other_gpu_process_count": 0
+   },
+   {
+    "run_index": 7,
+    "model": "small",
+    "items": 209,
+    "audio_seconds": 3892.194,
+    "wall_seconds": 44.8589,
+    "cpu_seconds": 86.8594,
+    "rtf": 0.011525,
+    "load_seconds": 1.161,
+    "total_words": 9227,
+    "fallback_items": 3,
+    "peak_process_vram_mib": 1472,
+    "foreign_gpu_peak_mib": 234,
+    "loadavg_before": 24.78,
+    "loadavg_after": 31.13,
+    "xid_check": 0,
+    "contaminated": false,
+    "display_gpu_process_count": 1,
+    "other_gpu_process_count": 0
+   },
+   {
+    "run_index": 8,
+    "model": "small",
+    "items": 209,
+    "audio_seconds": 3892.194,
+    "wall_seconds": 42.6817,
+    "cpu_seconds": 84.3111,
+    "rtf": 0.010966,
+    "load_seconds": 0.884,
+    "total_words": 9227,
+    "fallback_items": 3,
+    "peak_process_vram_mib": 1472,
+    "foreign_gpu_peak_mib": 252,
+    "loadavg_before": 34.07,
+    "loadavg_after": 50.94,
+    "xid_check": 0,
+    "contaminated": false,
+    "display_gpu_process_count": 1,
+    "other_gpu_process_count": 0
+   },
+   {
+    "run_index": 9,
+    "model": "large-v3-turbo",
+    "items": 209,
+    "audio_seconds": 3892.194,
+    "wall_seconds": 43.725,
+    "cpu_seconds": 84.2405,
+    "rtf": 0.011234,
+    "load_seconds": 1.318,
+    "total_words": 9279,
+    "fallback_items": 4,
+    "peak_process_vram_mib": 2720,
+    "foreign_gpu_peak_mib": 237,
+    "loadavg_before": 61.54,
+    "loadavg_after": 67.07,
+    "xid_check": 0,
+    "contaminated": false,
+    "display_gpu_process_count": 1,
+    "other_gpu_process_count": 0
+   },
+   {
+    "run_index": 10,
+    "model": "large-v3-turbo",
+    "items": 209,
+    "audio_seconds": 3892.194,
+    "wall_seconds": 43.6884,
+    "cpu_seconds": 84.1111,
+    "rtf": 0.011225,
+    "load_seconds": 1.349,
+    "total_words": 9279,
+    "fallback_items": 4,
+    "peak_process_vram_mib": 2720,
+    "foreign_gpu_peak_mib": 239,
+    "loadavg_before": 66.86,
+    "loadavg_after": 64.41,
+    "xid_check": 0,
+    "contaminated": false,
+    "display_gpu_process_count": 1,
+    "other_gpu_process_count": 0
+   },
+   {
+    "run_index": 11,
+    "model": "small",
+    "items": 209,
+    "audio_seconds": 3892.194,
+    "wall_seconds": 41.2676,
+    "cpu_seconds": 82.9776,
+    "rtf": 0.010603,
+    "load_seconds": 0.859,
+    "total_words": 9227,
+    "fallback_items": 3,
+    "peak_process_vram_mib": 1472,
+    "foreign_gpu_peak_mib": 240,
+    "loadavg_before": 65.32,
+    "loadavg_after": 62.04,
+    "xid_check": 0,
+    "contaminated": false,
+    "display_gpu_process_count": 1,
+    "other_gpu_process_count": 0
+   }
+  ],
+  "any_contaminated": false,
+  "small_median_rtf": 0.0104105,
+  "small_min_rtf": 0.010155,
+  "small_max_rtf": 0.011525,
+  "turbo_median_rtf": 0.0112295,
+  "turbo_min_rtf": 0.010763,
+  "turbo_max_rtf": 0.011946,
+  "rtf_ratio_turbo_over_small": 1.0786705729792037,
+  "mann_whitney_p": 0.06493506493506493,
+  "profiles": {
+   "small": {
+    "model": "small",
+    "audio_seconds": 600.0,
+    "ablation": {
+     "vad0_ts0": {
+      "wall_s": 5.4992,
+      "cpu_s": 9.8171,
+      "cpu_ratio": 1.79,
+      "rtf": 0.009165,
+      "words": 1436,
+      "words_per_sec": 261.1
+     },
+     "vad1_ts0": {
+      "wall_s": 6.2969,
+      "cpu_s": 10.606,
+      "cpu_ratio": 1.68,
+      "rtf": 0.010495,
+      "words": 1438,
+      "words_per_sec": 228.4
+     },
+     "vad1_ts1": {
+      "wall_s": 6.3841,
+      "cpu_s": 10.6797,
+      "cpu_ratio": 1.67,
+      "rtf": 0.01064,
+      "words": 1437,
+      "words_per_sec": 225.1
+     }
+    }
+   },
+   "large-v3-turbo": {
+    "model": "large-v3-turbo",
+    "audio_seconds": 600.0,
+    "ablation": {
+     "vad0_ts0": {
+      "wall_s": 5.6384,
+      "cpu_s": 9.6895,
+      "cpu_ratio": 1.72,
+      "rtf": 0.009397,
+      "words": 1414,
+      "words_per_sec": 250.8
+     },
+     "vad1_ts0": {
+      "wall_s": 6.3021,
+      "cpu_s": 10.349,
+      "cpu_ratio": 1.64,
+      "rtf": 0.010504,
+      "words": 1428,
+      "words_per_sec": 226.6
+     },
+     "vad1_ts1": {
+      "wall_s": 6.2336,
+      "cpu_s": 10.264,
+      "cpu_ratio": 1.65,
+      "rtf": 0.010389,
+      "words": 1428,
+      "words_per_sec": 229.1
+     }
+    }
+   }
+  },
+  "e2e": {
+   "small": {
+    "model": "small",
+    "windows": 16,
+    "audio_seconds": 480.0,
+    "decode_s": 0.2141,
+    "asr_s": 4.7553,
+    "features_s": 0.0786,
+    "clap_s": 0.937,
+    "qwen3_vl_embed_s": 0.0979,
+    "total_s": 6.0829,
+    "asr_share_pct": 78.17
+   },
+   "large-v3-turbo": {
+    "model": "large-v3-turbo",
+    "windows": 16,
+    "audio_seconds": 480.0,
+    "decode_s": 0.2094,
+    "asr_s": 4.8921,
+    "features_s": 0.0774,
+    "clap_s": 0.9389,
+    "qwen3_vl_embed_s": 0.0837,
+    "total_s": 6.2015,
+    "asr_share_pct": 78.89
+   }
+  },
+  "git_sha": "d00ac84e555f069a2a716df488090e8ca5ab4088",
+  "git_dirty": false,
+  "identity_verified": false
+ },
+ "cpu_sanity": {
+  "dataset_sha256": "de086ee35cb822dc57a74f703d23655e93cd5ab27e68a68e07ea706463d66357",
+  "timestamp_utc": "2026-12-17T04:14:29.475984+00:00",
+  "models": {
+   "small": {
+    "model": "small",
+    "utterances": 15,
+    "audio_seconds": 71.71,
+    "load_seconds": 2.428,
+    "wall_seconds": 12.324,
+    "rtf": 0.1719,
+    "peak_rss_mib": 667.2,
+    "words": 186
+   },
+   "large-v3-turbo": {
+    "model": "large-v3-turbo",
+    "utterances": 15,
+    "audio_seconds": 71.71,
+    "load_seconds": 7.475,
+    "wall_seconds": 50.971,
+    "rtf": 0.7108,
+    "peak_rss_mib": 1684.1,
+    "words": 184
+   }
+  },
+  "git_sha": "d00ac84e555f069a2a716df488090e8ca5ab4088",
+  "git_dirty": false,
+  "identity_verified": false
+ },
+ "gates": {
+  "gate1_completeness_integrity": {
+   "pass": false,
+   "inconclusive": true
+  },
+  "gate2_quality_wer": {
+   "pass": true,
+   "details": {
+    "stratum_a_gain_ok": true,
+    "stratum_a_ci_excludes_0": true,
+    "stratum_a_every_seed_beats_small": true,
+    "stratum_b1_gain_ok": true,
+    "stratum_b1_ci_excludes_0": true,
+    "stratum_b1_every_seed_beats_small": true,
+    "stratum_b1_no_recording_regresses_gt_2pp": true
+   }
+  },
+  "gate3_reliability_loops_timestamps": {
+   "pass": true,
+   "details": {
+    "stratum_a_timestamps_100pct": true,
+    "stratum_b2_timestamps_100pct": true,
+    "stratum_b1_timestamps_ok": true,
+    "stratum_a_loops_ok": true,
+    "stratum_a_short_appends_ok": true,
+    "stratum_b1_loops_ok": true,
+    "stratum_b2_loops_ok": true,
+    "stratum_b2_silence_probes_ok": true
+   }
+  },
+  "gate4_vram_budget": {
+   "pass": false,
+   "details": {
+    "runtime_and_snapshots_verified": false,
+    "calibrated_budget_le_3584": true,
+    "coresident_peak_le_14336": false,
+    "unload_reclaims_vram": false
+   }
+  },
+  "gate5_throughput_abba_rtf": {
+   "pass": false,
+   "inconclusive": true,
+   "details": {
+    "runtime_and_snapshots_verified": false,
+    "abba_complete": true,
+    "abba_uncontaminated": true,
+    "process_identities_sampled_during_all_runs": false,
+    "turbo_median_rtf_le_0_10": true,
+    "turbo_rtf_le_2x_small": true,
+    "limiter_and_e2e_recorded": false
+   }
+  },
+  "all_gates_pass": false,
+  "cpu_global_default_ok": false,
+  "decision": "KEEP_SMALL"
+ }
+}

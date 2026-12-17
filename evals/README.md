@@ -917,6 +917,243 @@ identical in OmniEVIE runtime code to the rebased commits).
   is now met; production default remains `Qwen/Qwen3-VL-Embedding-2B` until `#10` prerequisites
   #1 (per-kind score calibration) and #3 (GPU yield leases and hybrid storage keys) are met.
 
+## `media-index#35` Held-Out GPU ASR Default Evaluation (pre-registered 2026-12-16)
+
+In `#17`, `faster-whisper` `large-v3-turbo` (CUDA `float16`, production decode) reached 2.10% WER
+with 0 loops in 3 seeds on the 200 LibriSpeech `test-clean` utterances of `#3` (vs `small` at
+3.15% CUDA `float16` / 3.40% CPU `int8`), peaking at 2720 MiB vs `small`'s 1312 MiB. Because
+those 200 read-speech utterances were the selection set, [`asr_heldout.py`](asr_heldout.py)
+evaluates `large-v3-turbo` against `small` on held-out public audio never used in `#3` or `#17`,
+using disjoint cache (`~/.cache/media-index/evals/asr-heldout-v1/`) and run storage
+(`~/.cache/media-index/evals/runs/asr-heldout-v1/`).
+
+```sh
+# gpu-eval venv; serialize GPU access; keep CPU thread caps <= 4
+P=~/.cache/media-index/venvs/gpu-eval/bin/python
+$P -I evals/asr_heldout.py build
+HF_HUB_OFFLINE=1 $P -I evals/asr_heldout.py run-all
+HF_HUB_OFFLINE=1 $P -I evals/asr_heldout.py vram-check
+HF_HUB_OFFLINE=1 $P -I evals/asr_heldout.py abba-rtf
+HF_HUB_OFFLINE=1 $P -I evals/asr_heldout.py cpu-sanity
+$P -I evals/asr_heldout.py report --out evals/results/asr_heldout_v1
+```
+
+**Systems under test (production decode preserved):**
+
+- Incumbent: `small` (`Systran/faster-whisper-small`, CUDA `float16`).
+- Challenger: `large-v3-turbo` (`mobiuslabsgmbh/faster-whisper-large-v3-turbo`, MIT CTranslate2
+  conversion of `openai/whisper-large-v3-turbo` mapped by `faster-whisper 1.2.1`, CUDA `float16`).
+- Both run through unmodified `FasterWhisperAsrBackend.transcribe(samples_16k, device="gpu")`
+  (`word_timestamps=True`, `vad_filter=True`, `condition_on_previous_text=True`,
+  `hallucination_silence_threshold=None`, default temperature fallback schedule). A non-mutating
+  `DecodeProbe` asserts production kwargs are unchanged and records per-segment `temperature`,
+  `compression_ratio`, `avg_logprob`, `info.duration`, and `info.duration_after_vad` (documenting
+  production Silero VAD silence compression without altering production settings).
+- Audio is cached in its native parquet byte format (`.flac` / native Earnings-21 format, never
+  re-encoded to `.wav`) and decoded with production `decode_audio_mono_16k` (PyAV in-process),
+  with a 4-clip-per-stratum parity check against `librosa.load`.
+
+**Held-out datasets (fixed before download, zero overlap with `#3`/`#17`, ~1.11 GiB total):**
+
+1. **Stratum A — `librispeech-test-other` (harder/accented short-form read speech):**
+   - Source: `openslr/librispeech_asr` `all/test.other/0000.parquet` (~333 MB), **CC BY 4.0**
+     (Panayotov et al., ICASSP 2015, OpenSLR SLR12). Downloaded directly as raw parquet (no
+     executable dataset scripts).
+   - Disjointness: assert zero speaker-ID and zero utterance-ID overlap with
+     `~/.cache/media-index/evals/audio-bakeoff-v1/dataset.json` (`test-clean`).
+   - Deterministic sampling (`SEED = 20261216`): sort speakers ascending and utterances by `id`
+     ascending; draw `600 // num_speakers` utterances per speaker (capped at availability), then
+     assign remainder deterministically across speakers with remaining utterances (`rng.sample`),
+     producing **600 utterances across all 33 speakers** (~1.1 h), frozen in shuffled manifest
+     order.
+2. **Stratum B1 — `earnings21-long-form` (real unsegmented multi-speaker long-form recordings):**
+   - Source: `distil-whisper/earnings21` `full/test-00000-of-00002-898460a55d4a6c5a.parquet` and
+     `full/test-00001-of-00002-86e85af4df8a40ca.parquet` (~773 MB total; mirror of Rev.ai
+     `revdotcom/speech-datasets` Earnings-21), **CC BY-SA 4.0** (Del Rio et al., Interspeech
+     2021). Raw parquet only; no Earnings-21 reference transcript text is committed to this MIT
+     repository.
+   - Deterministic sampling (`SEED = 20261216`): group the 44 full calls by `sector` (9 sectors,
+     sorted alphabetically, calls sorted by `file_id`); draw 1 call per sector first (9 calls,
+     no shortest-call bias), then draw 6 additional calls uniformly without replacement from the
+     remaining 35 calls → **15 independent real full recordings** (~11–13 h audio). Each full
+     recording is transcribed directly via `FasterWhisperAsrBackend.transcribe` to score exact
+     full-call WER and stress-test multi-window decoding.
+3. **Stratum B2 — Production 30 s overlapping windows + deterministic silence/noise probes:**
+   - The first 4 calls of Stratum B1 (sorted by `file_id`) sliced with production
+     `iter_audio_windows(window_sec=30.0, hop_sec=25.0)` (~400–550 real 30 s windows), PLUS 16
+     deterministic 30 s non-speech/silence probe windows (pure silence, `-55 dBFS` / `-48 dBFS`
+     pink-filtered noise, and low-level 60 Hz hum) so silence-hallucination detection is never
+     vacuous.
+   - Disclosure: `test-other` and `earnings21` are held out from `#3`/`#17` configuration
+     selection, but cannot be guaranteed absent from Whisper v3's upstream weakly-supervised
+     pretraining corpus.
+
+**Normalization, seeding, alignment, and metrics:**
+
+- **Primary normalizer:** `transformers.models.whisper.english_normalizer.EnglishTextNormalizer`
+  loaded with the official `openai/whisper-large-v3-turbo` `normalizer.json` (1,740 entries, MIT,
+  pinned SHA-256 `bf1c507dc8724ca9cf9903640dacfb69dae2f00edee4f21ceba106a7392f26dd`), with curly
+  apostrophes (`\u2019`/`\u2018`) mapped to `'` before normalization so contractions expand
+  identically. Assert `len(ref_words) > 0` and bracket-stripping removes `< 5%` of reference chars
+  per item. Secondary diagnostic normalizers: `#3` `_normalize` and `#17` `normalize_quotes`.
+- **Exact fast alignment:** exact word-level Levenshtein distance and `trailing_insertions` via
+  Myers bit-vector DP in pure Python `int` (bit-for-bit identical to `audio_bakeoff.word_errors`
+  and `asr_loops.trailing_insertions`), plus contiguous insertion-burst detection on aligned
+  opcodes.
+- **Seeds & checkpointing:** 3 fixed seeds `(0, 1, 2)` per model per stratum. Each
+  `(model, stratum, seed)` runs in a fresh process with `ctranslate2.set_random_seed(seed)` before
+  model load, writes per-item rows to `*.partial.jsonl` (flushed per item), atomically writes
+  `*.meta.json.tmp` → `*.meta.json`, and atomically renames `*.partial.jsonl` → `*.jsonl`.
+  Resume validates `run_problems` (completeness, zero errors, `dataset_sha256`, `model_snapshot`,
+  `seed`) before skipping; interrupted runs restart cleanly to preserve exact CTranslate2 sampler
+  state.
+- **Loop, short-append, language & timestamp checks:**
+  - Stratum A: exact `#17` `loop_reasons` (`repeat` 4-gram > ref, `runaway` ≥ max(5, ⌈25% ref⌉),
+    `appended` ≥ 3 trailing words) and `short_appends` (1–2 trailing words) on Whisper-normalized
+    words (plus `#17` quote-aware diagnostic).
+  - Stratum B1 (long-form episodes): `local_repeat_4gram` (any 4-gram with max count in any
+    50-word window of `hyp` > max(2, ref max 50-word window count)), `local_repeat_8gram` (any
+    8-gram with max count in any 200-word window of `hyp` > max(1, ref max 200-word window
+    count)), `insertion_burst` (contiguous unmatched insertion block ≥ 25 words), `runaway`
+    (`len(hyp) - len(ref) >= max(20, ceil(0.15 * len(ref)))`), and `appended`
+    (`trailing_insertions >= 5`). Also report exact `#17` `loop_reasons`, `short_appends`,
+    `language != "en"`, and sampled-segment counts as diagnostics.
+  - Stratum B2 (production 30 s windows + 16 silence probes): per-window `repeat` (4-gram ≥ 3×
+    or 6-gram ≥ 2×), `runaway_wpm` (`words >= 15` and `wpm > 350`), `silence_hallucination`
+    (≥ 3 words on silence probes or windows with `speech_ratio < 0.05` and `rms_dbfs <= -45`),
+    `language != "en"`, speech-active empty transcripts (`speech_ratio >= 0.30`, `rms_dbfs > -35`,
+    `words == 0`), and `compute_deterministic_features` finiteness.
+  - Word timestamps: every word checks `math.isfinite`, `0 <= start_sec <= end_sec <= duration + 0.5`,
+    and monotonic `start_sec`.
+- **Uncertainty:** 10,000-resample paired bootstrap 95% CIs (`SEED = 20261216`) on
+  `ΔWER = WER_turbo - WER_small`: speaker-clustered (resampling 33 whole speakers) on Stratum A
+  (utterance-level secondary); recording-level (resampling 15 recordings, both corpus-weighted
+  primary and equal-recording-weight macro diagnostic) on Stratum B1.
+
+**VRAM budget calibration (single pre-registered formula):**
+
+- In a fresh process after PyTorch initializes CUDA (`torch_ctx_mib`), load
+  `FasterWhisperAsrBackend("large-v3-turbo")` and run production-shaped inputs (Stratum A short
+  utterances + Stratum B2 30 s windows) while polling `nvidia-smi` every 50 ms to measure
+  `delta_above_torch_ctx_mib = peak_process_vram_mib - torch_ctx_mib` (capturing CTranslate2's
+  CUDA 12 `libcublas.so.12` overhead without double-counting PyTorch's CUDA context, matching
+  `CLAP_PEAK_VRAM_MIB` and `MOSS_4B_PEAK_VRAM_MIB`).
+- Set `WHISPER_PEAK_VRAM_MIB["large-v3-turbo"] = ceil_256(delta_above_torch_ctx_mib * 1.15)`
+  (`math.ceil(x / 256) * 256`; also aliased for `"turbo"`).
+- Realistic live 3-model co-resident peak check: in one process, load and exercise
+  `Qwen/Qwen3-VL-Embedding-2B` (batch-8 texts/images), `ParaSpeechClapCaptioner.caption_batch`
+  (8 × 30 s windows), and `FasterWhisperAsrBackend("large-v3-turbo")` (30 s windows), measure
+  process peak VRAM, and verify `asr.unload_gpu()` reclaims VRAM. Standalone raw peaks on A, B1,
+  and B2 are reported alongside as diagnostics.
+
+**ABBA RTF benchmark (`benchmark-checklist`):**
+
+- Deterministic timed slice: first 100 utterances of Stratum A (sorted by `id`) + the shortest
+  call of Stratum B2 sliced into production 30 s / 25 s-hop windows, pre-decoded into float32 RAM
+  before timing.
+- 6 timed runs per side (12 runs total) in strict ABBA order (`S, T, T, S, S, T, T, S, S, T, T, S`),
+  each in a fresh subprocess with `ctranslate2.set_random_seed(0)`, warming up 1 short utterance +
+  1 full 30 s window (discarded) without initializing a PyTorch CUDA context. Assert `errors == 0`,
+  `len(results) == n`, `total_words > 0`.
+- Poll competing non-GUI GPU compute processes (`> 0 MiB` foreign compute = contaminated), host
+  load, and kernel Xid faults (`dmesg`/`journalctl -k -b`; report `unavailable` if restricted,
+  never `0`). A contaminated session is discarded and re-run as a complete 12-run ABBA block.
+- Speed-difference claims use two-sided `scipy.stats.mannwhitneyu(..., method=PermutationMethod())`
+  at `α = 0.05` with smallest worthwhile effect `>= 10%` relative median RTF difference. A
+  separate unreported profile (`cProfile` + 3-point VAD/timestamp ablation + `nvidia-smi dmon` +
+  RTX 5090 bandwidth ceiling arithmetic) names the limiter, and a warmed E2E breakdown
+  (`decode + ASR + deterministic features + ParaSpeechCLAP + Qwen3-VL-Embedding-2B`) measures
+  ASR's share for both models.
+- Un-gated CPU `int8` sanity check (15 Stratum A utterances, 4 CPU threads): measure RTF, RSS,
+  and load time for `small` vs `large-v3-turbo` to inform `--cpu-only` default behavior.
+
+**Pre-registered decision rules (fixed before any held-out data is downloaded or evaluated):**
+
+Switch the GPU ASR default to `large-v3-turbo` **if and only if ALL FIVE GATES PASS**:
+
+1. **Completeness & integrity:** 0 exceptions across all 3 seeds on A, B1, and B2; 0 overlap with
+   `#3`/`#17`; `normalizer.json` SHA-256 verified; bracket-stripping `< 5%` per item.
+2. **Quality (Whisper English-normalized WER):**
+   - Stratum A (`test-other`, 600 utts / 33 speakers): 3-seed mean `ΔWER <= -0.0050` (≥ 0.50 pp
+     improvement), speaker-clustered 95% paired bootstrap `ci_high < 0`, and every individual
+     `turbo` seed beats `small`'s 3-seed mean WER.
+   - Stratum B1 (`earnings21`, 15 calls): 3-seed mean corpus `ΔWER <= -0.0050` (≥ 0.50 pp
+     improvement), recording-level 95% paired bootstrap `ci_high < 0`, every individual `turbo`
+     seed beats `small`'s 3-seed mean WER, and no recording's 3-seed mean regresses by `> +2.0 pp`.
+3. **Reliability, loops & timestamps (all 3 seeds):**
+   - Word timestamps: 100% finite, monotonic, and in range on production-length Strata A and B2;
+     on non-production full-recording B1, `turbo` violation word rate `<= small` and `< 0.01%`.
+   - Stratum A: `turbo` 3-seed mean `#17` loop count `<= max(small_mean, 1/3)` and `<= 1%` of
+     utterances in every seed; `short_appends` mean rate `<= max(small_mean_rate + 0.01, 0.02)`.
+   - Stratum B1: `turbo` 3-seed mean total long-form loop episodes `<= small` mean total episodes
+     (or `<= 1` non-runaway episode per seed if `small == 0`).
+   - Stratum B2: `turbo` 3-seed mean loop-window count `<= max(small_mean, 0.005 * windows)` and
+     silence-probe hallucination count `<= max(small_mean, 1)`.
+4. **VRAM budget (16 GiB coexistence):**
+   - Calibrated `WHISPER_PEAK_VRAM_MIB["large-v3-turbo"] <= 3,584 MiB` (`7168 + 3584 + turbo +
+     2048 <= 16,384 MiB`) **AND** live realistic 3-model co-resident peak `<= 14,336 MiB`, with
+     verified VRAM reclamation on `asr.unload_gpu()`.
+5. **Throughput (ABBA RTF):**
+   - Clean 12-run ABBA block: `turbo` median RTF `<= 0.10` AND `<= 2.0 * small_median_rtf`, with
+     named limiter and warmed E2E share.
+
+If all 5 gates pass: switch `DEFAULT_ASR_MODEL = "large-v3-turbo"` (binding
+`FasterWhisperAsrBackend.__init__` to `DEFAULT_ASR_MODEL`) if the CPU `int8` sanity check has
+`RTF <= 0.75` and `RSS <= 4 GiB`; otherwise keep `"small"` as the `--cpu-only` default while
+switching GPU-enabled daemons to `"large-v3-turbo"` (explicitly reflected in
+`audio_pipeline_signature`). If **any** gate fails or is inconclusive, keep
+`DEFAULT_ASR_MODEL = "small"` and record why in `evals/results/asr_heldout_v1.md`.
+
+**Implementation notes after registration**
+
+The comparison, samples, seeds, production decode, and numerical decision thresholds
+are from the pre-registration in `44a820e`. Use the host's shared GPU lock with
+`flock --close` for the GPU commands above. Completed runs are reusable only if the
+manifest, model snapshot, and decoder versions match. For a different condition, set
+`MEDIA_INDEX_ASR_HELDOUT_RUNS` to a fresh directory. To provision a fresh manifest
+without replacing the original inputs, also set `MEDIA_INDEX_ASR_HELDOUT_DATA`.
+An interrupted seed restarts
+with its registered random seed and retains the previous partial JSONL. A full-call
+restart replays that seed because CTranslate2 does not expose sampler state.
+
+The source files used for the December run came from LibriSpeech revision
+`71cacbfb7e2354c4226d01e70d77d5fca3d04ba1` and Earnings-21 revision
+`5956ebd0b2ba89bbff20e6a001415b23b27fd4cb`. The builder pins those revisions for
+future provisioning.
+
+The scorer pairs B1 timestamps by seed. A B1 episode joins overlapping repeat,
+insertion, and suffix spans. Repetition spans come from above-reference local windows.
+Insertion bursts use a minimum-edit alignment with the longest optimal suffix followed
+by match/substitution, deletion, and insertion precedence. The `#17` diagnostic uses
+the same trailing count as before.
+
+The December 2026 inference files share a clean source revision and record decoder
+versions, model snapshots, and the manifest SHA-256. The original manifest does not
+bind individual audio bytes and the run metadata does not bind the production
+decoder source bytes. The report preserves the measurements but does not certify
+the original files against the stricter completeness gate. New runs bind both.
+
+The December 2026 run's raw ABBA data records process identities at the start and end of
+each timed pass and samples aggregate foreign VRAM within each pass. It bounds the relative
+RTF on this block, but cannot establish a clean block throughout. The profile measures
+VAD and timestamp effects without resolving a GPU-side resource bottleneck. The
+co-resident unload sample followed an ASR unload and a PyTorch cache flush. The observed
+peak still applies, and only the standalone measurement isolates ASR reclamation. The
+report generator preserves these limitations. Future ABBA runs sample process identities
+throughout each pass, and future co-resident checks sample after the ASR unload before
+flushing PyTorch's cache.
+
+### Result (2026-12-17)
+
+Keep `small`. Turbo lowered Whisper-normalized WER on both held-out sets, and the
+co-resident process peak exceeded the registered memory cap.
+[Full evaluation report](results/asr_heldout_v1.md)
+
+All 18 quality runs completed from `d00ac84` on the same dataset manifest. A
+post-run SHA-256 check matched all 615 cached recordings and reference strings to
+the pinned source files. All 16 synthetic probes matched deterministic
+regeneration byte for byte.
+
 ## Extending for `media-index#2` (Full 4-Modality Bakeoff)
 
 `#2` plugs multi-vector and 4-modality encoders (`tencent/OmniEVIE-4B` in 64D
