@@ -412,7 +412,19 @@ def audio_pipeline_signature(options: AudioPipelineOptions) -> str:
         )
     )
     cap = options.captioner
-    cap_part = type(cap).__name__ if cap is not None else "DeterministicAcousticCaptioner"
+    if cap is None:
+        cap_part = "DeterministicAcousticCaptioner"
+    else:
+        custom_sig = getattr(cap, "pipeline_signature", None)
+        if isinstance(custom_sig, str) and custom_sig.strip():
+            if ";" in custom_sig or "|" in custom_sig:
+                raise ValueError(
+                    "audio captioner pipeline_signature must not contain ';' or '|': "
+                    f"{custom_sig!r}"
+                )
+            cap_part = custom_sig.strip()
+        else:
+            cap_part = type(cap).__name__
     return (
         f"audio-v1;asr={asr_part};captioner={cap_part};"
         f"window={options.window_sec}/{options.hop_sec};pause={options.min_pause_sec}"

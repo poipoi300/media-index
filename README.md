@@ -28,12 +28,16 @@ them needs to run anything in the background.
   `hf auth login` or set `HF_TOKEN`) group images by appearance, and
   `SmilingWolf/wd-eva02-large-tagger-v3` (`3072 MiB`, needs the `tagger` extra) is tuned for
   anime-style art. They have no text tower, so text queries fail with `unsupported_modality`.
-- Default audio models (`poipoi300/media-index#3`): the ParaSpeechCLAP voice captioner
-  when torch and transformers are installed (the `gpu` extra), and Whisper `small`
-  transcripts when faster-whisper imports (the `audio` extra). They run on the device the GPU
-  slot grants; admission reserves VRAM for whichever models a slot still has to load, and
-  eviction or a yield lease unloads them with the embedding model. See
-  [evals/results/audio_bakeoff_v1.md](evals/results/audio_bakeoff_v1.md).
+- Default audio models (`poipoi300/media-index#3`, `poipoi300/media-index#16`): the
+  ParaSpeechCLAP voice captioner when torch and transformers are installed (the `gpu` extra),
+  and Whisper `small` transcripts when faster-whisper imports (the `audio` extra). An opt-in
+  additive sound-description pass (`--audio-sound-captioner moss-4b` /
+  `MEDIA_INDEX_AUDIO_SOUND_CAPTIONER=moss-4b`, vendored `OpenMOSS-Team/MOSS-Audio-4B-Instruct`)
+  adds non-speech sound and music descriptions next to the voice tags. They run on the device
+  the GPU slot grants; admission reserves VRAM for whichever models a slot still has to load,
+  and eviction or a yield lease unloads them with the embedding model. See
+  [evals/results/audio_bakeoff_v1.md](evals/results/audio_bakeoff_v1.md) and
+  [evals/results/audio_sound_pass_v1.md](evals/results/audio_sound_pass_v1.md).
 - Planned clients:
   - **[Strata](https://github.com/lgse/strata)**: a "Contents" mode in Ctrl+K.
   - **[Mixed Media Spatial Renderer](https://github.com/poipoi300/Mixed-Media-Spatial-Renderer)**:
@@ -62,10 +66,13 @@ uv run media-index daemon --backend stub
 # Whisper transcripts (the audio extra); voice captions come with the gpu extra; opt out per model
 uv sync --extra audio --group dev
 uv run media-index daemon --asr none --audio-captioner deterministic
+
+# Optional additive non-speech sound & music descriptions next to voice tags (~12 GiB extra VRAM)
+uv run media-index daemon --audio-sound-captioner moss-4b
 ```
 
-The same options read `MEDIA_INDEX_BACKEND`, `MEDIA_INDEX_MODEL`, `MEDIA_INDEX_ASR` and
-`MEDIA_INDEX_AUDIO_CAPTIONER`. Bakeoff results and the
+The same options read `MEDIA_INDEX_BACKEND`, `MEDIA_INDEX_MODEL`, `MEDIA_INDEX_ASR`,
+`MEDIA_INDEX_AUDIO_CAPTIONER` and `MEDIA_INDEX_AUDIO_SOUND_CAPTIONER`. Bakeoff results and the
 decision rules behind them are in [evals/README.md](evals/README.md).
 
 Upgrading an index built before transparency compositing marks legacy image rows once and

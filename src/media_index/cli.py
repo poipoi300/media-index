@@ -28,6 +28,7 @@ from media_index.client import MediaIndexClient
 from media_index.gpu_manager import DEFAULT_IDLE_UNLOAD_S, GpuResourceManager
 from media_index.indexer import MediaIndexer
 from media_index.server import MediaIndexServer, default_db_path, default_socket_path
+from media_index.sound_captioners import CompositeAudioCaptioner, iter_gpu_audio_models
 from media_index.store import MediaIndexStore
 
 
@@ -94,6 +95,36 @@ def _resolve_captioner(cli_value: str | None) -> AudioCaptioner | None:
     )
 
 
+def _resolve_sound_captioner(cli_value: str | None) -> AudioCaptioner | None:
+    """``--audio-sound-captioner``/``MEDIA_INDEX_AUDIO_SOUND_CAPTIONER``: ``none`` (default)
+    or ``moss-4b`` (the ``media-index#16`` additive non-speech sound & music pass)."""
+    raw = (
+        cli_value
+        if cli_value is not None
+        else os.environ.get("MEDIA_INDEX_AUDIO_SOUND_CAPTIONER", "")
+    )
+    name = raw.strip().lower()
+    if not name or name == "none":
+        return None
+    if name == "moss-4b":
+        from media_index.sound_captioners import MossAudio4BCaptioner
+
+        return MossAudio4BCaptioner()
+    raise ValueError(f"Invalid audio sound captioner {raw!r}: expected 'none' or 'moss-4b'.")
+
+
+def _compose_audio_captioner(
+    voice_captioner: AudioCaptioner | None,
+    sound_captioner: AudioCaptioner | None,
+) -> AudioCaptioner | None:
+    """Combine voice and additive sound captioners while keeping single-pass defaults unchanged."""
+    if sound_captioner is None:
+        return voice_captioner
+    if voice_captioner is None:
+        return sound_captioner
+    return CompositeAudioCaptioner(voice_captioner, sound_captioner)
+
+
 def _resolve_peak_vram_mib(cli_value: int | None) -> int | None:
     if cli_value is not None:
         if cli_value < 0:
@@ -144,6 +175,7 @@ def _build_runtime(
     allow_gpu: bool = True,
     asr: AsrBackend | None = None,
     captioner: AudioCaptioner | None = None,
+    sound_captioner: AudioCaptioner | None = None,
     idle_unload_s: float | None = DEFAULT_IDLE_UNLOAD_S,
 ) -> tuple[MediaIndexStore, MediaIndexer]:
     backend = create_backend(
@@ -153,12 +185,11 @@ def _build_runtime(
         allow_gpu=allow_gpu,
     )
     store = MediaIndexStore(db_path)
+    effective_captioner = _compose_audio_captioner(captioner, sound_captioner)
     # Audio models share the GPU slot, so their memory counts toward admission and a yield
-    # lease or eviction unloads them with the embedding backend.
-    audio_gpu: list[GpuAudioModel] = []
-    for model in (asr, captioner):
-        if isinstance(model, GpuAudioModel):
-            audio_gpu.append(model)
+    # lease or eviction unloads them with the embedding backend. Expanding leaf GPU models
+    # ensures composite voice+sound captioners budget and evict each model individually.
+    audio_gpu: list[GpuAudioModel] = list(iter_gpu_audio_models(asr, effective_captioner))
 
     def unload_all() -> None:
         backend.unload_gpu()
@@ -184,7 +215,7 @@ def _build_runtime(
         store=store,
         backend=backend,
         gpu=gpu,
-        audio_options=AudioPipelineOptions(asr=asr, captioner=captioner),
+        audio_options=AudioPipelineOptions(asr=asr, captioner=effective_captioner),
     )
     return store, indexer
 
@@ -255,6 +286,14 @@ def _add_backend_arguments(parser: argparse.ArgumentParser) -> None:
         "'paraspeechclap' when torch and transformers are installed)",
     )
     parser.add_argument(
+        "--audio-sound-captioner",
+        choices=("none", "moss-4b"),
+        default=None,
+        help="Optional additive non-speech sound & music description pass next to voice tags "
+        "(default: MEDIA_INDEX_AUDIO_SOUND_CAPTIONER or 'none'; 'moss-4b' adds ~12 GiB VRAM "
+        "on GPU alongside the embedding and voice models)",
+    )
+    parser.add_argument(
         "--idle-unload-s",
         default=None,
         help="Seconds of inactivity with no queued jobs before unloading GPU models, "
@@ -319,6 +358,7 @@ def main(argv: list[str] | None = None) -> int:
             peak_vram = _resolve_peak_vram_mib(args.peak_vram_mib)
             asr = _resolve_asr(args.asr)
             captioner = _resolve_captioner(args.audio_captioner)
+            sound_captioner = _resolve_sound_captioner(args.audio_sound_captioner)
             idle_unload_s = _resolve_idle_unload_s(args.idle_unload_s)
         except ValueError as exc:
             parser.error(str(exc))
@@ -332,6 +372,7 @@ def main(argv: list[str] | None = None) -> int:
                 allow_gpu=not args.cpu_only,
                 asr=asr,
                 captioner=captioner,
+                sound_captioner=sound_captioner,
                 idle_unload_s=idle_unload_s,
             )
         except (RuntimeError, ValueError) as exc:

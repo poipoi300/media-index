@@ -92,6 +92,7 @@ from media_index.protocol import (
     V2SearchHit,
     validate_known_digests,
 )
+from media_index.sound_captioners import iter_gpu_audio_models
 from media_index.store import (
     IndexedFileWrite,
     MediaIndexStore,
@@ -2467,6 +2468,8 @@ class MediaIndexer:
         """Estimated cold-start load duration for one lazy audio model."""
         if model.peak_vram_mib <= 0:
             return 0.0
+        if model.peak_vram_mib > 6144:
+            return 10.0 if device == "gpu" else 15.0
         if device == "cpu":
             return 4.0
         return 1.5 if model.peak_vram_mib <= 2048 else 2.5
@@ -2484,8 +2487,10 @@ class MediaIndexer:
             if self._component_cold_load_seconds(comp, device) > 0.0:
                 flags.append(self._component_resident(comp, device))
         if with_audio:
-            for model in (self.audio_options.asr, self.audio_options.captioner):
-                if isinstance(model, GpuAudioModel) and model.peak_vram_mib > 0:
+            for model in iter_gpu_audio_models(
+                self.audio_options.asr, self.audio_options.captioner
+            ):
+                if model.peak_vram_mib > 0:
                     resident = (
                         bool(model.gpu_resident)
                         if device == "gpu"
@@ -2543,15 +2548,16 @@ class MediaIndexer:
                 if not self._component_resident(comp, dev):
                     load_s += self._component_cold_load_seconds(comp, dev)
         if audio_kinds:
-            for model in (self.audio_options.asr, self.audio_options.captioner):
-                if isinstance(model, GpuAudioModel):
-                    resident = (
-                        bool(model.gpu_resident)
-                        if audio_device == "gpu"
-                        else bool(getattr(model, "cpu_resident", False))
-                    )
-                    if not resident:
-                        load_s += self._audio_model_cold_load_seconds(model, audio_device)
+            for model in iter_gpu_audio_models(
+                self.audio_options.asr, self.audio_options.captioner
+            ):
+                resident = (
+                    bool(model.gpu_resident)
+                    if audio_device == "gpu"
+                    else bool(getattr(model, "cpu_resident", False))
+                )
+                if not resident:
+                    load_s += self._audio_model_cold_load_seconds(model, audio_device)
         return load_s
 
     def _cold_prior_seconds(
@@ -2573,6 +2579,7 @@ class MediaIndexer:
         cap = self.audio_options.captioner
         has_asr = asr is not None and not isinstance(asr, NullAsrBackend)
         has_neural_cap = cap is not None and not isinstance(cap, DeterministicAcousticCaptioner)
+        has_heavy_sound_cap = any(m.peak_vram_mib > 4096 for m in iter_gpu_audio_models(cap))
 
         if kind == "image":
             base_per_file = (0.04 if device == "gpu" else 0.35) * scale
@@ -2608,6 +2615,8 @@ class MediaIndexer:
             else:
                 sec_per_file = (0.05 if device == "gpu" else 0.10) * scale
                 bps = (4_000_000.0 if device == "gpu" else 1_500_000.0) / scale
+            if has_heavy_sound_cap:
+                bps /= 6.0 if device == "gpu" else 12.0
             return _ColdPrior(sec_per_file=sec_per_file, bytes_per_sec=bps).estimate(files, n_bytes)
 
         if kind == "video":
@@ -2617,6 +2626,8 @@ class MediaIndexer:
                 bps = (4_000_000.0 if device == "gpu" else 650_000.0) / scale
             else:
                 bps = (6_000_000.0 if device == "gpu" else 1_000_000.0) / scale
+            if has_heavy_sound_cap:
+                bps /= 2.0 if device == "gpu" else 4.0
             return _ColdPrior(sec_per_file=sec_per_file, bytes_per_sec=bps).estimate(files, n_bytes)
 
         return files * ESTIMATED_SECONDS_BY_KIND.get(kind, ESTIMATED_SECONDS_PER_IMAGE)
