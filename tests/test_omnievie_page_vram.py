@@ -20,6 +20,7 @@ from evals.omnievie_page_vram import (  # noqa: E402
     compare_page_centroids,
     evaluate_gates,
     exact_mannwhitney_u_pvalue,
+    is_competing_compute_process,
     merge_peak,
     parse_nvidia_smi_compute_apps,
     render_markdown,
@@ -83,6 +84,10 @@ def test_parse_nvidia_smi_compute_apps_isolates_pid_and_ignores_na() -> None:
     mine, foreign = parse_nvidia_smi_compute_apps(sample, my_pid=1234)
     assert mine == 11432
     assert foreign == {5678: 2772}
+    # Baseline small desktop process (<512 MiB) is not competing load; large or new process is.
+    assert is_competing_compute_process(2929, 306, baseline_small_pids={2929}) is False
+    assert is_competing_compute_process(2929, 600, baseline_small_pids={2929}) is True
+    assert is_competing_compute_process(5678, 250, baseline_small_pids={2929}) is True
 
 
 def test_merge_peak_and_parity_invariants() -> None:

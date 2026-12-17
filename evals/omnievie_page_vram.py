@@ -388,6 +388,25 @@ def select_abba_mixed_indices(
 # --------------------------------------------------------------------------- NVML & GPU polling
 
 
+def _pid_comm(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return "unknown"
+
+
+def is_competing_compute_process(pid: int, peak_mib: int, *, baseline_small_pids: set[int]) -> bool:
+    """Return True when a foreign compute PID represents real competing GPU load.
+
+    Desktop/harness Chromium/Electron GPU processes (e.g. ``t3code``) register as ``C+G``
+    with ~200-350 MiB throughout the session; ignore baseline processes that stay < 512 MiB
+    while still reporting them transparently in ``foreign_compute_pids``.
+    """
+    if peak_mib >= 512:
+        return True
+    return pid not in baseline_small_pids
+
+
 def parse_nvidia_smi_compute_apps(stdout: str, *, my_pid: int) -> tuple[int | None, dict[int, int]]:
     """Parse ``nvidia-smi --query-compute-apps=pid,used_gpu_memory`` CSV into (mine, foreign)."""
     my_mib: int | None = None
@@ -1011,7 +1030,13 @@ def run_abba_throughput(
     times: dict[str, list[float]] = {s: [] for s in sides}
     cpu_per_wall: dict[str, list[float]] = {s: [] for s in sides}
     gpu_utils: dict[str, list[int]] = {s: [] for s in sides}
-    foreign_pids_seen: dict[str, int] = {}
+    # Record baseline small (<512 MiB) desktop C+G processes (e.g. compositor/Electron GPU)
+    # before timed windows so we only flag genuine competing compute loads as contamination.
+    pre_abba = _nvidia_smi_sample(my_pid=os.getpid())
+    baseline_small_pids = {
+        pid for pid, mib in pre_abba["foreign_compute_pids"].items() if int(mib) < 512
+    }
+    foreign_pids_seen: dict[int, int] = {}
     batch_hist: dict[str, Counter[int]] = {s: Counter() for s in sides}
     diffs: list[float] = []
     errors = 0
@@ -1049,7 +1074,7 @@ def run_abba_throughput(
                 gpu_utils[side].extend(mon.gpu_util_samples)
                 batch_hist[side] += active_counter
                 for fpid, fmib in mon.foreign_compute_max_mib.items():
-                    foreign_pids_seen[str(fpid)] = max(foreign_pids_seen.get(str(fpid), 0), fmib)
+                    foreign_pids_seen[fpid] = max(foreign_pids_seen.get(fpid, 0), fmib)
 
         # 64-photo non-regression check: confirm vram_budgeted still runs bs=8 batches.
         photo_check: dict[str, Any] = {}
@@ -1124,7 +1149,15 @@ def run_abba_throughput(
         "batch_size_counts_timed": {
             s: {str(k): v for k, v in sorted(c.items())} for s, c in batch_hist.items()
         },
-        "foreign_compute_pids_during_timed": foreign_pids_seen,
+        "foreign_compute_pids_during_timed": {
+            str(pid): {"comm": _pid_comm(pid), "peak_mib": mib}
+            for pid, mib in sorted(foreign_pids_seen.items())
+        },
+        "competing_compute_pids_during_timed": {
+            str(pid): {"comm": _pid_comm(pid), "peak_mib": mib}
+            for pid, mib in sorted(foreign_pids_seen.items())
+            if is_competing_compute_process(pid, mib, baseline_small_pids=baseline_small_pids)
+        },
         "errors": errors,
         "max_mean_vector_diff": round(max(diffs), 6) if diffs else None,
         "photo_non_regression_64": photo_check,
@@ -1203,7 +1236,7 @@ def evaluate_gates(
     if abba is not None:
         checks["abba_zero_errors"] = int(abba["errors"]) == 0
         checks["abba_no_foreign_gpu_contamination"] = not bool(
-            abba.get("foreign_compute_pids_during_timed")
+            abba.get("competing_compute_pids_during_timed")
         )
         checks["photo_bs8_preserved"] = (
             int(abba["photo_non_regression_64"]["vram_budgeted"]["max_batch_size_executed"]) == 8

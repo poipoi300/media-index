@@ -446,6 +446,7 @@ page_proc = proc_vram_mib()
 mode[0] = "photo"
 photo_recs = backend.encode_images_multi_vector(photos)
 torch.cuda.synchronize()
+model.processor.document_images = orig_doc_images
 
 # Compare a multi-size subset against bs=1 on the same loaded weights (no VRAM assertion here).
 bs1 = OmniEVIE4BBackend(model_id={MODEL_ID!r}, max_batch_size=1)
