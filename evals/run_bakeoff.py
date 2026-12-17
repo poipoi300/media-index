@@ -17,6 +17,7 @@ Then aggregate (CPU only) into ``evals/results``:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -25,12 +26,16 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
 
 _REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(_REPO), str(_REPO / "src")]
+
+from evals.ovis_protocol import OVIS_LAST_TOKEN, OVIS_REVISION  # noqa: E402
 
 KINDS_ORDER = ("image", "page", "video", "text", "audio")
 TOP_K_SAVED = 100
@@ -61,6 +66,54 @@ def write_json(path: Path, payload: Any) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, indent=1, default=str), encoding="utf-8")
     os.replace(tmp, path)
+
+
+def check_condition(path: Path, expected: dict[str, Any], *, create: bool = False) -> None:
+    """Bind checkpoints and results to one condition in a dedicated directory."""
+    manifest = path / "condition.json"
+    if manifest.is_file() and json.loads(manifest.read_text(encoding="utf-8")) == expected:
+        return
+    if create and not any(path.iterdir()):
+        write_json(manifest, expected)
+        return
+    raise ValueError(f"Missing or mismatched condition in {path}; use a fresh run directory")
+
+
+def media_items(dataset: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        item
+        for item in dataset["items"]
+        if item["kind"] not in ("text", "audio") or not item.get("text")
+    ]
+
+
+def media_sha256(paths: list[Path]) -> str:
+    media_hash = hashlib.sha256()
+    for path in paths:
+        with path.open("rb") as source:
+            media_hash.update(hashlib.file_digest(source, "sha256").digest())
+    return media_hash.hexdigest()
+
+
+def ovis_mixed_condition(dataset: dict[str, Any]) -> dict[str, str]:
+    return {
+        "condition": OVIS_LAST_TOKEN,
+        "revision": OVIS_REVISION,
+        "dataset_sha256": hashlib.sha256(json.dumps(dataset, sort_keys=True).encode()).hexdigest(),
+        "media_sha256": media_sha256([Path(item["path"]) for item in media_items(dataset)]),
+    }
+
+
+def snapshot_media(paths: list[Path], directory: Path, expected_hash: str) -> list[Path]:
+    """Verify a private copy of the input bytes the encoder will actually open."""
+    copies = []
+    for index, source in enumerate(paths):
+        dest = directory / f"{index}{source.suffix}"
+        copyfile(source, dest)
+        copies.append(dest)
+    if media_sha256(copies) != expected_hash:
+        raise ValueError("Ovis media changed while preparing the input copy")
+    return copies
 
 
 def runtime_info() -> dict[str, Any]:
@@ -116,13 +169,33 @@ def run_model(
     from bakeoff_encoders import make_encoder
 
     enc = make_encoder(name)
-    single = enc.representation == "single_vector"
     mdir = run_dir / name
     mdir.mkdir(parents=True, exist_ok=True)
+    if name != OVIS_LAST_TOKEN:
+        _encode_model(name, enc, dataset, mdir, checkpoint_every=checkpoint_every)
+        return
+
+    condition = ovis_mixed_condition(dataset)
+    check_condition(mdir, condition, create=True)
+    with TemporaryDirectory(prefix="ovis-media-", dir=mdir) as media_dir:
+        snapshot = {**dataset, "items": [dict(item) for item in dataset["items"]]}
+        items = media_items(snapshot)
+        copies = snapshot_media(
+            [Path(item["path"]) for item in items], Path(media_dir), condition["media_sha256"]
+        )
+        for item, copy in zip(items, copies, strict=True):
+            item["path"] = str(copy)
+        _encode_model(name, enc, snapshot, mdir, checkpoint_every=checkpoint_every)
+
+
+def _encode_model(
+    name: str, enc: Any, dataset: dict[str, Any], mdir: Path, *, checkpoint_every: float
+) -> None:
+    single = enc.representation == "single_vector"
+    corrected_ovis = name == OVIS_LAST_TOKEN
     result_path = mdir / "result.json"
     result: dict[str, Any] = json.loads(result_path.read_text()) if result_path.exists() else {}
     result.update({"model": name, "model_id": enc.model_id, "representation": enc.representation})
-
     t0 = time.perf_counter()
     enc.load()
     result["load_seconds"] = round(time.perf_counter() - t0, 2)
@@ -140,6 +213,7 @@ def run_model(
         ckpt = mdir / f"reps-{kind}.npz"
         done = load_reps(ckpt, single_vector=single)
         before = len(done)
+
         stats = enc.encode_kind(
             kind,
             items,
@@ -161,7 +235,8 @@ def run_model(
         elif prev:
             result["encode"][kind] = prev
         corpus.update(done)
-        write_json(result_path, result)
+        if not corrected_ovis:
+            write_json(result_path, result)
         print(
             f"[{name}] {kind}: {len(done)}/{len(items)} encoded, {result['encode'].get(kind)}",
             flush=True,
@@ -170,6 +245,12 @@ def run_model(
     t0 = time.perf_counter()
     q_texts = [q["query"] for q in dataset["queries"]]
     q_reps = enc.encode_queries(q_texts)
+    if corrected_ovis and (
+        corpus.keys() != kinds.keys()
+        or len(corpus) != len(dataset["items"])
+        or not all(np.isfinite(rep).all() for rep in (*corpus.values(), *q_reps))
+    ):
+        raise ValueError("Ovis mixed bakeoff requires complete, finite embeddings")
     result["query_encode_seconds"] = round(time.perf_counter() - t0, 2)
     rankings: dict[str, Any] = {}
     for q, rep in zip(dataset["queries"], q_reps, strict=True):
@@ -194,7 +275,11 @@ def run_model(
                 (i + 1 for i, u in enumerate(alt_order) if u in rel), None
             )
         rankings[q["query_id"]] = row
-    write_json(mdir / "rankings.json", rankings)
+    if corrected_ovis:
+        # Publish ranks with their completion metadata in one atomic replacement.
+        result["rankings"] = rankings
+    else:
+        write_json(mdir / "rankings.json", rankings)
     result["num_corpus"] = len(corpus)
     result["missing_items"] = sorted(set(kinds) - set(corpus))
 
@@ -347,8 +432,22 @@ def build_report(dataset: dict[str, Any], run_dir: Path, models: list[str]) -> d
     }
     pqs = {}
     for name in models:
-        res = json.loads((run_dir / name / "result.json").read_text())
-        rankings = json.loads((run_dir / name / "rankings.json").read_text())
+        mdir = run_dir / name
+        if name == OVIS_LAST_TOKEN:
+            check_condition(mdir, ovis_mixed_condition(dataset))
+        res = json.loads((mdir / "result.json").read_text())
+        if name == OVIS_LAST_TOKEN:
+            rankings = res.pop("rankings", None)
+            if (
+                res.get("model") != name
+                or res.get("num_corpus") != len(dataset["items"])
+                or res.get("missing_items") != []
+                or not isinstance(rankings, dict)
+                or rankings.keys() != {q["query_id"] for q in queries}
+            ):
+                raise ValueError("Ovis mixed bakeoff results are incomplete")
+        else:
+            rankings = json.loads((mdir / "rankings.json").read_text())
         pq = per_query_metrics(rankings, queries)
         pqs[name] = pq
         kinds = sorted({row["kind"] for row in pq.values()}, key=KINDS_ORDER.index)
@@ -397,6 +496,10 @@ def _counts(per_kind: dict[str, int]) -> str:
 
 def render_markdown(report: dict[str, Any], runtime: dict[str, Any]) -> str:
     models = report["models"]
+    model_labels = {
+        name: name if name == OVIS_LAST_TOKEN else model["model_id"]
+        for name, model in models.items()
+    }
     kinds = [k for k in KINDS_ORDER if any(k in m["metrics"]["per_kind"] for m in models.values())]
     lines = [
         f"# Live GPU retrieval bakeoff: `{report['dataset']}` (`media-index#2`)",
@@ -412,8 +515,9 @@ def render_markdown(report: dict[str, Any], runtime: dict[str, Any]) -> str:
         + " |",
         "|---|---:|---:|---:|" + "---:|" * len(kinds),
     ]
-    for m in sorted(models.values(), key=lambda m: -m["metrics"]["macro_mrr"]):
+    for key, m in sorted(models.items(), key=lambda entry: -entry[1]["metrics"]["macro_mrr"]):
         mt = m["metrics"]
+        name = model_labels[key]
         cells = [
             f"{mt['per_kind'][k]['rr']:.3f} / {mt['per_kind'][k]['r10']:.2f}"
             if k in mt["per_kind"]
@@ -421,7 +525,7 @@ def render_markdown(report: dict[str, Any], runtime: dict[str, Any]) -> str:
             for k in kinds
         ]
         lines.append(
-            f"| `{m['model_id']}` | **{mt['macro_mrr']:.3f}** | {mt['macro_recall_at_10']:.3f} | "
+            f"| `{name}` | **{mt['macro_mrr']:.3f}** | {mt['macro_recall_at_10']:.3f} | "
             f"{mt['macro_recall_at_1']:.3f} | " + " | ".join(cells) + " |"
         )
     if "paired_vs_omnievie" in report:
@@ -434,7 +538,7 @@ def render_markdown(report: dict[str, Any], runtime: dict[str, Any]) -> str:
         ]
         for name, d in report["paired_vs_omnievie"].items():
             lines.append(
-                f"| `{models[name]['model_id']}` | {_delta(d['rr'], 3)} | {_delta(d['r10'], 3)} |"
+                f"| `{model_labels[name]}` | {_delta(d['rr'], 3)} | {_delta(d['r10'], 3)} |"
             )
     lines += [
         "",
@@ -445,7 +549,7 @@ def render_markdown(report: dict[str, Any], runtime: dict[str, Any]) -> str:
         + " | Encode errors |",
         "|---|---:|---:|" + "---:|" * len(kinds) + "---:|",
     ]
-    for m in models.values():
+    for key, m in models.items():
         enc = m.get("encode", {})
         cells = [
             f"{enc[k]['files_per_sec']:.2f} ({enc[k]['peak_vram_mib']:.0f})" if k in enc else "n/a"
@@ -453,7 +557,7 @@ def render_markdown(report: dict[str, Any], runtime: dict[str, Any]) -> str:
         ]
         errs = sum(len(e.get("errors", [])) for e in enc.values())
         lines.append(
-            f"| `{m['model_id']}` | {m.get('load_seconds', 0):.0f} | "
+            f"| `{model_labels[key]}` | {m.get('load_seconds', 0):.0f} | "
             f"{m.get('resident_vram_mib', 0):.0f} | " + " | ".join(cells) + f" | {errs} |"
         )
     if any(m.get("exploratory") for m in models.values()):
@@ -473,11 +577,11 @@ def render_markdown(report: dict[str, Any], runtime: dict[str, Any]) -> str:
             "first_relevant_rank_within_kind": "within kind",
             "first_relevant_rank_general_query": "mixed, general query for video",
         }
-        for m in models.values():
+        for key, m in models.items():
             for field, e in m.get("exploratory", {}).items():
                 cells = [f"{e['per_kind_mrr'].get(k, float('nan')):.3f}" for k in kinds]
                 lines.append(
-                    f"| `{m['model_id']}` | {labels[field]} | {e['macro_mrr']:.3f} | "
+                    f"| `{model_labels[key]}` | {labels[field]} | {e['macro_mrr']:.3f} | "
                     + " | ".join(cells)
                     + " |"
                 )
@@ -516,6 +620,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--models", nargs="*", default=None)
     parser.add_argument("--checkpoint-every", type=float, default=120.0)
     parser.add_argument("--report", type=Path, default=None, help="Write <path>.json/.md and exit")
+    parser.add_argument("--nsynth-run-dir", type=Path, help="Passing NSynth run for corrected Ovis")
     parser.add_argument(
         "--gdn-kernel",
         choices=("torch", "fla"),
@@ -530,9 +635,18 @@ def main(argv: list[str] | None = None) -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from bakeoff_encoders import ENCODER_NAMES
 
+    models = args.models or list(ENCODER_NAMES)
+    if OVIS_LAST_TOKEN in models and args.report is None:
+        from evals.ovis_nsynth import require_pass
+
+        if args.nsynth_run_dir is None:
+            parser.error(f"{OVIS_LAST_TOKEN} requires --nsynth-run-dir")
+        try:
+            require_pass(args.nsynth_run_dir)
+        except ValueError as exc:
+            parser.error(str(exc))
     dataset = json.loads(args.dataset.read_text(encoding="utf-8"))
     args.run_dir.mkdir(parents=True, exist_ok=True)
-    models = args.models or list(ENCODER_NAMES)
     if args.report is not None:
         runtime = runtime_info()
         report = build_report(dataset, args.run_dir, models)

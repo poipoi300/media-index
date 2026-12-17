@@ -36,13 +36,14 @@ import time
 from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
 
 _HERE = Path(__file__).resolve().parent
 _REPO = _HERE.parent
-for _p in (str(_HERE), str(_REPO / "src")):
+for _p in (str(_HERE), str(_REPO), str(_REPO / "src")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -795,6 +796,86 @@ def _ranks(scores: np.ndarray, targets: list[int]) -> list[int]:
     ]
 
 
+def native_ovis_retrieval(data: dict[str, Any], run_dir: Path) -> list[int]:
+    """Rerun only corrected native Ovis on the original Clotho corpus and queries."""
+    from ovis_protocol import OVIS_MODEL_ID, OVIS_NATIVE, OVIS_REVISION
+    from run_bakeoff import (
+        check_condition,
+        load_reps,
+        media_sha256,
+        save_reps,
+        snapshot_media,
+        write_json,
+    )
+
+    clips = data["clotho"]
+    ids = [clip["id"] for clip in clips]
+    targets = [i for i, clip in enumerate(clips) if clip["query"]]
+    if not targets or len(set(ids)) != len(ids):
+        raise ValueError("Native Ovis requires queries and unique clip IDs")
+
+    # The original rank manifest covers IDs and query order. Also bind the raw audio cache
+    # to the actual clip bytes, so it cannot survive replacing a WAV at the same path.
+    audio_paths = [Path(clip["path"]) for clip in clips]
+    audio_hash = media_sha256(audio_paths)
+    out = run_dir / OVIS_NATIVE
+    out.mkdir(parents=True, exist_ok=True)
+    identity = {
+        "condition": OVIS_NATIVE,
+        "model_id": OVIS_MODEL_ID,
+        "revision": OVIS_REVISION,
+        "manifest": clotho_manifest(data),
+        "audio_sha256": audio_hash,
+    }
+    check_condition(out, identity, create=True)
+    result_path = out / "result.json"
+    if result_path.is_file():
+        saved = json.loads(result_path.read_text(encoding="utf-8"))
+        ranks = saved.get("ranks")
+        if (
+            any(saved.get(key) != value for key, value in identity.items())
+            or not isinstance(ranks, list)
+            or len(ranks) != len(targets)
+            or any(type(rank) is not int or not 1 <= rank <= len(ids) for rank in ranks)
+        ):
+            raise ValueError(f"Invalid native Ovis ranks in {result_path}")
+        return ranks
+
+    from bakeoff_encoders import OvisOmniEncoder
+
+    checkpoint = out / "clip-reps.npz"
+    docs = load_reps(checkpoint, single_vector=True)
+    if not docs.keys() <= set(ids):
+        raise ValueError("Unexpected audio IDs in native Ovis checkpoint")
+    with TemporaryDirectory(prefix="ovis-media-", dir=out) as media_dir:
+        copied_audio = snapshot_media(audio_paths, Path(media_dir), audio_hash)
+        remaining = [
+            (uid, copy) for uid, copy in zip(ids, copied_audio, strict=True) if uid not in docs
+        ]
+        enc = OvisOmniEncoder()
+        enc.load()
+        try:
+            last_save = time.monotonic()
+            for start in range(0, len(remaining), 4):
+                batch = remaining[start : start + 4]
+                reps = enc.encode_native_audio([decode(str(copy)) for _, copy in batch])
+                docs.update((uid, rep) for (uid, _), rep in zip(batch, reps, strict=True))
+                if time.monotonic() - last_save >= 120:
+                    save_reps(checkpoint, docs)
+                    last_save = time.monotonic()
+            save_reps(checkpoint, docs)
+            queries = np.stack(enc.encode_queries([clips[i]["query"] for i in targets]))
+        finally:
+            enc.unload()
+
+    scores = queries @ np.stack([docs[uid] for uid in ids]).T
+    if scores.shape != (len(targets), len(ids)) or not np.isfinite(scores).all():
+        raise ValueError("Incomplete or non-finite native Ovis scores")
+    ranks = _ranks(scores, targets)
+    write_json(result_path, {**identity, "ranks": ranks})
+    return ranks
+
+
 def retrieval(gdn_kernel: str = "torch") -> None:
     if gdn_kernel == "torch":
         sys.modules["fla"] = None  # type: ignore[assignment]
@@ -860,7 +941,7 @@ def retrieval(gdn_kernel: str = "torch") -> None:
         finally:
             backend.unload_gpu()
     if "ovis-native-audio" not in results:
-        enc = OvisOmniEncoder()
+        enc = OvisOmniEncoder(legacy=True)
         enc.load()
         try:
             docs = []
@@ -1186,6 +1267,9 @@ def main(argv: list[str] | None = None) -> int:
     asr.add_argument("--compute-type", default="float16")
     ret = sub.add_parser("retrieval")
     ret.add_argument("--gdn-kernel", choices=("torch", "fla"), default="torch")
+    native = sub.add_parser("native-ovis", help="Rerun only corrected Ovis on original Clotho")
+    native.add_argument("--run-dir", type=Path, required=True)
+    native.add_argument("--nsynth-run-dir", type=Path, required=True)
     rep = sub.add_parser("report")
     rep.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
@@ -1197,6 +1281,18 @@ def main(argv: list[str] | None = None) -> int:
         run_asr(args.model, args.device, args.compute_type)
     elif args.cmd == "retrieval":
         retrieval(args.gdn_kernel)
+    elif args.cmd == "native-ovis":
+        from evals.ovis_nsynth import require_pass
+
+        try:
+            require_pass(args.nsynth_run_dir)
+        except ValueError as exc:
+            parser.error(str(exc))
+        ranks = np.array(native_ovis_retrieval(load_dataset(), args.run_dir))
+        print(
+            f"Ovis native Clotho ({len(ranks)} queries): MRR {np.mean(1 / ranks):.3f} "
+            f"R@1 {np.mean(ranks == 1):.3f} R@10 {np.mean(ranks <= 10):.3f}"
+        )
     else:
         report(args.out)
     return 0
