@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -18,6 +19,11 @@ from urllib.parse import parse_qs, urlsplit
 from zipfile import BadZipFile
 
 import numpy as np
+
+if __package__ in (None, ""):
+    repo = Path(__file__).resolve().parents[1]
+    sys.path[:0] = [str(repo), str(repo / "src")]
+
 from evals.multimodal_eval import knn_correct_3d, pca_3d_project
 from evals.pca_gate import N_BOOT, TOLERANCE, K, bakeoff_items, paired_bootstrap_diff
 
