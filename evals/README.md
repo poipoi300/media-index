@@ -5,6 +5,9 @@ backends. Starts with the image-layout sub-gate (`poipoi300/media-index#6`) and 
 structured so the full 4-modality bakeoff (`poipoi300/media-index#2`) extends the
 same dataset split, deterministic 3D PCA evaluator, and hardware timing harness.
 
+The [V-JEPA 2.1 video evaluation protocol](vjepa_protocol.md) records the shared
+video cohort, offline scoring command and adoption gates for `#28`.
+
 ## Running the Image-Layout Sub-Gate (`#6`)
 
 Using an environment with `torch`, `transformers`, and `scipy` installed (for
