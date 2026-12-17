@@ -783,9 +783,9 @@ Report: [`results/audio_sound_pass_v1.md`](results/audio_sound_pass_v1.md)
 - **Shipped fixed-model voice-attribute preservation (all 432 CREMA-D + RAVDESS clips, dense
   `Qwen3-VL-Embedding-2B`):** `paraspeechclap+moss-4b-fixed` scores **`0.619`** vs `0.633` for
   `paraspeechclap` (`−0.014 [−0.036, +0.008]` clip-level, `[−0.035, +0.007]` actor-clustered —
-  passes the `<= −0.02` bar; `0` empty captions, `0` token-cap hits, `432/432` verbatim voice
-  prefix, and `+0.015` above fixed `moss-4b-fixed` alone at `0.604`). Exact emotion prompts
-  used in `evals/audio_sound_pass.py`: `anger` (`"A speaker with an angry tone."`), `disgust`
+  passes the `>= −0.02` (drop `<= 0.02`) bar; `0` empty captions, `0` token-cap hits, `432/432`
+  verbatim voice prefix, and `+0.015` above fixed `moss-4b-fixed` alone at `0.604`). Exact emotion
+  prompts used in `evals/audio_sound_pass.py`: `anger` (`"A speaker with an angry tone."`), `disgust`
   (`"A speaker with a disgusted tone."`), `fear` (`"A speaker with a fearful or scared tone."`),
   `happy` (`"A speaker with a happy or joyful tone."`), `neutral` (`"A speaker with a neutral or
   matter-of-fact tone."`), `sad` (`"A speaker with a sad or saddened tone."`), `calm` (`"A speaker

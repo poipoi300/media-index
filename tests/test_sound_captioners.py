@@ -404,14 +404,22 @@ def test_moss_captioner_load_options_mel_dtype_and_oom_releases_model_before_emp
     assert proc_calls[-1]["local_files_only"] is True
     assert proc_calls[-1]["mel_config"].mel_dtype == "fp32"
 
-    # 2. GPU always loads bf16 regardless of cpu_dtype.
+    # 2. Default CPU load (cpu_dtype="bfloat16") uses bf16 for both model and MelConfig.
+    cap_cpu_bf16 = MossAudio4BCaptioner(model_id="test/moss", local_files_only=True)
+    cap_cpu_bf16.warm("cpu")
+    assert cap_cpu_bf16.cpu_resident and not cap_cpu_bf16.gpu_resident
+    assert model_calls[-1]["dtype"] == "bf16"
+    assert moved_targets[-1] == "cpu"
+    assert proc_calls[-1]["mel_config"].mel_dtype == "bf16"
+
+    # 3. GPU always loads bf16 regardless of cpu_dtype.
     cap_cpu.warm("gpu")
     assert cap_cpu.gpu_resident
     assert model_calls[-1]["dtype"] == "bf16"
     assert moved_targets[-1] == "cuda"
     assert proc_calls[-1]["mel_config"].mel_dtype == "bf16"
 
-    # 3. OOM inside model.to("cuda") clears traceback frames and collects model BEFORE empty_cache.
+    # 4. OOM inside model.to("cuda") clears traceback frames and collects model BEFORE empty_cache.
     fail_on_to = True
     cap_oom = MossAudio4BCaptioner(local_files_only=True)
     with pytest.raises(RuntimeError, match="CUDA out of memory"):

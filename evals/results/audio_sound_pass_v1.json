@@ -1,6 +1,6 @@
 {
  "provenance": {
-  "git_head": "e5503bfdbb5e0ccf08d855eecb629bd3885d5f4e",
+  "git_head": "dd2089b2cf412826636320e626f139d8e1e34317",
   "seed": 20261204,
   "n_boot": 10000,
   "clotho_manifest_sha256": "206f270d9fd982d168b767574013f0639ffde684f5172ae788adc6ad0c6df4f9",
@@ -1067,7 +1067,6 @@
   ]
  },
  "upstream_inv_timescales_parity": {
-  "upstream_src_dir": "/home/tommy/.cache/media-index/src/MOSS-Audio",
   "zeroed_inv_timescales_absmax": 0.0,
   "zeroed_vs_issue3_cache_checked_ids": [
    "clotho:5597",
@@ -1078,6 +1077,7 @@
   "zeroed_vs_issue3_cache_exact_matches": 4,
   "restored_inv_timescales_absmax": 1.0,
   "restored_vs_vendored_exact_matches": 16,
-  "restored_vs_vendored_total_clips": 16
+  "restored_vs_vendored_total_clips": 16,
+  "upstream_repo": "OpenMOSS-Team/MOSS-Audio@66326e6"
  }
 }

@@ -1423,7 +1423,7 @@ def run_verify_fixed() -> None:
             torch.cuda.empty_cache()
 
         parity_out = {
-            "upstream_src_dir": str(MOSS_SRC),
+            "upstream_repo": "OpenMOSS-Team/MOSS-Audio@66326e6",
             "zeroed_inv_timescales_absmax": zeroed_absmax,
             "zeroed_vs_issue3_cache_checked_ids": check_4_ids,
             "zeroed_vs_issue3_cache_exact_matches": zeroed_matches,
@@ -1881,9 +1881,13 @@ def run_report(out_stem: Path) -> None:
         else None
     )
     parity_path = SOUND_PASS_RUNS / "upstream-parity.json"
-    parity_data: dict[str, Any] | None = (
-        json.loads(parity_path.read_text(encoding="utf-8")) if parity_path.exists() else None
-    )
+    parity_data: dict[str, Any] | None = None
+    if parity_path.exists():
+        raw_parity = json.loads(parity_path.read_text(encoding="utf-8"))
+        # Never leak local developer filesystem paths into committed eval JSON.
+        raw_parity.pop("upstream_src_dir", None)
+        raw_parity.setdefault("upstream_repo", "OpenMOSS-Team/MOSS-Audio@66326e6")
+        parity_data = raw_parity
 
     # Pre-registered gate evaluation for paraspeechclap+moss-4b.
     m4_q = qwen_clotho["paraspeechclap+moss-4b"]["vs_paraspeechclap"]
@@ -2186,6 +2190,8 @@ def run_report(out_stem: Path) -> None:
     run_gpu_util_str = f"{int(statistics.median(run_gpu_utils))}%" if run_gpu_utils else "n/a"
     lim_gpu_util = t8.get("limiter_profile_gpu_util_pct")
     lim_gpu_util_str = f"{lim_gpu_util}%" if lim_gpu_util is not None else "n/a"
+    step_d_cold_note = ", unwarmed Whisper first call" if e2e["whisper_small_gpu_s"] > 1.5 else ""
+    whisper_cold_suffix = " (cold first call)" if e2e["whisper_small_gpu_s"] > 1.5 else ""
     lines += [
         f"- **Timed Clotho speed (descriptive, {t8['n_runs']} runs x {t8['n_clips']} clips = "
         f"{t8['audio_seconds_per_run']} s audio/run, warmup excluded):** "
@@ -2197,10 +2203,10 @@ def run_report(out_stem: Path) -> None:
         f"Xid before/after `{xid_before_str}` / `{xid_after_str}`. "
         f"Limiter: {t8['limiter_note']}",
         f"- **Original `verify-prod` single-clip Step D (`{e2e['clip_id']}`, "
-        f"{e2e['audio_seconds']} s, unwarmed Whisper first call + short "
+        f"{e2e['audio_seconds']} s{step_d_cold_note} + short "
         f"{e2e['moss_4b_new_tokens']}-token MOSS output):** "
-        f"decode `{e2e['decode_s']} s`, Whisper small GPU `{e2e['whisper_small_gpu_s']} s` "
-        f"(cold first call), deterministic `{e2e['deterministic_features_s']} s`, "
+        f"decode `{e2e['decode_s']} s`, Whisper small GPU `{e2e['whisper_small_gpu_s']} s`"
+        f"{whisper_cold_suffix}, deterministic `{e2e['deterministic_features_s']} s`, "
         f"ParaSpeechCLAP `{e2e['paraspeechclap_gpu_s']} s`, "
         f"MOSS-4B `{e2e['moss_4b_gpu_s']} s` "
         f"({e2e['moss_4b_share_pct']}% of `{e2e['total_s']} s`), "
@@ -2208,6 +2214,8 @@ def run_report(out_stem: Path) -> None:
     ]
     if warmed_e2e_data is not None:
         wt = warmed_e2e_data["corpus_totals"]
+        w_gpu_util = warmed_e2e_data.get("gpu_util_median_pct")
+        w_gpu_util_str = f"{w_gpu_util}%" if w_gpu_util is not None else "n/a"
         lines.append(
             f"- **Warmed 8-clip E2E window breakdown ({warmed_e2e_data['n_clips']} stratified "
             f"Clotho clips, {warmed_e2e_data['total_audio_seconds']} s audio, explicit untimed "
@@ -2219,6 +2227,7 @@ def run_report(out_stem: Path) -> None:
             f"share **{warmed_e2e_data['median_clip_moss_4b_share_pct']}%**, median "
             f"`{warmed_e2e_data['median_clip_moss_4b_tokens']}` tokens/clip), "
             f"Qwen3-VL embed `{wt['qwen3_vl_embed_gpu_s']} s`; "
+            f"GPU util median `{w_gpu_util_str}`, "
             f"CPU loadavg before/after `{warmed_e2e_data['cpu_loadavg_before']}` / "
             f"`{warmed_e2e_data['cpu_loadavg_after']}`, "
             f"competing GPU compute samples `{warmed_e2e_data['competing_gpu_compute_samples']}`, "
