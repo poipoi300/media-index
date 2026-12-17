@@ -148,7 +148,8 @@ class MediaIndexServer:
 
     def _make_client_protocol(self) -> asyncio.StreamReaderProtocol:
         loop = asyncio.get_running_loop()
-        reader = asyncio.StreamReader(limit=MAX_REQUEST_BYTES, loop=loop)
+        # readline() checks bytes before '\n', so limit=MAX_REQUEST_BYTES - 1 caps the full line.
+        reader = asyncio.StreamReader(limit=MAX_REQUEST_BYTES - 1, loop=loop)
 
         def _on_connected(
             r: asyncio.StreamReader,
@@ -680,7 +681,9 @@ class MediaIndexServer:
             v2_pool: PoolMode | None = (
                 None if raw_pool is MISSING or raw_pool is None else validate_pool(raw_pool)
             )
-            known_digests = validate_known_digests(req.get("known_digests", MISSING))
+            known_digests = validate_known_digests(
+                req.get("known_digests", MISSING), path_count=len(paths)
+            )
             binary = validate_bool(req.get("binary", MISSING), "binary", default=False)
             return await self.indexer.embed_paths(
                 paths,
@@ -718,7 +721,9 @@ class MediaIndexServer:
             score_pool: PoolMode | None = (
                 None if raw_pool is MISSING or raw_pool is None else validate_pool(raw_pool)
             )
-            known_digests = validate_known_digests(req.get("known_digests", MISSING))
+            known_digests = validate_known_digests(
+                req.get("known_digests", MISSING), path_count=len(paths)
+            )
             persist = validate_bool(req.get("persist", MISSING), "persist", default=False)
             return await self.indexer.score_paths(
                 paths,

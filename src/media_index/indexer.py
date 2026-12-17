@@ -84,11 +84,13 @@ from media_index.protocol import (
     DeviceRequest,
     DeviceUsed,
     EmbeddingSpaceSpec,
+    KnownDigests,
     PoolMode,
     ProtocolError,
     SearchHit,
     SearchMode,
     V2SearchHit,
+    validate_known_digests,
 )
 from media_index.store import (
     IndexedFileWrite,
@@ -2002,11 +2004,18 @@ def _partition_verified_group(
 
 
 def _lookup_known_digest(
-    known_digests: dict[str, str],
+    known_digests: KnownDigests,
+    index: int,
     raw: str,
     resolved: Path,
 ) -> str | None:
-    """Look up caller-supplied known digest by raw path first, falling back to resolved path."""
+    """Return the caller's known digest for request path ``index``.
+
+    A list is aligned with the request paths. A mapping is looked up by the raw path first,
+    then by the resolved path.
+    """
+    if isinstance(known_digests, list):
+        return known_digests[index]
     if raw in known_digests:
         return known_digests[raw]
     return known_digests.get(str(resolved))
@@ -7014,7 +7023,7 @@ class MediaIndexer:
         persist: bool = False,
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
-        known_digests: dict[str, str] | None = None,
+        known_digests: KnownDigests | None = None,
         binary: bool = False,
         max_json_bytes: int = MAX_JSON_RESPONSE_BYTES,
         layout_space_id: str | None = None,
@@ -7025,7 +7034,7 @@ class MediaIndexer:
         self.gpu.validate_device_capability(device)
         use_pool = pool or self.default_pool
         specs = self.embedding_space_specs(use_pool)
-        digests_map = known_digests or {}
+        digests_map = validate_known_digests(known_digests, path_count=len(paths))
 
         checks = await _run_in_thread_shielded(_inspect_and_hash_paths, list(paths))
 
@@ -7035,7 +7044,7 @@ class MediaIndexer:
             if chk.status != "ok":
                 continue
             assert chk.resolved is not None and chk.sha256 is not None
-            known = _lookup_known_digest(digests_map, chk.raw, chk.resolved)
+            known = _lookup_known_digest(digests_map, idx, chk.raw, chk.resolved)
             if known is not None and known == chk.sha256:
                 unchanged_indices.add(idx)
                 continue
@@ -7216,7 +7225,7 @@ class MediaIndexer:
         *,
         device: DeviceRequest = "auto",
         pool: PoolMode | None = None,
-        known_digests: dict[str, str] | None = None,
+        known_digests: KnownDigests | None = None,
         persist: bool = False,
         instruction: str | None = None,
     ) -> dict[str, Any]:
@@ -7226,7 +7235,7 @@ class MediaIndexer:
         use_pool = pool or self.default_pool
         specs = self.embedding_space_specs(use_pool)
         text_spec = specs["text"]
-        digests_map = known_digests or {}
+        digests_map = validate_known_digests(known_digests, path_count=len(paths))
 
         checks = await _run_in_thread_shielded(_inspect_and_hash_paths, list(paths))
 
@@ -7245,7 +7254,7 @@ class MediaIndexer:
                     f"which is incompatible with text query space {text_spec.space_id!r}"
                 )
                 continue
-            known = _lookup_known_digest(digests_map, chk.raw, chk.resolved)
+            known = _lookup_known_digest(digests_map, idx, chk.raw, chk.resolved)
             if known is not None and known == chk.sha256:
                 unchanged_indices.add(idx)
                 continue

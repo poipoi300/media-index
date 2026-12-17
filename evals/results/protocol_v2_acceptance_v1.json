@@ -1,0 +1,174 @@
+{
+  "issue": "poipoi300/media-index#18",
+  "config": {
+    "items": 50000,
+    "visual_dim": 1536,
+    "audio_dim": 1152,
+    "replace_fraction": 0.01,
+    "max_rss_mib": 4096.0,
+    "daemon_max_response_bytes": 268435456,
+    "cpu_affinity": [
+      0,
+      1
+    ],
+    "thread_env": {
+      "OMP_NUM_THREADS": "1",
+      "OPENBLAS_NUM_THREADS": "1",
+      "MKL_NUM_THREADS": "1",
+      "NUMEXPR_NUM_THREADS": "1",
+      "RAYON_NUM_THREADS": "1"
+    },
+    "python": "3.12.16",
+    "numpy": "2.5.5"
+  },
+  "corpus": {
+    "files": 50000,
+    "bytes": 3731545,
+    "seconds": 10.52
+  },
+  "hello": {
+    "spaces": {
+      "image": "acceptance-visual-v1:single_vector:v1:mean",
+      "video": "acceptance-visual-v1:single_vector:v1:mean",
+      "audio": "acceptance-audio-v1:single_vector:v1:mean",
+      "pdf": "acceptance-visual-v1:single_vector:v1:mean",
+      "document": "acceptance-visual-v1:single_vector:v1:mean",
+      "text": "acceptance-visual-v1:single_vector:v1:mean"
+    }
+  },
+  "v1_on_v2_daemon": {
+    "commands": [
+      "status",
+      "embed_images",
+      "vectors",
+      "no_such_command"
+    ],
+    "embed_images_vectors": 3,
+    "protocol_versions": [
+      1
+    ]
+  },
+  "embed_binary": {
+    "seconds": 60.95,
+    "request_bytes": 11460078,
+    "items": 50000,
+    "items_by_modality": {
+      "audio": 10000,
+      "document": 10000,
+      "image": 10000,
+      "pdf": 10000,
+      "video": 10000
+    },
+    "statuses": {
+      "ok": 50000
+    },
+    "vectors_verified_bit_exact": 50000,
+    "header_bytes": 23355584,
+    "total_binary_bytes": 291840000,
+    "total_binary_mib": 278.32,
+    "crosses_daemon_json_cap": true,
+    "crosses_old_256_mib_json_ceiling": true,
+    "streams": [
+      {
+        "stream_id": "s0",
+        "modality": "image",
+        "space_id": "acceptance-visual-v1:single_vector:v1:mean",
+        "dim": 1536,
+        "count": 10000,
+        "byte_length": 61440000
+      },
+      {
+        "stream_id": "s1",
+        "modality": "video",
+        "space_id": "acceptance-visual-v1:single_vector:v1:mean",
+        "dim": 1536,
+        "count": 10000,
+        "byte_length": 61440000
+      },
+      {
+        "stream_id": "s2",
+        "modality": "audio",
+        "space_id": "acceptance-audio-v1:single_vector:v1:mean",
+        "dim": 1152,
+        "count": 10000,
+        "byte_length": 46080000
+      },
+      {
+        "stream_id": "s3",
+        "modality": "pdf",
+        "space_id": "acceptance-visual-v1:single_vector:v1:mean",
+        "dim": 1536,
+        "count": 10000,
+        "byte_length": 61440000
+      },
+      {
+        "stream_id": "s4",
+        "modality": "document",
+        "space_id": "acceptance-visual-v1:single_vector:v1:mean",
+        "dim": 1536,
+        "count": 10000,
+        "byte_length": 61440000
+      }
+    ],
+    "files_encoded": 50000
+  },
+  "embed_inline_json": {
+    "error_code": "response_too_large",
+    "seconds": 51.22,
+    "files_encoded": 44539
+  },
+  "replacement": {
+    "seconds": 19.4,
+    "request_bytes": 14810096,
+    "object_form_request_bytes": 26270096,
+    "request_cap_bytes": 16777216,
+    "replaced": 500,
+    "replaced_by": {
+      "rename": 250,
+      "in_place_same_size_same_mtime": 250
+    },
+    "replaced_by_modality": {
+      "image": 100,
+      "video": 100,
+      "audio": 100,
+      "pdf": 100,
+      "document": 100
+    },
+    "statuses": {
+      "ok": 500,
+      "unchanged": 49500
+    },
+    "total_binary_bytes": 2918400,
+    "files_encoded": 500
+  },
+  "daemon_exit_code": 0,
+  "daemon": {
+    "encoded_by_modality": {
+      "audio": 20100,
+      "document": 20100,
+      "image": 14639,
+      "pdf": 20100,
+      "video": 20100
+    },
+    "encoded_total": 95039,
+    "encode_batches": 383,
+    "peak_rss_mib": 576.2
+  },
+  "v1_daemon_fallback": {
+    "v1_commit": "7719f24cbad581edc2c69cbab5b54a1ff9e4e24a",
+    "hello_error_code": "unknown_command",
+    "fallback_commands": [
+      "status",
+      "embed_images"
+    ],
+    "daemon_exit_code": 0
+  },
+  "resources": {
+    "client_peak_rss_mib": 475.0,
+    "daemon_peak_rss_mib": 576.2,
+    "sum_peak_rss_mib": 1051.2,
+    "budget_mib": 4096.0
+  },
+  "seconds_total": 155.4,
+  "passed": true
+}

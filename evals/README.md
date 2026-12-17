@@ -68,6 +68,33 @@ Verified on driver 620.73.04 with these versions:
 - **Audio captioner venv:** vLLM `0.34.0` (torch `2.14.0+cu130`, transformers `5.22.2`) in
   its own environment for Qwen3-Omni-30B-A3B-Captioner AWQ.
 
+## Socket protocol v2 acceptance (`media-index#18`)
+
+`protocol_v2_acceptance.py` proves protocol v2 end to end without models or private files. It
+writes 50,000 distinct synthetic files (10,000 each of image, video, audio, PDF and document),
+runs the real daemon in its own process with a deterministic CPU encoder (1536-D shared visual
+space, 1152-D distinct audio space), and checks through `MediaIndexClient` that:
+
+- one `embed_paths(binary=True)` reply streams every vector, more than 256 MiB of raw float32,
+  bit for bit, while the same request inline is refused with `response_too_large`;
+- after 1% of the files are replaced at the same path (half renamed over, half rewritten in
+  place with the same size and mtime), resending every digest as a list re-embeds exactly the
+  replaced files;
+- v1 commands keep their v1 replies, and the last pre-v2 daemon (`git archive 7719f24`)
+  answers `hello` with `unknown_command`, the client's cue to fall back to v1;
+- the daemon and client together stay under 4 GiB peak RSS.
+
+```sh
+systemd-run --user --scope -p MemoryMax=4G -p MemorySwapMax=0 -p CPUQuota=200% -- \
+    taskset -c 0,1 uv run python evals/protocol_v2_acceptance.py \
+    --workdir /var/tmp/mi-v2-accept \
+    --report evals/results/protocol_v2_acceptance_v1.json
+```
+
+`uv run pytest tests/test_protocol_v2_acceptance.py` runs the same checks on 500 files against
+a 512 KiB JSON cap; `MEDIA_INDEX_RUN_ACCEPTANCE=1` adds the full run. The recorded run is in
+[`results/protocol_v2_acceptance_v1.md`](results/protocol_v2_acceptance_v1.md).
+
 ## `media-index#2` Live GPU Bakeoff (pre-registered 2026-12-04)
 
 No personal labelled query set exists yet, so selection runs on a reproducible public

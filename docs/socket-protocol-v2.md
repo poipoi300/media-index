@@ -28,7 +28,8 @@ existing v1 clients.
     "embed_paths",
     "score_paths",
     "search_paths",
-    "sha256_change_detection"
+    "sha256_change_detection",
+    "known_digests_list"
   ],
   "embedding_spaces": {
     "image": {
@@ -79,7 +80,11 @@ serialization and the 256 MiB JSON line cap.
 
 1. **Request** (client -> server):
    One UTF-8 JSON object terminated by a single `\n` (`0x0A`), capped at 16 MiB
-   (`MAX_REQUEST_BYTES`).
+   (`MAX_REQUEST_BYTES`). The daemon answers a longer line with `frame_too_large` and closes
+   the connection, often while the client is still sending, so a client sees a broken pipe or
+   reset unless it checks the size before sending (the Python clients do). Path sets of tens
+   of thousands of files fit when `known_digests` is sent as a list (see `embed_paths`); split
+   larger sets over several requests.
 2. **Metadata Header Line** (server -> client):
    One UTF-8 JSON object terminated by a single `\n` (`0x0A`), capped at 256 MiB
    (`MAX_JSON_RESPONSE_BYTES`).
@@ -181,12 +186,17 @@ Parameters:
   `false`, leaves persistent storage untouched and uses ephemeral caching only.
 - `device` (`"auto" | "cpu" | "gpu"`, default `"auto"`): Requested compute device.
 - `pool` (`"mean" | "max"`, default daemon pool): Pooling mode.
-- `known_digests` (`dict[string, string] | null`, default `null`): Map of path to previously
-  embedded SHA-256 hex digest. The daemon computes a streaming SHA-256 of each regular file
-  without loading the whole file into memory; if `known_digests[path] == sha256`, re-embedding
-  is skipped (`status: "unchanged"`, `unit_count: 0`, `stream_id: null`, `vector_offset: null`,
-  no vector bytes emitted). Replacing the file at the same path changes its SHA-256 and
-  triggers re-embedding.
+- `known_digests` (`dict[string, string] | list[string | null] | null`, default `null`):
+  Previously embedded SHA-256 hex digests, either as an object mapping path to digest (looked
+  up by the path as sent, then by its resolved path) or, when the daemon advertises
+  `known_digests_list`, as a list with exactly one entry per `paths` entry, in the same order,
+  where `null` means no digest is known (a length mismatch or non-string/non-null element
+  returns `invalid_request`). The list form names each path once, which keeps a 50k-path
+  request near half the size of the object form. The daemon computes a streaming SHA-256 of
+  each regular file without loading the whole file into memory; if the known digest for that
+  entry matches `sha256`, re-embedding is skipped (`status: "unchanged"`, `unit_count: 0`,
+  `stream_id: null`, `vector_offset: null`, no vector bytes emitted). Replacing the file at
+  the same path changes its SHA-256 and triggers re-embedding.
 - `binary` (`bool`, default `false`): When `true`, omits inline `"vector"` fields and streams
   raw little-endian `float32` bytes after the header line.
 
@@ -280,8 +290,9 @@ Parameters:
   single `query` is normalized to `[query]`; supplying both is `invalid_request`).
 - `device` (`"auto" | "cpu" | "gpu"`, default `"auto"`).
 - `pool` (`"mean" | "max"`, default daemon pool).
-- `known_digests` (`dict[string, string] | null`, default `null`): When provided and a
-  compatible file's SHA-256 matches, marks it `status: "unchanged"` with `scores: null`.
+- `known_digests` (`dict[string, string] | list[string | null] | null`, default `null`): Same
+  forms as in `embed_paths`. When provided and a compatible file's SHA-256 matches, marks it
+  `status: "unchanged"` with `scores: null`.
 - `persist` (`bool`, default `false`).
 
 Space-compatibility invariant:
