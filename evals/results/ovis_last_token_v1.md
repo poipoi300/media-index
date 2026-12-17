@@ -33,7 +33,20 @@ were present. The NVML monitor saw no competing compute process in 193 samples.
 | Local NSynth query embeddings | `c4db948918cd28a409f20bcbc7be2d79c19d09a8fa123f78c538614a313b9299` |
 | Local NSynth GPU occupancy record | `c1341fac8c58442c3abd6876ff104808ed95c649c4883cfc2c5bd023aa5f26d2` |
 
-## Retrieval reruns
+## Retrieval rerun status (2026-12-17)
 
-The original #2 mixed bakeoff and #3 native Clotho audio check await a separate GPU window.
-The archived dataset manifests and Ovis rankings still matched their checksums after NSynth.
+The mixed run uses the original 400 queries over 1,000 photos, 2,470 document pages,
+300 videos, and 1,000 texts. The native rerun uses the original 300 Clotho clips and
+300 queries. Both keep the original prompts and ranking rules.
+
+Four attempts at the mixed run stopped when the GPU monitor detected an unverified foreign
+context. The saved checkpoints contain 1,000 photo and 1,344 page embeddings. A CPU audit
+verified every saved ID against the ordered corpus and found every vector finite and
+normalized. The final attempt stopped during model loading and the checkpoint checksums
+still match. Mixed ranking and the Clotho run remain pending. These partial runs support
+no timing comparison.
+
+The mixed media digest is
+`8abe333f3f9f813aa3a99c11c22b8f2d8f9bcf15198aa585b798cc82c69fe022` and the Clotho
+audio digest is `3a7f45194fcf672ae8c636f3b58915d357ceb67603ebf861b8577f38f6a24`.
+The original dataset manifests and archived Ovis rankings still match their checksums.
