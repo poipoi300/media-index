@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 import struct
 import threading
 import zlib
@@ -317,3 +318,60 @@ async def test_indexer_embeds_damaged_and_huge_jpegs(
     assert res["errors"] == {}
     assert res["indexed"] == len(files)
     assert store.list_file_failures() == {}
+
+
+async def test_failures_recorded_under_pillow_defaults_are_retried_once(tmp_path: Path) -> None:
+    """Unchanged files that failed are skipped, so the store forgets the errors now decoded."""
+    root = (tmp_path / "photos").resolve()
+    root.mkdir()
+    damaged = root / "truncated.jpg"
+    damaged.write_bytes(_truncated_jpeg())
+    corrupt = root / "stray_marker.jpg"
+    corrupt.write_bytes(_stray_marker_jpeg())
+    huge = root / "huge.jpg"
+    huge.write_bytes(_jpeg_declaring(_HUGE_SIZE))
+    unreadable = root / "unreadable.jpg"
+    unreadable.write_bytes(b"not an image")
+    db = tmp_path / "index.db"
+    layout_id = StubImageBackend(dim=32).layout_space_id("mean")
+
+    def record(store: MediaIndexStore, path: Path, error: str) -> None:
+        st = path.stat()
+        store.record_file_failure(
+            path=str(path),
+            root_path=str(root),
+            size=st.st_size,
+            mtime_ns=st.st_mtime_ns,
+            layout_space_id=layout_id,
+            error=error,
+        )
+
+    store = MediaIndexStore(db)
+    record(store, damaged, "image file is truncated (16 bytes not processed)")
+    record(store, corrupt, "broken data stream when reading image file")
+    record(
+        store,
+        huge,
+        "Image size (199065600 pixels) exceeds limit of 178956970 pixels, "
+        "could be decompression bomb DOS attack.",
+    )
+    record(store, unreadable, "cannot identify image file")
+    store.close()
+    # The database predates the retry, as every index built before this policy does.
+    with sqlite3.connect(db) as conn:
+        conn.execute("DELETE FROM store_meta WHERE key = 'image_decode_policy_v1'")
+
+    store = MediaIndexStore(db)
+    try:
+        res = await _stub_indexer(store).index_folders([str(root)])
+        assert res["indexed"] == 3
+        assert store.list_file_failures() == {str(unreadable): "cannot identify image file"}
+        # Failures recorded after the retry stay recorded.
+        record(store, damaged, "image file is truncated")
+    finally:
+        store.close()
+    store = MediaIndexStore(db)
+    try:
+        assert str(damaged) in store.list_file_failures()
+    finally:
+        store.close()

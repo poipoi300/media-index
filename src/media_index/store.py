@@ -655,6 +655,7 @@ class MediaIndexStore:
                 self._migrate_ephemeral_unit_count_column()
                 self._migrate_video_visual_file_vectors()
                 self._migrate_alpha_unchecked()
+                self._migrate_retry_image_decode_failures()
                 self._conn.execute("CREATE INDEX IF NOT EXISTS idx_files_root ON files(root_path)")
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_files_name_cf ON files(filename_cf)"
@@ -927,6 +928,30 @@ class MediaIndexStore:
             INSERT OR REPLACE INTO store_meta(key, value)
             VALUES ('video_visual_file_vectors_v1', '1')
             """
+        )
+
+    def _migrate_retry_image_decode_failures(self) -> None:
+        """Forget, once, image failures that the ``media_index.imaging`` decode policy can fix.
+
+        An unchanged file that failed is not retried, so images refused under Pillow's defaults
+        (cut-off or corrupted data, or JPEGs over about 179 MP) would otherwise stay unindexed.
+        Files that still fail are recorded again on their next run.
+        """
+        done = self._conn.execute(
+            "SELECT 1 FROM store_meta WHERE key = 'image_decode_policy_v1'"
+        ).fetchone()
+        if done is not None:
+            return
+        self._conn.execute(
+            """
+            DELETE FROM file_failures
+            WHERE error LIKE 'image file is truncated%'
+               OR error LIKE '% when reading image file'
+               OR error LIKE '%could be decompression bomb DOS attack.'
+            """
+        )
+        self._conn.execute(
+            "INSERT INTO store_meta(key, value) VALUES ('image_decode_policy_v1', '1')"
         )
 
     def _migrate_alpha_unchecked(self) -> None:
