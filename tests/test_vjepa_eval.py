@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from hashlib import sha256
 from pathlib import Path
@@ -11,6 +12,34 @@ import pytest
 from evals import vjepa_eval
 from evals.multimodal_eval import knn_correct_3d
 from evals.vjepa_eval import Clip, _category_precision, load_vectors, score
+
+
+@pytest.mark.parametrize(
+    ("name", "required_option"),
+    [("pca_gate", "--bakeoff-dataset"), ("vjepa_eval", "--vjepa-hierarchical")],
+)
+def test_eval_script_and_module_expose_cli(
+    name: str, required_option: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = Path(__file__).resolve().parents[1]
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    script = subprocess.run(
+        [sys.executable, str(repo / "evals" / f"{name}.py"), "--help"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    module = subprocess.run(
+        [sys.executable, "-m", f"evals.{name}", "--help"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    for result in (script, module):
+        assert result.returncode == 0, result.stderr
+        assert required_option in result.stdout
 
 
 def test_order_and_category_are_separate_and_source_split_is_disjoint() -> None:
