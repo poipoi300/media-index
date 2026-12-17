@@ -54,6 +54,9 @@ def _collapse_whitespace(text: str) -> str:
     return " ".join(text.split())
 
 
+AUDIO_DESCRIPTION_PREFIX = "Audio description:"
+
+
 def combine_voice_and_sound_caption(voice_caption: str, sound_caption: str) -> str:
     """Combine voice tags and a sound/audio description into one single-paragraph caption.
 
@@ -65,12 +68,26 @@ def combine_voice_and_sound_caption(voice_caption: str, sound_caption: str) -> s
     if voice and sound:
         if voice[-1] not in ".!?":
             voice = f"{voice}."
-        return f"{voice} Audio description: {sound}"
+        return f"{voice} {AUDIO_DESCRIPTION_PREFIX} {sound}"
     if voice:
         return voice
     if sound:
-        return f"Audio description: {sound}"
+        return f"{AUDIO_DESCRIPTION_PREFIX} {sound}"
     return ""
+
+
+def strip_sound_description(caption: str) -> str:
+    """Remove an appended ``Audio description: ...`` tail, preserving any leading voice tags."""
+    collapsed = _collapse_whitespace(caption)
+    if not collapsed:
+        return ""
+    if collapsed.startswith(AUDIO_DESCRIPTION_PREFIX):
+        return ""
+    marker = f" {AUDIO_DESCRIPTION_PREFIX}"
+    idx = collapsed.find(marker)
+    if idx != -1:
+        return collapsed[:idx].strip()
+    return collapsed
 
 
 def iter_gpu_audio_models(*models: object) -> Iterator[GpuAudioModel]:
