@@ -721,7 +721,10 @@ def load_checkpoint_state(path: Path) -> dict[str, Any]:
     """Load a flat checkpoint JSON (tolerating empty/missing files)."""
     if not path.exists():
         return {}
-    return json.loads(path.read_text(encoding="utf-8"))  # type: ignore[no-any-return]
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return {}
+    return json.loads(text)  # type: ignore[no-any-return]
 
 
 # --------------------------------------------------------------------------- GPU subcommands
@@ -1419,7 +1422,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         large_foreign = {pid: mib for pid, mib in foreign_map.items() if int(mib) >= 512}
         shared_note = (
             f" (shared-host figure: {len(large_foreign)} foreign compute PIDs up to "
-            f"{max(large_foreign.values())} MiB overlapped during the 29 min pass; "
+            f"{max(large_foreign.values())} MiB overlapped during the {wall / 60.0:.0f} min pass; "
             "per-process VRAM is isolated and clean throughput comes from `abba-mixed`)"
             if large_foreign
             else ""
