@@ -505,20 +505,20 @@ def test_omnievie_local_files_only_loads_from_the_cache_alone(
 
     from media_index.backend import create_backend
 
-    calls: list[tuple[str, bool]] = []
+    calls: list[tuple[str, str, bool]] = []
 
-    def snapshot_download(repo_id: str, *, local_files_only: bool = False) -> str:
-        calls.append((repo_id, local_files_only))
-        return str(tmp_path)
+    def hf_hub_download(repo_id: str, filename: str, *, local_files_only: bool = False) -> str:
+        calls.append((repo_id, filename, local_files_only))
+        return str(tmp_path / filename)
 
     # The project venv lacks huggingface_hub; the omnievie extra brings it.
     monkeypatch.setitem(
-        sys.modules, "huggingface_hub", SimpleNamespace(snapshot_download=snapshot_download)
+        sys.modules, "huggingface_hub", SimpleNamespace(hf_hub_download=hf_hub_download)
     )
     offline = create_backend("transformers", model_id="tencent/OmniEVIE-4B", local_files_only=True)
     assert isinstance(offline, OmniEVIE4BBackend)
     assert offline._checkpoint_source() == str(tmp_path)
-    assert calls == [("tencent/OmniEVIE-4B", True)]
+    assert calls == [("tencent/OmniEVIE-4B", "config.json", True)]
     assert offline.model_id == "tencent/OmniEVIE-4B"  # the space keeps the Hub ID
     online = create_backend("transformers", model_id="tencent/OmniEVIE-4B")
     assert isinstance(online, OmniEVIE4BBackend)

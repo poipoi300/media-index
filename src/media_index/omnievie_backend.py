@@ -228,13 +228,17 @@ class OmniEVIE4BBackend:
     def _checkpoint_source(self) -> str:
         """Where to load from: the model ID, or its cached snapshot with ``local_files_only``.
 
-        The official loaders take a Hub ID or a local directory, but no offline flag.
+        The official loaders take a Hub ID or a local directory, but no offline flag. The
+        snapshot is found through its cached config: ``snapshot_download`` would refuse a
+        cache that lacks repo files the loaders never fetch, such as the README figures.
         """
         if not self._local_files_only or Path(self._model_id).is_dir():
             return self._model_id
-        from huggingface_hub import snapshot_download  # type: ignore[import-not-found]
+        from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
 
-        return str(snapshot_download(self._model_id, local_files_only=True))
+        return str(
+            Path(hf_hub_download(self._model_id, "config.json", local_files_only=True)).parent
+        )
 
     def unload_gpu(self) -> None:
         with self._lock:
