@@ -640,10 +640,24 @@ def run_tesseract_ocr(
     return _parse_tesseract_tsv(result[1].decode("utf-8", errors="replace"), width, height)
 
 
+#: Poppler tools that read a PDF's pages; ``pdftoppm`` only renders pages these have counted.
+_POPPLER_PAGE_TOOLS: tuple[str, ...] = ("pdftotext", "pdfinfo")
+_WARNED_NO_PDF_BACKEND = False
+
+
+def pdf_backend_available() -> bool:
+    """Whether pypdfium2 or poppler can read a PDF's pages on this machine."""
+    try:
+        import pypdfium2  # type: ignore[import-not-found]  # noqa: F401
+    except ImportError:
+        return any(shutil.which(tool) is not None for tool in _POPPLER_PAGE_TOOLS)
+    return True
+
+
 def _extract_pdf_born_digital_pages(raw_bytes: bytes) -> list[str]:
     """Extract per-page text from a PDF via pypdfium2 (if installed) or pdftotext."""
     try:
-        import pypdfium2 as pdfium  # type: ignore[import-not-found]
+        import pypdfium2 as pdfium
     except ImportError:
         pdfium = None
 
@@ -837,7 +851,23 @@ def extract_pdf_units(
                 page_image_bytes=page_png,
             )
         )
-    return units
+    if units:
+        return units
+    if not pdf_backend_available():
+        _warn_no_pdf_backend()
+    # No page was read (zero pages, unreadable, or no backend): index the file by its name.
+    return [ExtractedUnit(unit_index=0, kind="pdf", text="", char_start=0, char_end=0)]
+
+
+def _warn_no_pdf_backend() -> None:
+    global _WARNED_NO_PDF_BACKEND
+    if _WARNED_NO_PDF_BACKEND:
+        return
+    _WARNED_NO_PDF_BACKEND = True
+    logger.warning(
+        "No PDF backend: install pypdfium2 or poppler (pdftotext, pdfinfo) to index PDF pages; "
+        "until then PDFs are indexed by filename only"
+    )
 
 
 def extract_image_ocr_unit(

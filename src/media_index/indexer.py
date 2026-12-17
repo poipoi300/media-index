@@ -52,6 +52,7 @@ from media_index.documents import (
     ExtractedUnit,
     extract_document_units,
     extract_image_ocr_unit,
+    pdf_backend_available,
 )
 from media_index.gpu_manager import GpuResourceManager
 from media_index.imaging import image_size, open_image
@@ -5046,9 +5047,15 @@ class MediaIndexer:
         return hits, misses, errors
 
     def _pipeline_sig(self, kind: str) -> str:
-        """Freshness signature beyond size and mtime: the audio pipeline for audio and video."""
+        """Freshness signature beyond size and mtime: the audio pipeline for audio and video.
+
+        A PDF read without a PDF backend is indexed by filename only, so installing one
+        changes its signature and re-extracts its pages.
+        """
         if kind in ("audio", "video"):
             return audio_pipeline_signature(self.audio_options)
+        if kind == "pdf" and not pdf_backend_available():
+            return "pdf:no-backend"
         return ""
 
     def _build_indexed_file_write(
@@ -6119,6 +6126,9 @@ class MediaIndexer:
                 f"{opts.min_pdf_page_chars}:{eff_ds}:{opts.deepseek_low_char_threshold}:"
                 f"{opts.max_chunk_chars}:{opts.chunk_overlap_chars}"
             )
+            if pdf_sig := self._pipeline_sig("pdf"):
+                # Filename-only vectors must not be reused once a PDF backend is installed.
+                base += f":{pdf_sig}"
         elif modality == "image":
             base = (
                 f"image:{suffix}:{int(opts.enable_ocr)}:{opts.ocr_languages}:"

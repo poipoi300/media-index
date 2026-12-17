@@ -1202,6 +1202,74 @@ async def test_pipelined_image_indexing_overlaps_ocr_honors_steps_and_pause(
         store.close()
 
 
+def _cpu_indexer(store: MediaIndexStore, backend: StubImageBackend) -> MediaIndexer:
+    gpu = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=backend.unload_gpu,
+        is_gpu_resident=lambda: False,
+        supports_gpu=False,
+    )
+    return MediaIndexer(store=store, backend=backend, gpu=gpu)
+
+
+@pytest.mark.usefixtures("no_pdf_backends")
+async def test_pdf_without_backends_indexes_from_its_filename(tmp_path: Path) -> None:
+    """With no PDF backend a PDF is indexed by filename, not recorded as an IndexError."""
+    root = tmp_path / "media"
+    root.mkdir()
+    pdf = root / "quarterly_report.pdf"
+    Image.new("RGB", (120, 80), color=(240, 240, 240)).save(pdf, format="PDF")
+
+    store = MediaIndexStore(tmp_path / "index.db")
+    backend = StubImageBackend(dim=16, simulate_gpu=False)
+    indexer = _cpu_indexer(store, backend)
+    try:
+        res = await indexer.index_folders([str(root)])
+        assert (res["indexed"], res["failed"]) == (1, 0)
+
+        layout_id = backend.layout_space_id("mean")
+        assert store.get_file_failure(str(pdf.resolve()), layout_id) is None
+        rows = store.load_unit_vectors(layout_space_id=layout_id, roots=[str(root.resolve())])
+        assert [(r.unit_id, r.kind, r.page, r.text) for r in rows] == [
+            (f"{pdf.resolve()}#unit=0", "pdf", None, "")
+        ]
+        name_vec = indexer._encode_documents([pdf.name], pool="mean", device="cpu")[0]
+        assert rows[0].vector is not None
+        np.testing.assert_allclose(rows[0].vector, name_vec, rtol=1e-6, atol=1e-6)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("backend", [True, False])
+def test_pdf_backend_state_keys_pdf_freshness_and_extraction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: bool
+) -> None:
+    """Filename-only PDFs are re-extracted once a backend is installed, never reused."""
+    store = MediaIndexStore(tmp_path / "index.db")
+    indexer = _cpu_indexer(store, StubImageBackend(dim=16, simulate_gpu=False))
+    pdf = tmp_path / "scan.pdf"
+    try:
+        monkeypatch.setattr(indexer_module, "pdf_backend_available", lambda: True)
+        keys_with_backend = (indexer._pipeline_sig("pdf"), indexer._extraction_key("pdf", pdf))
+        monkeypatch.setattr(indexer_module, "pdf_backend_available", lambda: backend)
+        keys = (indexer._pipeline_sig("pdf"), indexer._extraction_key("pdf", pdf))
+        # A failure recorded before this fix carries the backend-present signature "".
+        old_failure = {str(pdf): (10, 20, "")}
+        retried = indexer._needs_indexing(
+            str(pdf), "pdf", 10, 20, "layout", known_stamps=({}, old_failure)
+        )
+    finally:
+        store.close()
+
+    assert keys_with_backend[0] == ""
+    if backend:
+        assert keys == keys_with_backend
+        assert not retried
+    else:
+        assert keys[0] != "" and keys[1] != keys_with_backend[1]
+        assert retried
+
+
 async def test_zero_tmp_usage_incremental_vectors_cursor_and_by_kind_eta(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

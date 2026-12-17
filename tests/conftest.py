@@ -1,9 +1,29 @@
-"""Additional options for the opt-in real-weight OmniEVIE tests."""
+"""Shared fixtures, and options for the opt-in real-weight OmniEVIE tests."""
 
 import os
+import shutil
+import sys
 from collections.abc import Generator
 
 import pytest
+
+
+@pytest.fixture
+def no_pdf_backends(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make pypdfium2 unimportable and poppler absent, and re-arm the no-backend warning."""
+    import media_index.documents as docs
+
+    poppler_tools = {*docs._POPPLER_PAGE_TOOLS, "pdftoppm"}
+    real_which = shutil.which
+
+    def which_without_poppler(
+        cmd: str, mode: int = os.F_OK | os.X_OK, path: str | None = None
+    ) -> str | None:
+        return None if cmd in poppler_tools else real_which(cmd, mode, path)
+
+    monkeypatch.setitem(sys.modules, "pypdfium2", None)
+    monkeypatch.setattr(shutil, "which", which_without_poppler)
+    monkeypatch.setattr(docs, "_WARNED_NO_PDF_BACKEND", False)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

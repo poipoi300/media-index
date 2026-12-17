@@ -461,3 +461,43 @@ def test_real_tesseract_ocr_preserves_rgb_text_on_transparent_rgba_png() -> None
     assert unit.ocr_used is True
     assert "ALPHA" in unit.text.upper()
     assert "7319" in unit.text.upper()
+
+
+@pytest.mark.usefixtures("no_pdf_backends")
+def test_pdf_without_backends_yields_filename_placeholder_and_warns_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    raw = _make_born_digital_pdf(["Quarterly report KESTREL9042"])
+
+    with caplog.at_level("WARNING", logger="media_index.documents"):
+        first = extract_document_units(Path("report.pdf"), raw)
+        second = extract_document_units(Path("other.pdf"), raw)
+
+    for units in (first, second):
+        (unit,) = units
+        assert unit.kind == "pdf"
+        assert unit.unit_index == 0
+        assert unit.text == ""
+        assert unit.page is None
+        assert unit.page_image_bytes is None
+    warnings = [r.getMessage() for r in caplog.records if "PDF" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "pypdfium2" in warnings[0]
+    assert "poppler" in warnings[0]
+
+
+def test_zero_page_pdf_yields_filename_placeholder_without_backend_warning(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import media_index.documents as docs
+
+    if not docs.pdf_backend_available():
+        pytest.skip("needs pypdfium2 or poppler to read the zero pages")
+    monkeypatch.setattr(docs, "_WARNED_NO_PDF_BACKEND", False)
+
+    with caplog.at_level("WARNING", logger="media_index.documents"):
+        units = extract_document_units(Path("empty.pdf"), _make_born_digital_pdf([]))
+
+    assert [(u.kind, u.unit_index, u.text, u.page) for u in units] == [("pdf", 0, "", None)]
+    assert not [r for r in caplog.records if "PDF" in r.getMessage()]
