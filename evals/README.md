@@ -65,9 +65,12 @@ Verified on driver 620.73.04 with these versions:
     pytest pytest-asyncio -e .
   ```
 - **Gated DeltaNet kernels:** flash-linear-attention `0.6.1` needs Triton >= 3.7.1 on
-  Blackwell, and torch 2.10 ships Triton 3.6. With it, batched outputs drift (cosine 0.992
-  vs 0.9996 for the torch path), so the evals block it (`--gdn-kernel torch`) and use
-  transformers' reference implementation. `causal_conv1d` is not installed (torch fallback).
+  Blackwell, and torch 2.10 ships Triton 3.6. With it, one 29-token sentence repeated four
+  times in an unpadded batch has a minimum per-token cosine of 0.992 to the sentence alone,
+  against 0.9996 on the torch path. The evals therefore block it (`--gdn-kernel torch`) and
+  use transformers' reference implementation. `causal_conv1d` is not installed (torch
+  fallback). [`omnievie_batch_parity_v1`](results/omnievie_batch_parity_v1.md) reproduces
+  that probe and records baselines on the public inputs (`media-index#67`).
 - **Audio captioner venv:** vLLM `0.34.0` (torch `2.14.0+cu130`, transformers `5.22.2`) in
   its own environment for Qwen3-Omni-30B-A3B-Captioner AWQ.
 

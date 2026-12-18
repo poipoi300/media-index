@@ -155,9 +155,12 @@ two pages, up to six photos, and eight text items.
 | Text | 6,122 | 0.998897 / 0.986255 / 0.513542 | 0.998219 / 0.985679 / 0.352385 |
 
 In this sample, FLA had slightly lower mean text agreement. Visual
-lower-tail agreement was poor in both legacy arms. The issue's historical
-0.992 and 0.9996 figures remain unverified because the exact inputs and
-reduction used to produce them are unspecified. The historical replay
+lower-tail agreement was poor in both legacy arms. This replay could not
+reproduce the issue's historical 0.992 and 0.9996 figures because they used
+a different probe and reduction. [`media-index#67`](omnievie_batch_parity_v1.md)
+traced them to one 29-token sentence repeated in an unpadded batch, reduced
+to its minimum per-token cosine. It reproduced both those figures and this
+table on the same environments and checkpoint. The historical replay
 used token-level singleton-to-batch cosine. The modern ABBA table
 measures agreement of per-item mean vectors at matched batch shapes.
 
