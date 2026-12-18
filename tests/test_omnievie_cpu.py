@@ -5,6 +5,10 @@ The real-weight GPU checks live in ``tests/test_omnievie_gpu.py``.
 
 from __future__ import annotations
 
+import io
+import threading
+import time
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 
@@ -271,57 +275,64 @@ class _FakeArray:
         return _FakeArray(self._arr == val)
 
 
+IMAGE_TOKEN_ID = 99
+
+
+class _FakeImageModel:
+    """OmniEVIE stand-in for image batches: each image becomes 4 visual tokens whose first
+    dimension is the image's red channel, so tests can tell which image a token set came from.
+
+    ``before_run(batch_index)`` runs at the start of each forward pass.
+    """
+
+    image_token_id = IMAGE_TOKEN_ID
+
+    def __init__(self, before_run: Callable[[int], None] | None = None) -> None:
+        self.processor = self
+        self.batches: list[tuple[tuple[int, int], int]] = []
+        self.batch_tags: list[list[int]] = []
+        self._before_run = before_run
+
+    def document_images(self, images: list[Image.Image]) -> dict[str, Any]:
+        sizes = {im.size for im in images}
+        assert len(sizes) == 1, f"mixed sizes in one forward batch: {sizes}"
+        tags = [int(np.asarray(im)[0, 0, 0]) for im in images]
+        self.batches.append((images[0].size, len(images)))
+        self.batch_tags.append(tags)
+        # A small synthetic grid (4x4 -> 4 visual tokens) while preserving im.size.
+        n = len(images)
+        ids = np.full((n, 6), IMAGE_TOKEN_ID, dtype=np.int64)
+        ids[:, 0] = 1
+        ids[:, -1] = 2
+        return {
+            "input_ids": _FakeArray(ids),
+            "attention_mask": _FakeArray(np.ones((n, 6), dtype=np.int64)),
+            "image_grid_thw": _FakeArray(np.tile(np.array([[1, 4, 4]], dtype=np.int64), (n, 1))),
+            "_tags": np.array(tags, dtype=np.float32),
+        }
+
+    def _run(self, enc: dict[str, Any]) -> _FakeArray:
+        if self._before_run is not None:
+            self._before_run(len(self.batches) - 1)
+        tags: np.ndarray = enc["_tags"]
+        out = np.zeros((len(tags), 6, 4), dtype=np.float32)
+        out[:, :, 0] = tags[:, None]
+        return _FakeArray(out)
+
+
+def _fake_backend(model: _FakeImageModel, **kwargs: Any) -> OmniEVIE4BBackend:
+    backend = OmniEVIE4BBackend(max_batch_size=8, max_batch_tokens=16384, allow_gpu=False, **kwargs)
+    backend._model = model
+    backend._device_loaded = "gpu"
+    return backend
+
+
 def test_image_token_batches_enforces_vram_page_limit_and_preserves_order() -> None:
     """Verify actual batch splitting on mixed-size pages + photos without loading CUDA/torch."""
-    image_token_id = 99
 
     def run_with_vram(peak_vram_mib: int) -> tuple[list[tuple[tuple[int, int], int]], list[float]]:
-        recorded_batches: list[tuple[tuple[int, int], int]] = []
-
-        class _FakeProcessor:
-            def __init__(self) -> None:
-                self.image_token_id = image_token_id
-
-            def document_images(self, images: list[Image.Image]) -> dict[str, Any]:
-                sizes = {im.size for im in images}
-                assert len(sizes) == 1, f"mixed sizes in one forward batch: {sizes}"
-                recorded_batches.append((images[0].size, len(images)))
-                # Use a small synthetic grid (4x4 -> 4 visual tokens) while preserving im.size.
-                n = len(images)
-                ids = np.full((n, 6), image_token_id, dtype=np.int64)
-                ids[:, 0] = 1
-                ids[:, -1] = 2
-                mask = np.ones((n, 6), dtype=np.int64)
-                grid = np.tile(np.array([[1, 4, 4]], dtype=np.int64), (n, 1))
-                # Encode each image's red channel so we can verify original-order scattering.
-                tags = np.array([int(np.asarray(im)[0, 0, 0]) for im in images], dtype=np.float32)
-                return {
-                    "input_ids": _FakeArray(ids),
-                    "attention_mask": _FakeArray(mask),
-                    "image_grid_thw": _FakeArray(grid),
-                    "_tags": tags,
-                }
-
-        class _FakeModel:
-            def __init__(self) -> None:
-                self.processor = _FakeProcessor()
-
-            def _run(self, enc: dict[str, Any]) -> _FakeArray:
-                tags: np.ndarray = enc["_tags"]
-                out = np.zeros((len(tags), 6, 4), dtype=np.float32)
-                out[:, :, 0] = tags[:, None]
-                return _FakeArray(out)
-
-        backend = OmniEVIE4BBackend(
-            max_batch_size=8,
-            max_batch_tokens=16384,
-            max_image_tokens=4096,
-            peak_vram_mib=peak_vram_mib,
-            allow_gpu=False,
-        )
-        backend._model = _FakeModel()
-        backend._device_loaded = "gpu"
-
+        model = _FakeImageModel()
+        backend = _fake_backend(model, max_image_tokens=4096, peak_vram_mib=peak_vram_mib)
         # Interleave 9 small photos (500x375) with mixed document pages.
         specs: list[tuple[int, int, int]] = [
             (1700, 2200, 10),
@@ -335,11 +346,10 @@ def test_image_token_batches_enforces_vram_page_limit_and_preserves_order() -> N
             (1387, 1970, 90),
             *[(500, 375, 100 + i) for i in range(8)],
         ]
-        imgs = [Image.new("RGB", (w, h), color=(tag, 0, 0)) for w, h, tag in specs]
-        out = backend._image_token_batches(imgs, device="gpu")
+        out = backend._image_token_batches(_tagged_images(specs), device="gpu")
         recovered_tags = [float(tok.numpy()[0, 0]) for tok, _ in out]
         assert recovered_tags == [float(tag) for _, _, tag in specs]
-        return recorded_batches, recovered_tags
+        return model.batches, recovered_tags
 
     batches_12g, _ = run_with_vram(12288)
     page_batches_12g = [n for sz, n in batches_12g if sz != (500, 375)]
@@ -355,6 +365,216 @@ def test_image_token_batches_enforces_vram_page_limit_and_preserves_order() -> N
     assert by_size_16g[(1700, 2200)] == [2]
     assert by_size_16g[(1654, 2339)] == [2]
     assert by_size_16g[(1387, 1970)] == [3, 1]
+
+
+def _fake_pooling(
+    monkeypatch: pytest.MonkeyPatch, pool: Callable[[_FakeArray, list[int]], _FakeArray]
+) -> None:
+    """Install ``pool`` as ``omnievie.pooling.image`` (the CPU test env has no omnievie)."""
+    import sys
+
+    monkeypatch.setitem(
+        sys.modules, "omnievie", SimpleNamespace(pooling=SimpleNamespace(image=pool))
+    )
+
+
+def _tag_of(tokens: _FakeArray) -> int:
+    return int(tokens.numpy()[0, 0])
+
+
+def _tag_pool(tokens: _FakeArray, grid: list[int]) -> _FakeArray:
+    """Deterministic stand-in for ST-HAC pooling: unit rows that depend on the image's tag."""
+    assert grid == [1, 4, 4]
+    rows = np.zeros((3, 64), dtype=np.float32)
+    rows[:, 0] = 1.0
+    rows[np.arange(3), 1 + (_tag_of(tokens) + np.arange(3)) % 63] = 1.0
+    return _FakeArray(l2_normalize_rows(rows))
+
+
+def _tagged_images(specs: list[tuple[int, int, int]]) -> list[Image.Image]:
+    return [Image.new("RGB", (w, h), color=(tag, 0, 0)) for w, h, tag in specs]
+
+
+MIXED_SPECS: list[tuple[int, int, int]] = [
+    (1700, 2200, 10),
+    (500, 375, 20),
+    (1654, 2339, 30),
+    (1700, 2200, 50),
+    *[(500, 375, 100 + i) for i in range(9)],
+    (1387, 1970, 60),
+]
+
+
+def test_ward_pooling_overlaps_the_next_forward_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    """media-index#65: batch N's pooling runs while batch N+1 is on the GPU. Forward N+1 waits
+    for pooling N to start (pooling after every forward fails), and pooling N waits for forward
+    N+1 to start (a forward that waits for the previous batch's pooling fails)."""
+    pooling_started: dict[int, threading.Event] = {}
+    forward_started: dict[int, threading.Event] = {}
+    pool_threads: set[str] = set()
+
+    def event(events: dict[int, threading.Event], key: int) -> threading.Event:
+        with lock:
+            return events.setdefault(key, threading.Event())
+
+    def pool(tokens: _FakeArray, grid: list[int]) -> _FakeArray:
+        pool_threads.add(threading.current_thread().name)
+        batch = next(b for b, tags in enumerate(model.batch_tags) if _tag_of(tokens) in tags)
+        event(pooling_started, batch).set()
+        if batch < len(specs) - 1:
+            assert event(forward_started, batch + 1).wait(timeout=5.0), (
+                f"pooling of batch {batch} blocked forward {batch + 1}"
+            )
+        return _tag_pool(tokens, grid)
+
+    def before_run(batch: int) -> None:
+        event(forward_started, batch).set()
+        if batch > 0:
+            assert event(pooling_started, batch - 1).wait(timeout=5.0), (
+                f"forward {batch} ran before batch {batch - 1} began pooling"
+            )
+
+    lock = threading.Lock()
+    _fake_pooling(monkeypatch, pool)
+    model = _FakeImageModel(before_run)
+    backend = _fake_backend(model)
+    specs = [(640, 480, 10), (800, 600, 20), (1024, 768, 30), (1280, 960, 40)]
+    records = backend.encode_images_multi_vector(_tagged_images(specs))
+
+    assert len(model.batches) == 4
+    assert [r.to_bytes() for r in records] == [
+        record_from_unit_vectors(
+            _tag_pool(_FakeArray(np.full((4, 4), t)), [1, 4, 4]).numpy()
+        ).to_bytes()
+        for _, _, t in specs
+    ]
+    assert threading.current_thread().name not in pool_threads
+
+
+def test_pipelined_records_and_batches_match_serial(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pipelining changes neither the forward batches nor any record, nor their order."""
+    _fake_pooling(monkeypatch, _tag_pool)
+    runs = {}
+    for workers in (0, 1, 4):
+        model = _FakeImageModel()
+        records = _fake_backend(model, pool_workers=workers).encode_images_multi_vector(
+            _tagged_images(MIXED_SPECS)
+        )
+        runs[workers] = (model.batch_tags, [r.to_bytes() for r in records])
+    assert runs[1] == runs[0]
+    assert runs[4] == runs[0]
+    assert len(runs[0][1]) == len(MIXED_SPECS)
+    # Default budget: pages run one per forward, the ten 500x375 photos as 8 + 2.
+    assert sorted(len(tags) for tags in runs[0][0]) == [1, 1, 1, 1, 2, 8]
+
+
+@pytest.mark.parametrize("workers", [0, 4])
+def test_pooling_error_surfaces_after_every_job_has_stopped(
+    monkeypatch: pytest.MonkeyPatch, workers: int
+) -> None:
+    """A failed pooling job or forward pass raises only once no pooling job is still running."""
+    lock = threading.Lock()
+    active = [0]
+
+    def slow_pool(tokens: _FakeArray, grid: list[int]) -> _FakeArray:
+        with lock:
+            active[0] += 1
+        try:
+            time.sleep(0.05)
+            if _tag_of(tokens) == 50:
+                raise ValueError("ward failed")
+            return _tag_pool(tokens, grid)
+        finally:
+            with lock:
+                active[0] -= 1
+
+    _fake_pooling(monkeypatch, slow_pool)
+    with pytest.raises(ValueError, match="ward failed"):
+        _fake_backend(_FakeImageModel(), pool_workers=workers).encode_images_multi_vector(
+            _tagged_images(MIXED_SPECS)
+        )
+    assert active[0] == 0
+
+    def fail_third_forward(batch: int) -> None:
+        if batch == 2:
+            raise RuntimeError("forward failed")
+
+    with pytest.raises(RuntimeError, match="forward failed"):
+        _fake_backend(
+            _FakeImageModel(fail_third_forward), pool_workers=workers
+        ).encode_images_multi_vector(_tagged_images(MIXED_SPECS))
+    assert active[0] == 0
+
+
+def _png(tag: int, size: tuple[int, int]) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color=(tag, 0, 0)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("workers", [0, 4])
+def test_image_bytes_keep_per_file_errors_and_order(
+    monkeypatch: pytest.MonkeyPatch, workers: int
+) -> None:
+    _fake_pooling(monkeypatch, _tag_pool)
+    from media_index import omnievie_backend
+
+    decode_threads: set[str] = set()
+    from media_index.transformers_backend import decode_upright_rgb as real_decode
+
+    def decode(raw: bytes) -> Image.Image:
+        decode_threads.add(threading.current_thread().name)
+        return real_decode(raw)
+
+    monkeypatch.setattr(omnievie_backend, "decode_upright_rgb", decode)
+    items = [
+        ("a", _png(10, (640, 480))),
+        ("broken", b"not an image"),
+        ("b", _png(20, (800, 600))),
+        ("c", _png(30, (640, 480))),
+    ]
+    model = _FakeImageModel()
+    records, errors = _fake_backend(model, pool_workers=workers).encode_image_bytes_with_records(
+        items
+    )
+    assert list(records) == ["a", "b", "c"]
+    assert list(errors) == ["broken"]
+    expected = {
+        key: record_from_unit_vectors(
+            _tag_pool(_FakeArray(np.full((4, 4), tag)), [1, 4, 4]).numpy()
+        ).to_bytes()
+        for key, tag in (("a", 10), ("b", 20), ("c", 30))
+    }
+    assert {key: rec.to_bytes() for key, rec in records.items()} == expected
+    caller = threading.current_thread().name
+    assert decode_threads
+    assert decode_threads == {caller} if workers == 0 else caller not in decode_threads
+
+
+def test_real_ward_pooling_is_identical_on_worker_threads() -> None:
+    """The official ST-HAC Ward pooling gives bit-identical results whichever thread runs it,
+    and whatever torch's intra-op thread count (runs where omnievie and torch are installed)."""
+    torch = pytest.importorskip("torch")
+    pooling = pytest.importorskip("omnievie.pooling")
+    from concurrent.futures import ThreadPoolExecutor
+
+    gen = torch.Generator().manual_seed(65)
+    grids = [[1, 40, 40], [1, 24, 60], [1, 64, 64], [1, 40, 40]]  # 400 to 1,024 tokens
+    tokens = [torch.randn((g[1] // 2) * (g[2] // 2), 64, generator=gen) for g in grids]
+    previous_threads = torch.get_num_threads()
+    runs = []
+    try:
+        for workers, torch_threads in ((0, 1), (0, 4), (2, 1), (4, 4)):
+            torch.set_num_threads(torch_threads)
+            if workers == 0:
+                out = [pooling.image(t, g) for t, g in zip(tokens, grids, strict=True)]
+            else:
+                with ThreadPoolExecutor(workers) as pool:
+                    out = list(pool.map(pooling.image, tokens, grids))
+            runs.append([record_from_unit_vectors(o.numpy()).to_bytes() for o in out])
+    finally:
+        torch.set_num_threads(previous_threads)
+    assert all(run == runs[0] for run in runs[1:])
 
 
 def test_text_token_vectors_not_throttled_by_tight_peak_vram_mib(

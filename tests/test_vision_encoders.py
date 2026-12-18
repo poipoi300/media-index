@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 import io
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from types import SimpleNamespace
 from typing import Any
 
@@ -932,12 +932,12 @@ class _CapturingOmniEVIE(OmniEVIE4BBackend):
         super().__init__(allow_gpu=False)
         self.seen: list[Image.Image] = []
 
-    def _image_token_batches(
+    def _image_token_stream(
         self, images: Sequence[Image.Image], *, device: DeviceUsed
-    ) -> list[tuple[Any, list[int]]]:
+    ) -> Iterator[list[tuple[int, Any, list[int]]]]:
         _ = device
         self.seen.extend(img.copy() for img in images)
-        return [(None, [1, 2, 2]) for _ in images]
+        yield [(idx, None, [1, 2, 2]) for idx in range(len(images))]
 
 
 @pytest.fixture

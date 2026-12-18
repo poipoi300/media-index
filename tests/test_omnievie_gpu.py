@@ -242,6 +242,38 @@ def test_bf16_batched_records_rank_like_batch_size_one(gdn_kernel: GdnKernel) ->
             assert float(np.max(np.abs(np.subtract(sx, sy)))) < 0.02
 
 
+@pytest.mark.skipif(not IMAGENETTE.is_dir(), reason="imagenette2-320 not cached")
+def test_pipelined_ward_pooling_gives_the_serial_records() -> None:
+    """media-index#65: pooling on worker threads while the GPU encodes the next batch writes
+    the same bytes as the serial path. Two serial runs bound the forward pass's own run-to-run
+    noise, so a pipelining fault cannot hide behind it."""
+    import io
+
+    classes = sorted(d for d in IMAGENETTE.iterdir() if d.is_dir())[:3]
+    paths = [p for d in classes for p in sorted(d.glob("*.JPEG"))[:2]]
+    # Over 128 visual tokens, so Ward really runs; two sizes repeat, so batches hold several.
+    sizes = [(640, 480), (960, 720), (640, 480), (512, 512), (960, 720), (640, 480)]
+    items = []
+    for path, size in zip(paths, sizes, strict=True):
+        buf = io.BytesIO()
+        Image.open(path).convert("RGB").resize(size).save(buf, format="PNG")
+        items.append((path.name, buf.getvalue()))
+    serial = OmniEVIE4BBackend(model_id=MODEL_ID, pool_workers=0)
+    try:
+        model = serial._ensure_loaded("gpu")
+        pipelined = OmniEVIE4BBackend(model_id=MODEL_ID, pool_workers=4)
+        pipelined._model, pipelined._gate, pipelined._device_loaded = model, serial._gate, "gpu"
+        runs = {}
+        for name, backend in (("serial_a", serial), ("pipelined", pipelined), ("serial_b", serial)):
+            records, errors = backend.encode_image_bytes_with_records(items)
+            assert not errors
+            runs[name] = [records[key].to_bytes() for key, _ in items]
+    finally:
+        serial.unload_gpu()
+    assert runs["serial_a"] == runs["serial_b"], "forward pass is not deterministic run to run"
+    assert runs["pipelined"] == runs["serial_a"]
+
+
 def test_gated_index_ranks_like_official_three_stage_index() -> None:
     from omnievie.index import ThreeStageIndex  # type: ignore[import-not-found]
 

@@ -11,13 +11,22 @@ prompts, ST-HAC pooling and query gate, but batches forward passes:
   weights against the official ``batch_size=1`` path.
 - Images and video segments are bucketed by identical input geometry, so every batch has
   one token length and needs no padding at all.
+
+Image ST-HAC pooling (sklearn Ward, about 0.2 s on 4,096 tokens) runs on worker threads while
+the GPU encodes the next batch, and raw image bytes decode in parallel on those threads before
+the first forward pass (``media-index#65``). Nearly all of Ward's time is in scipy's pdist and
+linkage code, which leaves the GIL free for the thread driving the GPU. Pooling is a pure
+function of a batch's CPU tokens, so the records match a serial run's byte for byte
+(``evals/results/omnievie_ward_overlap_v1.md``).
 """
 
 from __future__ import annotations
 
 import itertools
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,6 +48,8 @@ DEFAULT_OMNIEVIE_MODEL_ID = "tencent/OmniEVIE-4B"
 TEXT_WINDOW_CHUNKS = 8  # matches omnievie.encoder.TEXT_WINDOW_CHUNKS (about 1K tokens)
 DEFAULT_OMNIEVIE_BATCH_SIZE = 8
 DEFAULT_OMNIEVIE_PEAK_VRAM_MIB = 12288
+# Threads per encode call for image decode and Ward pooling (media-index#65).
+DEFAULT_OMNIEVIE_POOL_WORKERS = 4
 # Empirically measured on RTX 5090 (bf16 weights ~8,765 MiB + active CUDA context ~648 MiB
 # + ~315 MiB driver margin = 9,728 MiB; ~0.305 MiB/token live activations + up to ~0.32 MiB/token
 # mixed-shape PyTorch caching-allocator retention, padded to 0.80 MiB/token for diverse shapes).
@@ -107,6 +118,18 @@ def _length_sorted_batches(
     return batches
 
 
+class _CallingThread(Executor):
+    """Runs each job at submit on the calling thread (``pool_workers=0``)."""
+
+    def submit[T](self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> Future[T]:
+        future: Future[T] = Future()
+        try:
+            future.set_result(fn(*args, **kwargs))
+        except Exception as exc:
+            future.set_exception(exc)
+        return future
+
+
 class OmniEVIE4BBackend:
     """Multi-vector OmniEVIE-4B backend (``K <= 128 x d = 64`` int8 records + query gate).
 
@@ -127,6 +150,7 @@ class OmniEVIE4BBackend:
         peak_vram_mib: int = DEFAULT_OMNIEVIE_PEAK_VRAM_MIB,
         allow_gpu: bool = True,
         local_files_only: bool = False,
+        pool_workers: int = DEFAULT_OMNIEVIE_POOL_WORKERS,
     ) -> None:
         """Configure OmniEVIE-4B batching and VRAM budget.
 
@@ -134,6 +158,9 @@ class OmniEVIE4BBackend:
         :func:`image_batch_token_budget` (with ``max_batch_tokens`` as the upper ceiling).
         Text batches in :meth:`text_token_vectors` continue using ``max_batch_tokens`` directly.
         ``local_files_only`` loads a Hub ID from the local cache and fails if it is not there.
+        ``pool_workers`` threads per image encode call decode raw bytes in parallel before the
+        first forward pass, then run each batch's ST-HAC pooling while the GPU encodes the next
+        batch; ``0`` does that work on the calling thread.
         """
         self._model_id = model_id
         self._head_dim = int(head_dim)
@@ -143,6 +170,7 @@ class OmniEVIE4BBackend:
         self._peak_vram_mib = max(0, int(peak_vram_mib))
         self._allow_gpu = allow_gpu
         self._local_files_only = local_files_only
+        self._pool_workers = max(0, int(pool_workers))
         self._model: Any = None
         self._gate: Any = None
         self._device_loaded: DeviceUsed | None = None
@@ -303,13 +331,13 @@ class OmniEVIE4BBackend:
         )
         return max(1, min(self._max_batch_size, budget // max(1, tokens)))
 
-    def _image_token_batches(
+    def _image_token_stream(
         self, images: Sequence[Image.Image], *, device: DeviceUsed
-    ) -> list[tuple[Any, list[int]]]:
-        """Run same-size images together (identical token counts, no padding)."""
+    ) -> Iterator[list[tuple[int, Any, list[int]]]]:
+        """Run same-size images together (identical token counts, no padding), yielding each
+        batch's ``(index, visual tokens, grid)`` as soon as its forward pass ends."""
         model = self._ensure_loaded(device)
         indexed = list(enumerate(images))
-        results: list[tuple[Any, list[int]] | None] = [None] * len(images)
         batches = [
             group[i : i + limit]
             for group in bucket_by_token_length(
@@ -325,6 +353,7 @@ class OmniEVIE4BBackend:
                 enc = model.processor.document_images([img for _, img in batch])
                 emb = model._run(enc)
             image_token = model.processor.image_token_id
+            out: list[tuple[int, Any, list[int]]] = []
             for row, (idx, _) in enumerate(batch):
                 keep = enc["attention_mask"][row].bool()
                 ids = enc["input_ids"][row][keep]
@@ -332,8 +361,48 @@ class OmniEVIE4BBackend:
                 grid = [int(v) for v in enc["image_grid_thw"][row].tolist()]
                 if tokens.shape[0] != (grid[1] // 2) * (grid[2] // 2):
                     raise RuntimeError(f"visual token count does not match grid {grid}")
-                results[idx] = (tokens.contiguous(), grid)
+                out.append((idx, tokens.contiguous(), grid))
+            yield out
+
+    def _image_token_batches(
+        self, images: Sequence[Image.Image], *, device: DeviceUsed
+    ) -> list[tuple[Any, list[int]]]:
+        """Visual tokens and grid of every image, in input order (tests and evals inspect the
+        tokens; encoding goes through :meth:`_pooled_image_records`)."""
+        results: list[tuple[Any, list[int]] | None] = [None] * len(images)
+        for batch in self._image_token_stream(images, device=device):
+            for idx, tokens, grid in batch:
+                results[idx] = (tokens, grid)
         return [r for r in results if r is not None]
+
+    @contextmanager
+    def _cpu_jobs(self) -> Iterator[Executor]:
+        """Threads for one encode call. On the way out, queued jobs are cancelled and running
+        ones finish, so no job outlives the call (an error surfaces only after that)."""
+        if self._pool_workers == 0:
+            yield _CallingThread()
+            return
+        jobs = ThreadPoolExecutor(self._pool_workers, thread_name_prefix="omnievie-cpu")
+        try:
+            yield jobs
+        finally:
+            jobs.shutdown(wait=True, cancel_futures=True)
+
+    def _pooled_image_records(
+        self, images: Sequence[Image.Image], jobs: Executor, *, device: DeviceUsed
+    ) -> list[MultiVectorRecord]:
+        """ST-HAC records of RGB images; each batch's pooling runs on ``jobs`` while the next
+        batch's forward pass runs."""
+        from omnievie import pooling
+
+        def record(tokens: Any, grid: list[int]) -> MultiVectorRecord:
+            return record_from_unit_vectors(pooling.image(tokens, grid).numpy())
+
+        pending: dict[int, Future[MultiVectorRecord]] = {}
+        for batch in self._image_token_stream(images, device=device):
+            for idx, tokens, grid in batch:
+                pending[idx] = jobs.submit(record, tokens, grid)
+        return [pending[idx].result() for idx in range(len(images))]
 
     # ------------------------------------------------------------------ documents
 
@@ -379,13 +448,9 @@ class OmniEVIE4BBackend:
         self, images: Sequence[Image.Image], *, device: DeviceUsed = "gpu"
     ) -> list[MultiVectorRecord]:
         """Photos, screenshots or rendered pages -> ST-HAC compressed records."""
-        from omnievie import pooling
-
         rgb = [composite_to_rgb(img) for img in images]
-        return [
-            record_from_unit_vectors(pooling.image(tokens, grid).numpy())
-            for tokens, grid in self._image_token_batches(rgb, device=device)
-        ]
+        with self._cpu_jobs() as jobs:
+            return self._pooled_image_records(rgb, jobs, device=device)
 
     def encode_video_multi_vector(
         self, segments: Sequence[Sequence[Image.Image]], *, device: DeviceUsed = "gpu"
@@ -466,12 +531,13 @@ class OmniEVIE4BBackend:
         """One pass over raw images: each record, whose ``mean_f32`` is the file vector."""
         errors: dict[str, str] = {}
         decoded: list[tuple[str, Image.Image]] = []
-        for key, raw in items:
-            try:
-                decoded.append((key, decode_upright_rgb(raw)))
-            except Exception as exc:
-                errors[key] = str(exc)
-        records = self.encode_images_multi_vector([img for _, img in decoded], device=device)
+        with self._cpu_jobs() as jobs:
+            for key, future in [(key, jobs.submit(decode_upright_rgb, raw)) for key, raw in items]:
+                try:
+                    decoded.append((key, future.result()))
+                except Exception as exc:
+                    errors[key] = str(exc)
+            records = self._pooled_image_records([img for _, img in decoded], jobs, device=device)
         return {key: rec for (key, _), rec in zip(decoded, records, strict=True)}, errors
 
     def score_texts_against_vectors(
