@@ -171,25 +171,45 @@ def _picture_ending_after_rows(
     optimize: bool = False,
     keep_restart: bool = False,
     end_marker: bool = True,
+    restart_intervals: bool = True,
+    zero_padded: bool = False,
 ) -> Callable[[], bytes]:
     """The picture with scan data for its first ``rows`` rows, then an end-of-image marker.
 
     A restart marker closes each MCU row's data, so the cut falls exactly after ``rows`` rows,
-    before that marker or, with ``keep_restart``, after it. Without ``end_marker`` the file
-    stops there, as a download cut off.
+    before that marker or, with ``keep_restart``, after it. Without ``restart_intervals`` the
+    cut falls where the data of a picture ``rows`` high ends, less its last byte, which also
+    holds the first bits of the next row. Without ``end_marker`` the file stops there, as a
+    download cut off; with ``zero_padded``, zero bytes to the picture's full length follow
+    instead of the marker.
     """
 
     def make() -> bytes:
         raw = _picture_jpeg(
-            height=height, subsampling=subsampling, optimize=optimize, restart_marker_rows=1
+            height=height,
+            subsampling=subsampling,
+            optimize=optimize,
+            restart_marker_rows=1 if restart_intervals else 0,
         )
         start = _scan_data_start(raw)
-        restarts = [start + m.start() for m in re.finditer(rb"\xff[\xd0-\xd7]", raw[start:])]
-        mcu_height = 8 if subsampling == 0 else 16
-        cut = restarts[rows // mcu_height - 1] + (2 if keep_restart else 0)
-        return raw[:cut] + (b"\xff\xd9" if end_marker else b"")
+        if restart_intervals:
+            restarts = [start + m.start() for m in re.finditer(rb"\xff[\xd0-\xd7]", raw[start:])]
+            mcu_height = 8 if subsampling == 0 else 16
+            cut = restarts[rows // mcu_height - 1] + (2 if keep_restart else 0)
+        else:
+            assert not optimize, "optimized tables differ between the two pictures"
+            top = _picture_jpeg(height=rows, subsampling=subsampling)
+            cut = start + len(top) - _scan_data_start(top) - len(b"\xff\xd9") - 1
+        return raw[:cut] + _after_cut(raw, cut, end_marker=end_marker, zero_padded=zero_padded)
 
     return make
+
+
+def _after_cut(raw: bytes, cut: int, *, end_marker: bool, zero_padded: bool) -> bytes:
+    """What follows JPEG ``raw`` cut at ``cut``: zeros to its length, its end marker, or none."""
+    if zero_padded:
+        return bytes(len(raw) - cut)
+    return b"\xff\xd9" if end_marker else b""
 
 
 def _picture_ending_after_scan_bytes(
@@ -199,16 +219,18 @@ def _picture_ending_after_scan_bytes(
     subsampling: int = -1,
     scan: int = 0,
     end_marker: bool = True,
+    zero_padded: bool = False,
 ) -> Callable[[], bytes]:
     """The picture cut ``scan_bytes`` into its scan numbered ``scan``, then an end-of-image marker.
 
-    Without ``end_marker`` the file stops there, as a download cut off.
+    Without ``end_marker`` the file stops there, as a download cut off; with ``zero_padded``,
+    zero bytes to the picture's full length follow instead of the marker.
     """
 
     def make() -> bytes:
         raw = _picture_jpeg(progressive=progressive, subsampling=subsampling)
         cut = _scan_data_start(raw, scan) + scan_bytes
-        return raw[:cut] + (b"\xff\xd9" if end_marker else b"")
+        return raw[:cut] + _after_cut(raw, cut, end_marker=end_marker, zero_padded=zero_padded)
 
     return make
 
@@ -304,6 +326,18 @@ CUT_OFF_IN_FIRST_BAND: dict[str, Callable[[], bytes]] = {
         32, subsampling=0, keep_restart=True, end_marker=False
     ),
     "8_scan_bytes": _picture_ending_after_scan_bytes(8, end_marker=False),
+    "32_rows_no_restarts": _picture_ending_after_rows(
+        32, restart_intervals=False, end_marker=False
+    ),
+    # libjpeg decodes the zeros as more MCUs, coded with the tables' first codes.
+    "32_rows_zero_padded": _picture_ending_after_rows(32, zero_padded=True),
+    "32_rows_no_restarts_zero_padded": _picture_ending_after_rows(
+        32, restart_intervals=False, zero_padded=True
+    ),
+    "8_scan_bytes_zero_padded": _picture_ending_after_scan_bytes(8, zero_padded=True),
+    "progressive_8_scan_bytes_zero_padded": _picture_ending_after_scan_bytes(
+        8, progressive=True, zero_padded=True
+    ),
 }
 #: The picture whose data stops past its first band: the rows it holds are worth embedding.
 ENDING_PAST_FIRST_BAND: dict[str, Callable[[], bytes]] = {
@@ -313,6 +347,12 @@ ENDING_PAST_FIRST_BAND: dict[str, Callable[[], bytes]] = {
     "48_rows_444_cut_off": _picture_ending_after_rows(48, subsampling=0, end_marker=False),
     "corrupt_byte_in_first_band": lambda: _corrupt_byte_in_first_band(cut_off=False),
     "corrupt_byte_in_first_band_cut_off": lambda: _corrupt_byte_in_first_band(cut_off=True),
+    "360_rows_444_no_restarts_zero_padded": _picture_ending_after_rows(
+        360, subsampling=0, restart_intervals=False, zero_padded=True
+    ),
+    "48_rows_no_restarts_zero_padded": _picture_ending_after_rows(
+        48, restart_intervals=False, zero_padded=True
+    ),
 }
 #: Progressive pictures whose data stops early in their second scan. Every scan covers all the
 #: picture's rows, so the first holds them all, coarsely.
@@ -339,15 +379,43 @@ FILL_COLOURED: dict[str, Callable[[], bytes]] = {
 }
 
 
+def _mpo() -> bytes:
+    """The picture and its mirror image as a multi-picture file, as stereo cameras write them."""
+    buf = io.BytesIO()
+    pictures = [Image.fromarray(_picture()), Image.fromarray(_picture()[:, ::-1].copy())]
+    pictures[0].save(buf, format="MPO", save_all=True, append_images=pictures[1:])
+    return buf.getvalue()
+
+
+def _mpo_cut_in_its_second_picture_zero_padded() -> bytes:
+    """The multi-picture file cut halfway through its second picture, then zeros to its length."""
+    raw = _mpo()
+    second = raw.index(b"\xff\xd9") + 2
+    cut = (second + len(raw)) // 2
+    return raw[:cut] + bytes(len(raw) - cut)
+
+
+#: A JPEG, and a file holding it followed by bytes no decoder reads, ending in zero bytes.
+WITH_TRAILING_DATA: dict[str, tuple[Callable[[], bytes], Callable[[], bytes]]] = {
+    "app_data_ending_in_zeros": (
+        _picture_jpeg,
+        lambda: _picture_jpeg() + b"trailer of an app\x00\x01" + bytes(64),
+    ),
+    "mpo_then_zeros": (_mpo, lambda: _mpo() + bytes(4096)),
+    "mpo_cut_in_its_second_picture_zero_padded": (
+        _mpo,
+        _mpo_cut_in_its_second_picture_zero_padded,
+    ),
+}
+
+
 DAMAGED: dict[str, Callable[[], bytes]] = {
     "truncated": _truncated_jpeg,
     "stray_marker": _stray_marker_jpeg,
 }
 UNRECOVERABLE: dict[str, tuple[Callable[[], bytes], str]] = {
-    "cut_before_scan_data": (
-        _jpeg_cut_in_scan_data(0),
-        "image file is truncated (0 bytes not processed)",
-    ),
+    # Its scan header ends in a zero byte, which is read as padding: the header is cut off too.
+    "cut_before_scan_data": (_jpeg_cut_in_scan_data(0), "Truncated File Read"),
     "cut_after_8_scan_bytes": (
         _jpeg_cut_in_scan_data(8),
         "image file is truncated (8 bytes not processed)",
@@ -457,6 +525,18 @@ def test_backend_decodes_intact_jpeg_coloured_like_the_fill(
     decoded, errors = qwen_backend._decode_images_batch([("img", make())])
     assert errors == {}
     assert [key for key, _ in decoded] == ["img"]
+
+
+@pytest.mark.parametrize(("jpeg", "file"), WITH_TRAILING_DATA.values(), ids=WITH_TRAILING_DATA)
+def test_backend_decodes_jpeg_followed_by_data_as_the_jpeg_alone(
+    qwen_backend: TransformersLayoutBackend,
+    jpeg: Callable[[], bytes],
+    file: Callable[[], bytes],
+) -> None:
+    decoded, errors = qwen_backend._decode_images_batch([("img", file())])
+    assert errors == {}
+    assert [key for key, _ in decoded] == ["img"]
+    assert decoded[0][1].tobytes() == qwen_backend.decode_image_rgb(jpeg()).tobytes()
 
 
 def test_decodes_outside_embedding_stay_strict() -> None:
@@ -594,6 +674,10 @@ async def test_indexer_records_jpeg_whose_scan_data_ends_in_its_first_band(
     early.write_bytes(_picture_ending_after_rows(32)())
     cut_off = root / "32_rows_cut_off.jpg"
     cut_off.write_bytes(_picture_ending_after_rows(32, end_marker=False)())
+    zero_padded = root / "32_rows_zero_padded.jpg"
+    zero_padded.write_bytes(
+        _picture_ending_after_rows(32, restart_intervals=False, zero_padded=True)()
+    )
     (root / "three_quarters.jpg").write_bytes(_picture_ending_after_rows(360, subsampling=0)())
 
     res = await _stub_indexer(store).index_folders([str(root)])
@@ -602,6 +686,8 @@ async def test_indexer_records_jpeg_whose_scan_data_ends_in_its_first_band(
     assert store.list_file_failures() == {
         str(early): imaging.SCAN_DATA_ENDS_EARLY,
         str(cut_off): "image file is truncated (0 bytes not processed)",
+        # The count of unread bytes is the same as for this cut left unpadded.
+        str(zero_padded): "image file is truncated (5 bytes not processed)",
     }
 
 

@@ -38,6 +38,8 @@ SCAN_DATA_ENDS_EARLY = "Corrupt JPEG data: premature end of data segment"
 #: Zero bytes the probe of ``_scan_data_ends_in_first_band`` inserts after a scan's data: more
 #: than the longest MCU, ten blocks of 64 coefficients under 4 bytes each.
 _PROBE_ZEROS = bytes(4096)
+#: Bytes every JPEG starts with: its start-of-image marker and the first byte of the next.
+_JPEG_SIGNATURE = b"\xff\xd8\xff"
 #: The end-of-image marker, which Pillow appends to a JPEG cut off before its own.
 _EOI = b"\xff\xd9"
 #: RST0 to RST7, which follow each other between a scan's restart intervals.
@@ -102,7 +104,11 @@ def open_image_for_embedding(raw: bytes) -> ImageFile.ImageFile:
     without an error, libjpeg only warning; it is refused with ``SCAN_DATA_ENDS_EARLY`` when it
     has one scan whose data held no more than the first band of rows. Damaged files in other
     formats are refused, as before.
+
+    A JPEG that ends in zero bytes is judged as cut off where they start, as
+    ``_without_zero_padding`` explains.
     """
+    raw = _without_zero_padding(raw)
     img = _open_reduced(raw)
     try:
         img.load()
@@ -118,11 +124,32 @@ def open_image_for_embedding(raw: bytes) -> ImageFile.ImageFile:
     return img
 
 
+def _without_zero_padding(raw: bytes) -> bytes:
+    """``raw`` without the zero bytes it ends with, when it is a JPEG; other formats unchanged.
+
+    Some download tools reserve a file's full size up front, so a JPEG download that stops
+    early holds its data, then zero bytes to that size. libjpeg decodes the zeros as more MCUs,
+    each coded with its tables' first codes, and reports no error. Without them, the file is
+    judged as the download cut off that it is. Zeros after the end-of-image marker, or after
+    data that follows it, such as an MPO's further pictures, are never decoded, so dropping
+    them changes nothing.
+
+    Limit: zero bytes that belong to the file, such as a scan header's last byte or coded data,
+    are dropped too, so the file is judged as cut that many bytes earlier. With optimized
+    tables, a uniform area can code as hundreds of zero bytes, so a download cut within one
+    that starts in the first band of rows is refused, padded or not.
+    """
+    # Other formats may end in zero bytes that hold data, such as a TIFF's last IFD offset.
+    if not raw.startswith(_JPEG_SIGNATURE):
+        return raw
+    return raw.rstrip(b"\0")
+
+
 def _open_allowing_large_jpeg(raw: bytes) -> ImageFile.ImageFile:
     try:
         return Image.open(io.BytesIO(raw), formats=DECODE_FORMATS)
     except Image.DecompressionBombError:
-        if not raw.startswith(b"\xff\xd8\xff"):
+        if not raw.startswith(_JPEG_SIGNATURE):
             raise
         # Pillow refuses a JPEG by its stored size before it can be drafted to a smaller decode.
         img = JpegImagePlugin.jpeg_factory(io.BytesIO(raw))
