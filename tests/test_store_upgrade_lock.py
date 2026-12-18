@@ -181,3 +181,111 @@ def test_an_upgraded_index_opens_without_a_second_write_transaction(
 
     monkeypatch.setattr(MediaIndexStore, "_fill_model_id_chunk", no_pending_work)
     MediaIndexStore(legacy_db).close()
+
+
+def _drop_alpha_marks(db: Path) -> None:
+    """Return the index to its schema before images awaited a transparency check."""
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("DROP TABLE IF EXISTS alpha_unchecked_vectors")
+        conn.execute("DROP INDEX IF EXISTS idx_vectors_alpha_unchecked")
+        cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(file_vectors)")}
+        if "alpha_unchecked" in cols:
+            conn.execute("ALTER TABLE file_vectors DROP COLUMN alpha_unchecked")
+
+
+def _alpha_marks(db: Path) -> set[str]:
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        return {
+            Path(path).name for (path,) in conn.execute("SELECT path FROM alpha_unchecked_vectors")
+        }
+
+
+def _index_names(db: Path) -> set[str]:
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        return {str(name) for (name,) in conn.execute("SELECT name FROM sqlite_master")}
+
+
+@pytest.fixture
+def pre_alpha_db(tmp_path: Path) -> Path:
+    db = tmp_path / "pre-alpha.db"
+    _build_index(db)
+    _drop_alpha_marks(db)
+    _log_rewrites(db)
+    return db
+
+
+def test_alpha_upgrade_marks_images_without_rewriting_their_rows(pre_alpha_db: Path) -> None:
+    """Images indexed before compositing are marked in a side table, not on their rows."""
+    store = MediaIndexStore(pre_alpha_db)
+    try:
+        assert _rewrites(pre_alpha_db) == 0
+        expected = {str(pre_alpha_db.parent / f"img{i:03d}.png") for i in range(ROWS)}
+        assert store.get_alpha_unchecked_paths(SPACE) == expected
+        # Clearing a verified-opaque image drops its mark and leaves its row alone too.
+        assert store.clear_alpha_unchecked(SPACE, [(min(expected), 1, 1)]) == 1
+        assert store.clear_alpha_unchecked(SPACE, [(max(expected), 2, 1)]) == 0  # changed size
+        assert store.get_alpha_unchecked_paths(SPACE) == expected - {min(expected)}
+        assert _rewrites(pre_alpha_db) == 0
+    finally:
+        store.close()
+    reopened = MediaIndexStore(pre_alpha_db)  # the marking runs once
+    try:
+        assert len(reopened.get_alpha_unchecked_paths(SPACE)) == ROWS - 1
+    finally:
+        reopened.close()
+
+
+def test_alpha_upgrade_carries_column_marks_into_the_side_table(tmp_path: Path) -> None:
+    """An index whose rows carry the old ``alpha_unchecked`` column keeps exactly its marks."""
+    db = tmp_path / "column-era.db"
+    _build_index(db)
+    _drop_alpha_marks(db)
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "ALTER TABLE file_vectors ADD COLUMN alpha_unchecked INTEGER NOT NULL DEFAULT 0"
+        )
+        conn.execute(
+            "UPDATE file_vectors SET alpha_unchecked = 1 "
+            "WHERE path LIKE '%img00_.png' OR layout_space_id = ?",
+            (OTHER_SPACE,),
+        )
+        conn.execute(
+            "CREATE INDEX idx_vectors_alpha_unchecked "
+            "ON file_vectors(layout_space_id, path) WHERE alpha_unchecked = 1"
+        )
+    _log_rewrites(db)
+
+    store = MediaIndexStore(db)
+    try:
+        assert _rewrites(db) == 0
+        assert _alpha_marks(db) == {f"img00{i}.png" for i in range(10)} | {f"img{ROWS:03d}.png"}
+        assert "idx_vectors_alpha_unchecked" not in _index_names(db)
+    finally:
+        store.close()
+
+
+def test_alpha_marks_leave_with_their_vectors(pre_alpha_db: Path) -> None:
+    """A mark goes when its vector row goes, whether the file changes or its folder is removed."""
+    store = MediaIndexStore(pre_alpha_db)
+    try:
+        # A changed file indexed into another space drops its vectors in the others.
+        store.upsert_indexed_file(
+            path=str(pre_alpha_db.parent / "img000.png"),
+            root_path=str(pre_alpha_db.parent),
+            size=2,
+            mtime_ns=2,
+            digest="sha-changed",
+            kind="image",
+            width=4,
+            height=4,
+            layout_space_id=OTHER_SPACE,
+            vector=np.ones(DIM, dtype=np.float32),
+            model_id="m2",
+        )
+        assert len(_alpha_marks(pre_alpha_db)) == ROWS
+        assert "img000.png" not in _alpha_marks(pre_alpha_db)
+        assert store._conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        store.remove_folder(str(pre_alpha_db.parent))
+        assert _alpha_marks(pre_alpha_db) == set()
+    finally:
+        store.close()

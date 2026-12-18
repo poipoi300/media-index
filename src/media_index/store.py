@@ -488,7 +488,6 @@ class MediaIndexStore:
                         extraction_key TEXT NOT NULL DEFAULT '',
                         decode_fallback INTEGER NOT NULL DEFAULT 0,
                         unit_count INTEGER NOT NULL DEFAULT 1,
-                        alpha_unchecked INTEGER NOT NULL DEFAULT 0,
                         -- NULL, not '', when unknown: the model index then holds known ids only.
                         model_id TEXT,
                         PRIMARY KEY (path, layout_space_id),
@@ -692,10 +691,6 @@ class MediaIndexStore:
                     "CREATE INDEX IF NOT EXISTS idx_vectors_updated ON file_vectors(updated_at)"
                 )
                 # idx_vectors_space_model comes with its column, in _migrate_file_vectors_model_id.
-                self._conn.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_vectors_alpha_unchecked "
-                    "ON file_vectors(layout_space_id, path) WHERE alpha_unchecked = 1"
-                )
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_failures_root ON file_failures(root_path)"
                 )
@@ -1075,21 +1070,51 @@ class MediaIndexStore:
         )
 
     def _migrate_alpha_unchecked(self) -> None:
-        """Mark legacy image rows for one-time transparency refresh and evict image caches."""
+        """Mark legacy image rows for one-time transparency refresh and evict image caches.
+
+        The marks live in ``alpha_unchecked_vectors``, one row per marked file vector, which
+        goes with its vector row. Marking a ``file_vectors`` column instead rewrote every image
+        row's vector blob inside init's write lock (#72). The table exists once the marking has
+        run, so it is created here, never ahead of this check. Indexes that marked rows in the
+        old ``alpha_unchecked`` column carry those marks over and keep the column unread:
+        dropping it would rewrite the table.
+        """
+        if self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'alpha_unchecked_vectors'"
+        ).fetchone():
+            return
+        self._conn.execute(
+            """
+            CREATE TABLE alpha_unchecked_vectors (
+                path TEXT NOT NULL,
+                layout_space_id TEXT NOT NULL,
+                PRIMARY KEY (path, layout_space_id),
+                FOREIGN KEY (path, layout_space_id)
+                    REFERENCES file_vectors(path, layout_space_id) ON DELETE CASCADE
+            ) WITHOUT ROWID
+            """
+        )
         cols = {
             str(row["name"])
             for row in self._conn.execute("PRAGMA table_info(file_vectors)").fetchall()
         }
         if "alpha_unchecked" in cols:
+            # The column's migration already evicted the image caches.
+            self._conn.execute(
+                """
+                INSERT INTO alpha_unchecked_vectors (path, layout_space_id)
+                SELECT path, layout_space_id FROM file_vectors WHERE alpha_unchecked = 1
+                """
+            )
+            self._conn.execute("DROP INDEX IF EXISTS idx_vectors_alpha_unchecked")
             return
-        self._conn.execute(
-            "ALTER TABLE file_vectors ADD COLUMN alpha_unchecked INTEGER NOT NULL DEFAULT 0"
-        )
+        # Reads each vector's key from the primary key index, not its blob.
         self._conn.execute(
             """
-            UPDATE file_vectors
-            SET alpha_unchecked = 1
-            WHERE path IN (SELECT path FROM files WHERE kind = 'image')
+            INSERT INTO alpha_unchecked_vectors (path, layout_space_id)
+            SELECT v.path, v.layout_space_id
+            FROM file_vectors AS v JOIN files AS f ON f.path = v.path
+            WHERE f.kind = 'image'
             """
         )
         # Content-addressed caches carry no source path to probe; evict image entries so
@@ -1320,11 +1345,7 @@ class MediaIndexStore:
         return {
             str(row["path"])
             for row in self._conn.execute(
-                """
-                SELECT path
-                FROM file_vectors
-                WHERE layout_space_id = ? AND alpha_unchecked = 1
-                """,
+                "SELECT path FROM alpha_unchecked_vectors WHERE layout_space_id = ?",
                 (layout_space_id,),
             ).fetchall()
         }
@@ -1334,10 +1355,10 @@ class MediaIndexStore:
         layout_space_id: str,
         rows: Sequence[tuple[str, int, int]],
     ) -> int:
-        """Clear ``alpha_unchecked`` for verified-opaque ``(path, size, mtime_ns)`` rows.
+        """Drop the transparency-check marks of verified-opaque ``(path, size, mtime_ns)`` rows.
 
-        Leaves ``updated_at`` and ``vector_generation`` untouched so incremental clients and
-        cached manifold layouts do not refetch unchanged opaque vectors.
+        Leaves the vector rows, their ``updated_at`` and ``vector_generation`` untouched so
+        incremental clients and cached manifold layouts do not refetch unchanged opaque vectors.
         """
         self._refuse_open_transaction()
         if not rows:
@@ -1345,16 +1366,24 @@ class MediaIndexStore:
         with self._write_transaction():
             cur = self._conn.executemany(
                 """
-                UPDATE file_vectors
-                SET alpha_unchecked = 0
-                WHERE path = ?
-                  AND layout_space_id = ?
-                  AND source_size = ?
-                  AND source_mtime_ns = ?
-                  AND alpha_unchecked = 1
+                DELETE FROM alpha_unchecked_vectors
+                WHERE path = :path
+                  AND layout_space_id = :space
+                  AND EXISTS (
+                      SELECT 1 FROM file_vectors
+                      WHERE path = :path
+                        AND layout_space_id = :space
+                        AND source_size = :size
+                        AND source_mtime_ns = :mtime_ns
+                  )
                 """,
                 [
-                    (path, layout_space_id, int(size), int(mtime_ns))
+                    {
+                        "path": path,
+                        "space": layout_space_id,
+                        "size": int(size),
+                        "mtime_ns": int(mtime_ns),
+                    }
                     for path, size, mtime_ns in rows
                 ],
             )
@@ -1508,7 +1537,7 @@ class MediaIndexStore:
                 now,
             ),
         )
-        # Keep ``alpha_unchecked`` set when updating ``file_vectors`` without rewriting
+        # Keep the transparency-check mark when updating ``file_vectors`` without rewriting
         # existing ``unit_vectors`` (e.g. ``embed_images(persist=True)`` on an unchanged
         # image with stored single-/multi-vector units), so ``index_folders`` still refreshes
         # the stale unit rows.
@@ -1526,9 +1555,9 @@ class MediaIndexStore:
             INSERT INTO file_vectors (
                 path, layout_space_id, source_size, source_mtime_ns,
                 source_sha256, dim, vector_blob, updated_at, pipeline_sig,
-                extraction_key, decode_fallback, unit_count, alpha_unchecked, model_id
+                extraction_key, decode_fallback, unit_count, model_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(path, layout_space_id) DO UPDATE SET
                 source_size = excluded.source_size,
                 source_mtime_ns = excluded.source_mtime_ns,
@@ -1540,8 +1569,7 @@ class MediaIndexStore:
                 extraction_key = excluded.extraction_key,
                 decode_fallback = excluded.decode_fallback,
                 unit_count = excluded.unit_count,
-                model_id = excluded.model_id,
-                alpha_unchecked = CASE WHEN ? THEN 0 ELSE file_vectors.alpha_unchecked END
+                model_id = excluded.model_id
             """,
             (
                 rec.path,
@@ -1557,9 +1585,13 @@ class MediaIndexStore:
                 int(rec.decode_fallback),
                 max(1, len(rec.units)),
                 rec.model_id or None,
-                int(clear_alpha),
             ),
         )
+        if clear_alpha:
+            self._conn.execute(
+                "DELETE FROM alpha_unchecked_vectors WHERE path = ? AND layout_space_id = ?",
+                (rec.path, rec.layout_space_id),
+            )
         if rec.pipeline_sig:
             # Units and FTS rows are shared by path across layouts, so another
             # layout's vectors for an older audio pipeline no longer match them. Drop
@@ -2638,7 +2670,9 @@ class MediaIndexStore:
             "layout_space_id = ?",
             "source_sha256 = ?",
             "pipeline_sig = ?",
-            "alpha_unchecked = 0",
+            "NOT EXISTS (SELECT 1 FROM alpha_unchecked_vectors AS a"
+            " WHERE a.path = file_vectors.path"
+            " AND a.layout_space_id = file_vectors.layout_space_id)",
         ]
         params: list[object] = [path, layout_space_id, expected_sha256, pipeline_sig]
         if extraction_key is not None:

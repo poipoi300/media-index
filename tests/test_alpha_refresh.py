@@ -117,10 +117,11 @@ def _make_indexer(db: Path, backend: StubImageBackend) -> tuple[MediaIndexStore,
     return store, MediaIndexer(store=store, backend=backend, gpu=gpu)
 
 
-def _strip_alpha_column(db: Path) -> None:
-    """Simulate a pre-upgrade SQLite database with no ``alpha_unchecked`` column."""
+def _drop_alpha_marks(db: Path) -> None:
+    """Simulate a pre-upgrade SQLite database, before images awaited a transparency check."""
     conn = sqlite3.connect(db)
     try:
+        conn.execute("DROP TABLE IF EXISTS alpha_unchecked_vectors")
         conn.execute("DROP INDEX IF EXISTS idx_vectors_alpha_unchecked")
         cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(file_vectors)")}
         if "alpha_unchecked" in cols:
@@ -136,13 +137,19 @@ def _snapshot_rows(
     """Return per-filename snapshots of file and unit vector columns for ``layout_space_id``."""
     conn = sqlite3.connect(db)
     try:
-        cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(file_vectors)")}
-        has_flag = "alpha_unchecked" in cols
-        flag_expr = "alpha_unchecked" if has_flag else "0"
+        has_marks = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'alpha_unchecked_vectors'"
+        ).fetchone()
+        flag_expr = (
+            "EXISTS (SELECT 1 FROM alpha_unchecked_vectors AS a "
+            "WHERE a.path = v.path AND a.layout_space_id = v.layout_space_id)"
+            if has_marks
+            else "0"
+        )
         out: dict[str, tuple[bytes, float, int, bytes | None, bytes | None, float | None]] = {}
         for path, blob, updated, flag in conn.execute(
             f"SELECT path, vector_blob, updated_at, {flag_expr} "
-            "FROM file_vectors WHERE layout_space_id = ?",
+            "FROM file_vectors AS v WHERE layout_space_id = ?",
             (layout_space_id,),
         ):
             uv = conn.execute(
@@ -258,7 +265,7 @@ async def test_refresh_matches_fresh_index_and_skips_opaque(
         store, idx = _make_indexer(legacy_db, legacy_backend)
         await idx.index_folders([str(root)])
         store.close()
-    _strip_alpha_column(legacy_db)
+    _drop_alpha_marks(legacy_db)
     legacy = _snapshot_rows(legacy_db, layout_id)
 
     fresh_db = tmp_path / "fresh.db"
@@ -367,7 +374,7 @@ async def test_migration_marks_images_evicts_image_caches_and_runs_once(tmp_path
     before_rows = _snapshot_rows(db, layout_id)
     store.close()
 
-    _strip_alpha_column(db)
+    _drop_alpha_marks(db)
 
     migrated = MediaIndexStore(db)
     assert migrated.vector_generation() == gen_before
@@ -456,7 +463,7 @@ async def test_multi_layout_and_pure_single_vector_refresh(
         store, idx_b = _make_indexer(db, MultiVectorPixelBackend())
         await idx_b.index_folders([str(root)])
         store.close()
-    _strip_alpha_column(db)
+    _drop_alpha_marks(db)
     legacy_a = _snapshot_rows(db, single_id)
     legacy_b = _snapshot_rows(db, mv_id)
 
@@ -511,7 +518,7 @@ async def test_multi_layout_and_pure_single_vector_refresh(
 async def test_embed_images_persist_does_not_strand_stale_unit_vectors_and_v2_skips_unchecked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``embed_images(persist=True)`` keeps ``alpha_unchecked`` while unit rows remain stale."""
+    """``embed_images(persist=True)`` keeps the transparency mark while unit rows remain stale."""
     root = tmp_path / "lib"
     root.mkdir()
     clear = root / "clear.png"
@@ -525,7 +532,7 @@ async def test_embed_images_persist_does_not_strand_stale_unit_vectors_and_v2_sk
         store, idx = _make_indexer(db, backend)
         await idx.index_folders([str(root)])
         store.close()
-    _strip_alpha_column(db)
+    _drop_alpha_marks(db)
     legacy = _snapshot_rows(db, layout_id)
 
     fresh_db = tmp_path / "fresh.db"
@@ -559,7 +566,7 @@ async def test_embed_images_persist_does_not_strand_stale_unit_vectors_and_v2_sk
     assert mid["clear.png"][4] == legacy["clear.png"][4]
     assert mid["clear.png"][2] == 1
 
-    # Next index_folders refreshes unit_vectors and clears alpha_unchecked.
+    # Next index_folders refreshes unit_vectors and clears the transparency-check mark.
     await idx.index_folders([str(root)])
     after = _snapshot_rows(db, layout_id)
     assert after["clear.png"][2] == 0
@@ -602,7 +609,7 @@ async def test_mid_probe_pause_and_step_bounded_resume(
         store, idx = _make_indexer(db, backend)
         await idx.index_folders([str(root)])
         store.close()
-    _strip_alpha_column(db)
+    _drop_alpha_marks(db)
 
     fresh_db = tmp_path / "fresh.db"
     store, idx = _make_indexer(fresh_db, SingleVectorPixelBackend())
@@ -709,7 +716,7 @@ async def test_failure_row_and_corrupt_legacy_png_handling(
         store, idx = _make_indexer(db, backend)
         await idx.index_folders([str(root)])
         store.close()
-    _strip_alpha_column(db)
+    _drop_alpha_marks(db)
 
     # Truncate corrupt.png while preserving size/mtime via same-length garbage after PNG header.
     orig_bytes = corrupt.read_bytes()
@@ -753,7 +760,7 @@ async def test_failure_row_and_corrupt_legacy_png_handling(
     assert probed == []
     assert backend.encoded == []
 
-    # Modifying clear.png retries it and clears both file_failures and alpha_unchecked.
+    # Modifying clear.png retries it and clears both file_failures and the transparency-check mark.
     Image.new("RGBA", (32, 32), (255, 0, 0, 0)).save(clear)
     res3 = await idx.index_folders([str(root)])
     assert res3["indexed"] == 1
@@ -787,7 +794,7 @@ async def test_snapshot_race_symlink_swap_and_overlapping_roots(
         store, idx = _make_indexer(db, backend)
         await idx.index_folders([str(parent)])
         store.close()
-    _strip_alpha_column(db)
+    _drop_alpha_marks(db)
 
     probed: list[str] = []
     orig_probe = indexer_module._probe_image_transparency
