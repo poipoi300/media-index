@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 import sqlite3
 import threading
 import zlib
@@ -81,11 +82,18 @@ def _jpeg_declaring(
 ) -> bytes:
     """A small JPEG whose frame header declares ``size``; Pillow sizes images from it."""
     pixels = _gradient()[..., 0] if gray else _gradient()
-    raw = bytearray(_jpeg(pixels, progressive=progressive, subsampling=subsampling))
-    sof = raw.index(b"\xff\xc2" if progressive else b"\xff\xc0")
+    return _with_frame_size(
+        _jpeg(pixels, progressive=progressive, subsampling=subsampling),
+        size,
+        sof=b"\xff\xc2" if progressive else b"\xff\xc0",
+    )
+
+
+def _with_frame_size(raw: bytes, size: tuple[int, int], *, sof: bytes = b"\xff\xc0") -> bytes:
+    """JPEG bytes with the frame header, marked by ``sof``, declaring ``size``."""
+    at = raw.index(sof)
     width, height = size
-    raw[sof + 5 : sof + 9] = height.to_bytes(2, "big") + width.to_bytes(2, "big")
-    return bytes(raw)
+    return raw[: at + 5] + height.to_bytes(2, "big") + width.to_bytes(2, "big") + raw[at + 9 :]
 
 
 def _png_declaring(size: tuple[int, int]) -> bytes:
@@ -106,6 +114,140 @@ def _png_cut_in_half() -> bytes:
     Image.fromarray(noise).save(buf, format="PNG")
     raw = buf.getvalue()
     return raw[: len(raw) // 2]
+
+
+def _blank_jpeg(size: tuple[int, int]) -> bytes:
+    """An intact mid-grey JPEG of any size: the scan data of one 4:2:0 MCU, repeated.
+
+    Every MCU of a uniform mid-grey picture codes the same 32 bits with libjpeg's standard
+    tables, so a JPEG too large to encode in a test is still built cheaply and whole.
+    """
+    tile = _jpeg(np.full((16, 16, 3), 128, dtype=np.uint8))
+    start = _scan_data_start(tile)
+    mcu = tile[start:-2]
+    assert len(mcu) == 4
+    width, height = size
+    mcus = -(-width // 16) * -(-height // 16)
+    return _with_frame_size(tile[:start] + mcu * mcus + b"\xff\xd9", size)
+
+
+def _picture() -> np.ndarray:
+    """A 640x480 product shot: an object over a white backdrop, which fills the top 90 rows."""
+    y, x = np.mgrid[0:480, 0:640]
+    pixels = np.full((480, 640, 3), 255, dtype=np.uint8)
+    obj = (x - 320) ** 2 / 195**2 + (y - 240) ** 2 / 150**2 < 1
+    pixels[obj] = np.stack([x * 255 // 639, y * 255 // 479, (x * y // 97) % 256], axis=-1)[obj]
+    return pixels
+
+
+def _picture_jpeg(
+    *,
+    height: int = 480,
+    progressive: bool = False,
+    subsampling: int = -1,
+    optimize: bool = False,
+    restart_marker_rows: int = 0,
+) -> bytes:
+    """The top ``height`` rows of the picture as a JPEG."""
+    buf = io.BytesIO()
+    Image.fromarray(_picture()[:height]).save(
+        buf,
+        format="JPEG",
+        quality=95,
+        progressive=progressive,
+        subsampling=subsampling,
+        optimize=optimize,
+        restart_marker_rows=restart_marker_rows,
+    )
+    return buf.getvalue()
+
+
+def _picture_ending_after_rows(
+    rows: int,
+    *,
+    height: int = 480,
+    subsampling: int = -1,
+    optimize: bool = False,
+    keep_restart: bool = False,
+) -> Callable[[], bytes]:
+    """The picture with scan data for its first ``rows`` rows, then an end-of-image marker.
+
+    A restart marker closes each MCU row's data, so the cut falls exactly after ``rows`` rows,
+    before that marker or, with ``keep_restart``, after it.
+    """
+
+    def make() -> bytes:
+        raw = _picture_jpeg(
+            height=height, subsampling=subsampling, optimize=optimize, restart_marker_rows=1
+        )
+        start = _scan_data_start(raw)
+        restarts = [start + m.start() for m in re.finditer(rb"\xff[\xd0-\xd7]", raw[start:])]
+        mcu_height = 8 if subsampling == 0 else 16
+        cut = restarts[rows // mcu_height - 1] + (2 if keep_restart else 0)
+        return raw[:cut] + b"\xff\xd9"
+
+    return make
+
+
+def _picture_ending_after_scan_bytes(
+    scan_bytes: int, *, progressive: bool = False
+) -> Callable[[], bytes]:
+    """The picture cut ``scan_bytes`` into its first scan, then an end-of-image marker."""
+
+    def make() -> bytes:
+        raw = _picture_jpeg(progressive=progressive)
+        return raw[: _scan_data_start(raw) + scan_bytes] + b"\xff\xd9"
+
+    return make
+
+
+def _first_band_over_grey() -> np.ndarray:
+    """A 640x480 picture: a band of 32 rows of gradients over mid-grey, libjpeg's fill colour."""
+    y, x = np.mgrid[0:32, 0:640]
+    pixels = np.full((480, 640, 3), 128, dtype=np.uint8)
+    pixels[:32] = np.stack([x * 255 // 639, y * 8, (x + y) % 256], axis=-1)
+    return pixels
+
+
+def _fill_below_first_band() -> bytes:
+    return _jpeg(_first_band_over_grey())
+
+
+def _fill_byte_before_restart() -> bytes:
+    """An intact JPEG with a fill byte, which decoders skip, before its first restart marker."""
+    buf = io.BytesIO()
+    Image.fromarray(_first_band_over_grey()).save(buf, format="JPEG", restart_marker_rows=1)
+    raw = buf.getvalue()
+    start = _scan_data_start(raw)
+    restart = re.search(rb"\xff[\xd0-\xd7]", raw[start:])
+    assert restart is not None
+    return raw[: start + restart.start()] + b"\xff" + raw[start + restart.start() :]
+
+
+ENDING_EARLY: dict[str, Callable[[], bytes]] = {
+    "32_rows": _picture_ending_after_rows(32),
+    "32_rows_444": _picture_ending_after_rows(32, subsampling=0),
+    # The tables' first codes mean "no change", which decodes as the fill after a restart.
+    "32_rows_optimized_tables": _picture_ending_after_rows(32, optimize=True),
+    "32_rows_and_restart_marker": _picture_ending_after_rows(32, optimize=True, keep_restart=True),
+    "16_of_48_rows": _picture_ending_after_rows(16, height=48),
+    "8_scan_bytes": _picture_ending_after_scan_bytes(8),
+    "progressive_8_scan_bytes": _picture_ending_after_scan_bytes(8, progressive=True),
+    "progressive_no_scan_data": _picture_ending_after_scan_bytes(0, progressive=True),
+    # A small picture's scan data in a huge frame, decoded at half scale.
+    "huge": lambda: _jpeg_declaring(_HUGE_SIZE),
+}
+#: Intact JPEGs whose rows below the first band are libjpeg's fill.
+FILL_COLOURED: dict[str, Callable[[], bytes]] = {
+    "grey": lambda: _jpeg(np.full((480, 640, 3), 128, dtype=np.uint8)),
+    "grey_progressive": lambda: _jpeg(
+        np.full((480, 640, 3), 128, dtype=np.uint8), progressive=True
+    ),
+    "grey_huge": lambda: _blank_jpeg(_HUGE_SIZE),
+    "first_band_over_grey": _fill_below_first_band,
+    "first_band_over_grey_then_trailing_data": lambda: _fill_below_first_band() + bytes(4096),
+    "first_band_over_grey_with_fill_byte": _fill_byte_before_restart,
+}
 
 
 DAMAGED: dict[str, Callable[[], bytes]] = {
@@ -178,6 +320,37 @@ def test_backend_decodes_intact_blank_image(qwen_backend: TransformersLayoutBack
     assert [key for key, _ in decoded] == ["img"]
 
 
+@pytest.mark.parametrize("make", ENDING_EARLY.values(), ids=ENDING_EARLY.keys())
+def test_backend_refuses_jpeg_whose_scan_data_ends_in_its_first_band(
+    qwen_backend: TransformersLayoutBackend, make: Callable[[], bytes]
+) -> None:
+    decoded, errors = qwen_backend._decode_images_batch([("img", make())])
+    assert decoded == []
+    assert errors == {"img": imaging.SCAN_DATA_ENDS_EARLY}
+
+
+@pytest.mark.parametrize(
+    "make",
+    [_picture_ending_after_rows(360, subsampling=0), _picture_ending_after_rows(48)],
+    ids=["three_quarters", "just_past_first_band"],
+)
+def test_backend_decodes_jpeg_whose_scan_data_ends_past_its_first_band(
+    qwen_backend: TransformersLayoutBackend, make: Callable[[], bytes]
+) -> None:
+    decoded, errors = qwen_backend._decode_images_batch([("img", make())])
+    assert errors == {}
+    assert [key for key, _ in decoded] == ["img"]
+
+
+@pytest.mark.parametrize("make", FILL_COLOURED.values(), ids=FILL_COLOURED.keys())
+def test_backend_decodes_intact_jpeg_coloured_like_the_fill(
+    qwen_backend: TransformersLayoutBackend, make: Callable[[], bytes]
+) -> None:
+    decoded, errors = qwen_backend._decode_images_batch([("img", make())])
+    assert errors == {}
+    assert [key for key, _ in decoded] == ["img"]
+
+
 def test_decodes_outside_embedding_stay_strict() -> None:
     assert not ImageFile.LOAD_TRUNCATED_IMAGES
     with Image.open(io.BytesIO(_truncated_jpeg())) as img, pytest.raises(OSError):
@@ -212,7 +385,7 @@ def test_damage_tolerance_holds_only_on_the_thread_retrying() -> None:
 def test_backend_decodes_huge_jpeg_at_reduced_scale(
     qwen_backend: TransformersLayoutBackend,
 ) -> None:
-    assert qwen_backend.decode_image_rgb(_jpeg_declaring(_HUGE_SIZE)).size == (5760, 8640)
+    assert qwen_backend.decode_image_rgb(_blank_jpeg(_HUGE_SIZE)).size == (5760, 8640)
 
 
 @pytest.mark.filterwarnings("ignore::PIL.Image.DecompressionBombWarning")
@@ -292,7 +465,7 @@ async def test_indexer_embeds_damaged_and_huge_jpegs(
     files = {
         "truncated.jpg": _truncated_jpeg(),
         "stray_marker.jpg": _stray_marker_jpeg(),
-        "huge.jpg": _jpeg_declaring(_HUGE_SIZE),
+        "huge.jpg": _blank_jpeg(_HUGE_SIZE),
     }
     for name, raw in files.items():
         (root / name).write_bytes(raw)
@@ -304,6 +477,21 @@ async def test_indexer_embeds_damaged_and_huge_jpegs(
     assert store.list_file_failures() == {}
 
 
+async def test_indexer_records_jpeg_whose_scan_data_ends_in_its_first_band(
+    tmp_path: Path, store: MediaIndexStore
+) -> None:
+    root = (tmp_path / "photos").resolve()
+    root.mkdir()
+    early = root / "32_rows.jpg"
+    early.write_bytes(_picture_ending_after_rows(32)())
+    (root / "three_quarters.jpg").write_bytes(_picture_ending_after_rows(360, subsampling=0)())
+
+    res = await _stub_indexer(store).index_folders([str(root)])
+
+    assert res["indexed"] == 1
+    assert store.list_file_failures() == {str(early): imaging.SCAN_DATA_ENDS_EARLY}
+
+
 async def test_failures_recorded_under_pillow_defaults_are_retried_once(tmp_path: Path) -> None:
     """Unchanged files that failed are skipped, so the store forgets the errors now decoded."""
     root = (tmp_path / "photos").resolve()
@@ -313,7 +501,7 @@ async def test_failures_recorded_under_pillow_defaults_are_retried_once(tmp_path
     corrupt = root / "stray_marker.jpg"
     corrupt.write_bytes(_stray_marker_jpeg())
     huge = root / "huge.jpg"
-    huge.write_bytes(_jpeg_declaring(_HUGE_SIZE))
+    huge.write_bytes(_blank_jpeg(_HUGE_SIZE))
     unreadable = root / "unreadable.jpg"
     unreadable.write_bytes(b"not an image")
     db = tmp_path / "index.db"

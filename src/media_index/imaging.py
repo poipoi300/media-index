@@ -10,7 +10,7 @@ import io
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import IO
+from typing import IO, NamedTuple
 
 from PIL import Image, ImageFile, JpegImagePlugin
 
@@ -26,13 +26,22 @@ MAX_DECODE_PIXELS = 2 * (1024 * 1024 * 1024 // 4 // 3)
 #: Bytes of libjpeg's whole-image coefficient buffer (2 bytes a sample) for the largest JPEG
 #: Pillow decodes anyway: four full-resolution components at ``MAX_DECODE_PIXELS``.
 _MAX_COEFFICIENT_BYTES = 2 * 4 * MAX_DECODE_PIXELS
-#: Formats whose decoder fills a cut picture from the top down, one MCU row at a time, which
-#: is the fill ``_survived_past_first_band`` recognizes.
+#: Formats whose decoder fills a cut picture from the top down, one MCU row at a time, with
+#: blocks of zero coefficients: libjpeg's, for JPEG and the first picture of an MPO.
 _TOLERATED_FORMATS = frozenset({"JPEG", "MPO"})
 #: Pixel rows in the tallest JPEG MCU row (vertical sampling factor 4). After a cut, libjpeg
 #: fills the rest of the picture one MCU row at a time, counting from the top, so bands of
 #: this height lying wholly in that fill are identical at any MCU height and draft scale.
 _FILL_PERIOD = 32
+#: libjpeg's warning for scan data that stops before the last MCU, which Pillow never reports.
+SCAN_DATA_ENDS_EARLY = "Corrupt JPEG data: premature end of data segment"
+#: Zero bytes the probe of ``_scan_data_ends_in_first_band`` inserts after a scan's data: more
+#: than the longest MCU, ten blocks of 64 coefficients under 4 bytes each.
+_PROBE_ZEROS = bytes(4096)
+#: RST0 to RST7, which follow each other between a scan's restart intervals.
+_RESTART_MARKERS = range(0xD0, 0xD8)
+#: Start-of-frame markers: every 0xCn but DHT (C4), JPG (C8) and DAC (CC).
+_FRAME_MARKERS = frozenset(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
 
 
 class _ThreadFlag:
@@ -79,7 +88,10 @@ def open_image_for_embedding(raw: bytes) -> ImageFile.ImageFile:
     A JPEG whose data is cut off or corrupt decodes again with Pillow's truncated-image
     tolerance, which keeps the part that survived as image viewers show it, and is refused with
     the original error when nothing past the first band of rows of the picture survived.
-    Damaged files in other formats are refused, as before.
+    A JPEG whose scan data stops early but still ends with an end-of-image marker decodes
+    without an error, libjpeg only warning; it is refused with ``SCAN_DATA_ENDS_EARLY`` when its
+    data held no more than the first band of rows. Damaged files in other formats are refused,
+    as before.
     """
     img = _open_reduced(raw)
     try:
@@ -90,6 +102,9 @@ def open_image_for_embedding(raw: bytes) -> ImageFile.ImageFile:
         if not tolerated:
             raise
         return _recover(raw, damage)
+    if _scan_data_ends_in_first_band(raw, img):
+        img.close()
+        raise OSError(SCAN_DATA_ENDS_EARLY)
     return img
 
 
@@ -154,3 +169,162 @@ def _survived_past_first_band(img: Image.Image) -> bool:
         img.crop((0, top, width, top + _FILL_PERIOD)).tobytes() != fill
         for top in range(last - _FILL_PERIOD, _FILL_PERIOD - 1, -_FILL_PERIOD)
     )
+
+
+class _LastScan(NamedTuple):
+    """Where a JPEG's frame header and last scan are, and what that scan's data expects next."""
+
+    #: Offset of the frame header's marker.
+    frame: int
+    #: Offset of the scan's first byte of entropy-coded data.
+    data_start: int
+    #: Offset of the marker that ends the scan's data.
+    data_end: int
+    #: Offset where the data of the scan's first restart interval ends, if it has intervals.
+    first_interval_end: int | None
+    #: Number of the restart marker the scan's data expects next, 0 to 7.
+    next_restart: int
+
+
+def _scan_data_ends_in_first_band(raw: bytes, img: ImageFile.ImageFile) -> bool:
+    """Whether a JPEG that decoded without an error has scan data for its first band of rows only.
+
+    When a scan's data stops at a marker before its last MCU, libjpeg only warns: it decodes the
+    MCU it is in from zero bits, and gives every later block zero coefficients, one colour that
+    is mid-grey in colour and grey JPEGs. So a picture whose last row is one colour is decoded
+    again from a probe: the file with its frame cut to four bands, which keeps that decode small,
+    and with data inserted where its last scan's data ends. That data is zero bytes, which libjpeg
+    decodes as MCUs of its tables' first codes; in a scan with restart intervals, it is followed
+    by the next restart marker and the scan's first interval, which libjpeg decodes as the
+    picture's first MCUs. When the data ends with a restart marker, the first interval alone is
+    inserted.
+
+    A scan that reached its last MCU never reads the inserted data, so the probe's rows match the
+    picture's. One that stopped early decodes it as further MCUs, which change the picture from
+    the row where its data stopped, or the row above, which chroma upsampling blends. The data
+    ends in the first band when the probe changes any of its rows or the row below it.
+
+    Limits:
+    - The probe judges the last scan only. A progressive picture whose data runs out in a later
+      scan holds the whole picture at a lower quality, and is refused when that scan stops
+      within the first band.
+    - libjpeg smooths a progressive picture's blocks that have no detail yet with their
+      neighbours, so one whose first scan stops within two bands of rows is refused.
+    - Without restart intervals, the probe's zero bytes decode as the fill when the last block
+      the picture holds is exactly mid-grey and its tables' first codes mean "no change".
+    """
+    if img.format not in _TOLERATED_FORMATS:
+        return False
+    width, height = img.size
+    if img.crop((0, height - 1, width, height)).getcolors(1) is None:
+        return False
+    scan = _find_last_scan(raw)
+    if scan is None:
+        return False
+    if scan.data_start == scan.data_end:
+        return True  # A scan codes each of its blocks in one bit at least.
+    stored_height = int.from_bytes(raw[scan.frame + 5 : scan.frame + 7], "big")
+    scale = -(-stored_height // height)
+    probe_height = min(stored_height, 4 * _FILL_PERIOD * scale)
+    inserted = _PROBE_ZEROS
+    if scan.first_interval_end is not None:
+        replay = raw[scan.data_start : scan.first_interval_end]
+        if (
+            scan.data_end - scan.data_start >= 2
+            and raw[scan.data_end - 2] == 0xFF
+            and raw[scan.data_end - 1] in _RESTART_MARKERS
+        ):
+            # libjpeg has read the restart marker the data ends with: the replay is the next
+            # interval, which zero bytes would otherwise fill with the tables' first codes.
+            inserted = replay
+        else:
+            inserted += bytes((0xFF, _RESTART_MARKERS[scan.next_restart])) + replay
+    probe = b"".join(
+        (
+            raw[: scan.frame + 5],
+            probe_height.to_bytes(2, "big"),
+            raw[scan.frame + 7 : scan.data_end],
+            inserted,
+            raw[scan.data_end :],
+        )
+    )
+    top = (0, 0, width, _FILL_PERIOD + 1)
+    try:
+        with Image.open(io.BytesIO(probe), formats=("JPEG",)) as probe_img:
+            if scale > 1:
+                probe_img.draft(None, (probe_img.width // scale, probe_img.height // scale))
+            return probe_img.crop(top).tobytes() != img.crop(top).tobytes()
+    except OSError:
+        # The probe is not the user's file, which decoded: its failure says nothing of the data.
+        return False
+
+
+def _find_last_scan(raw: bytes) -> _LastScan | None:
+    """Locate a JPEG's first frame header and the last scan before its first end-of-image marker.
+
+    Walks the markers from the start-of-image as libjpeg reads them, skipping segments by their
+    length and each scan's entropy-coded data up to the first marker that is not a restart
+    marker. Data after the first end-of-image marker, such as an MPO's further pictures, is never
+    read. None when no frame header and scan come before that marker.
+    """
+    frame: int | None = None
+    scan: _LastScan | None = None
+    restart_interval = 0
+    pos = 2
+    while (pos := raw.find(b"\xff", pos)) >= 0 and pos + 1 < len(raw):
+        marker = raw[pos + 1]
+        if marker == 0xD9:
+            return scan
+        if marker == 0xFF:
+            pos += 1
+            continue
+        if marker in _RESTART_MARKERS or marker in (0x00, 0x01):
+            pos += 2
+            continue
+        if marker in _FRAME_MARKERS and frame is None:
+            frame = pos
+        if marker == 0xDD:
+            restart_interval = int.from_bytes(raw[pos + 4 : pos + 6], "big")
+        pos += 2 + int.from_bytes(raw[pos + 2 : pos + 4], "big")
+        if marker == 0xDA:
+            data_start = pos
+            extent = _scan_data_extent(raw, data_start)
+            if extent is None:
+                return None
+            pos, first_interval_end, next_restart = extent
+            if frame is not None:
+                scan = _LastScan(
+                    frame,
+                    data_start,
+                    pos,
+                    first_interval_end if restart_interval else None,
+                    next_restart,
+                )
+    return None
+
+
+def _scan_data_extent(raw: bytes, start: int) -> tuple[int, int, int] | None:
+    """Where a scan's entropy-coded data starting at ``start`` ends, and its restart markers.
+
+    Returns the offset of the first marker that is neither a stuffed ``FF 00`` byte nor a
+    restart marker, the offset where the data's first restart interval ends (its first restart
+    marker, or the end of the data), and the number of the restart marker expected next. None
+    when no marker ends the data.
+    """
+    first_restart: int | None = None
+    next_restart = 0
+    pos = start
+    while (pos := raw.find(b"\xff", pos)) >= 0 and pos + 1 < len(raw):
+        marker = raw[pos + 1]
+        if marker == 0xFF:  # A fill byte, which may come before any marker.
+            pos += 1
+            continue
+        if marker in _RESTART_MARKERS:
+            if first_restart is None:
+                first_restart = pos
+            next_restart = (marker - _RESTART_MARKERS[0] + 1) % len(_RESTART_MARKERS)
+        elif marker != 0x00:
+            first_interval_end = pos if first_restart is None else first_restart
+            return pos, first_interval_end, next_restart
+        pos += 2
+    return None
