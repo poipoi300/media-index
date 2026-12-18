@@ -101,6 +101,7 @@ def test_every_store_method_that_owns_a_transaction_is_checked_here() -> None:
     owns_a_transaction -= {
         "_init_schema",
         "_decide_model_id_spaces",
+        "_evict_image_caches_chunk",
         "_fill_model_id_chunk",
         "_fill_unit_count_chunk",
         "_mark_alpha_unchecked_chunk",

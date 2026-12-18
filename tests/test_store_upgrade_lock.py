@@ -865,6 +865,7 @@ class _Transaction:
     meta: dict[str, str]
     ephemeral_video_rows: int
     paused_s: float  # how long the store slept between the previous commit and this transaction
+    image_cache_rows: tuple[int, int]  # image ephemeral vectors and image variants left
 
 
 def _record_transactions(monkeypatch: pytest.MonkeyPatch, db: Path) -> list[_Transaction]:
@@ -892,6 +893,7 @@ def _record_transactions(monkeypatch: pytest.MonkeyPatch, db: Path) -> list[_Tra
                 meta=_meta(db),
                 ephemeral_video_rows=_ephemeral_video_rows(db),
                 paused_s=paused_s,
+                image_cache_rows=_image_cache_rows(db),
             )
         )
         with contextlib.closing(sqlite3.connect(db, timeout=0)) as other:
@@ -1316,3 +1318,212 @@ def test_an_eviction_stops_once_an_older_build_finishes_it(
     assert EVICT_KEY not in _meta(db)
     assert _ephemeral_video_rows(db) == 1  # computed after the re-pool, so it stays
     assert _ephemeral_image_rows(db) == EPHEMERAL_PAIRS
+
+
+# Indexes from before #82 whose content-addressed caches hold image vectors computed without
+# compositing transparency (#90). Neither cache has a bound, so init leaves their eviction to the
+# backfills. It creates alpha_unchecked_vectors, which older builds take to mean the caches are
+# evicted, only once they are.
+
+ALPHA_EVICT_KEYS = ("alpha_image_ephemeral_vectors_evict", "alpha_image_variant_vectors_evict")
+ALPHA_TABLE = """
+    CREATE TABLE alpha_unchecked_vectors (
+        path TEXT NOT NULL,
+        layout_space_id TEXT NOT NULL,
+        PRIMARY KEY (path, layout_space_id),
+        FOREIGN KEY (path, layout_space_id)
+            REFERENCES file_vectors(path, layout_space_id) ON DELETE CASCADE
+    ) WITHOUT ROWID
+"""
+
+
+def _image_cache_rows(db: Path) -> tuple[int, int]:
+    """Image ephemeral vectors and image variants left."""
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        ephemeral = conn.execute(
+            "SELECT COUNT(*) FROM ephemeral_vectors "
+            "WHERE layout_space_id NOT LIKE '%|mod=%' OR layout_space_id LIKE '%|mod=image|ext=%'"
+        ).fetchone()[0]
+        variants = conn.execute(
+            "SELECT COUNT(*) FROM v2_variant_vectors WHERE extraction_key LIKE 'image:%'"
+        ).fetchone()[0]
+        return int(ephemeral), int(variants)
+
+
+def _variant_units(db: Path) -> dict[str, int]:
+    """Cached variant units by extraction key."""
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        rows = conn.execute(
+            "SELECT extraction_key, COUNT(*) FROM v2_variant_units GROUP BY extraction_key"
+        )
+        return {str(key): int(n) for key, n in rows}
+
+
+@pytest.fixture
+def pre_alpha_cache_db(tmp_path: Path) -> Path:
+    """``pre_alpha_mixed_db``'s files with both caches full of image and video vectors, image
+    ephemeral vectors two in every three rows."""
+    db = tmp_path / "pre-alpha-cache.db"
+    _build_unit_index(db)
+    _add_variants(db)
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        for i in range(EPHEMERAL_PAIRS):
+            # SPACE names no modality, as ephemeral spaces did before they did: an image one.
+            for space in (EPHEMERAL_IMAGE_SPACE, EPHEMERAL_VIDEO_SPACE, SPACE):
+                conn.execute(
+                    "INSERT INTO ephemeral_vectors "
+                    "(file_sha256, layout_space_id, dim, vector_blob, created_at) "
+                    "VALUES (?, ?, ?, ?, 1.0)",
+                    (f"sha-ephemeral-{i}", space, DIM, _axis(0).tobytes()),
+                )
+        conn.execute("CREATE TABLE variant_rewrite_log (sha TEXT NOT NULL)")
+        conn.execute(
+            "CREATE TRIGGER log_variant_rewrites AFTER UPDATE ON v2_variant_vectors "
+            "BEGIN INSERT INTO variant_rewrite_log VALUES (new.file_sha256); END"
+        )
+    _drop_alpha_marks(db)
+    _log_rewrites(db)
+    assert _image_cache_rows(db) == (2 * EPHEMERAL_PAIRS, IMAGE_VARIANTS)
+    return db
+
+
+def _assert_image_caches_evicted(db: Path) -> None:
+    """Image vectors are gone from both caches with their units, video ones stay, every image
+    file vector is marked, and the eviction left no key behind."""
+    assert _image_cache_rows(db) == (0, 0)
+    assert _ephemeral_video_rows(db) == 1 + EPHEMERAL_PAIRS
+    assert _variant_units(db) == {"video:v1": 3 * VARIANTS}
+    assert _alpha_marks(db) == IMAGES
+    assert not {ALPHA_MARK_KEY, *ALPHA_EVICT_KEYS} & set(_meta(db))
+    assert _rewrites(db) == _variant_rewrites(db) == 0
+
+
+def test_image_cache_eviction_runs_after_init(
+    pre_alpha_cache_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Init evicts nothing and leaves alpha_unchecked_vectors to the eviction's end, so an older
+    build opened meanwhile still evicts the caches itself; the next open evicts and marks."""
+    db = pre_alpha_cache_db
+    with monkeypatch.context() as patch:
+        patch.setattr(MediaIndexStore, "_finish_backfills", lambda self: None)
+        MediaIndexStore(db).close()
+    assert _image_cache_rows(db) == (2 * EPHEMERAL_PAIRS, IMAGE_VARIANTS)
+    assert "alpha_unchecked_vectors" not in _index_names(db)
+    meta = _meta(db)
+    assert {key: meta.get(key) for key in ALPHA_EVICT_KEYS} == dict.fromkeys(
+        ALPHA_EVICT_KEYS, "null"
+    )
+    assert ALPHA_MARK_KEY not in meta
+
+    MediaIndexStore(db).close()
+    _assert_image_caches_evicted(db)
+
+
+@pytest.mark.parametrize("variant_limit", [1, 32])
+def test_image_cache_eviction_commits_in_bounded_chunks(
+    variant_limit: int, pre_alpha_cache_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each transaction walks a bounded number of cache rows and deletes a bounded number of
+    variants, each with its units; the table and the marking come with the last one."""
+    db = pre_alpha_cache_db
+    monkeypatch.setattr(store_module, "_ALPHA_EVICT_SCAN_ROWS", 3, raising=False)
+    monkeypatch.setattr(store_module, "_ALPHA_VARIANT_EVICT_ROWS", variant_limit, raising=False)
+    committed = _record_transactions(monkeypatch, db)
+    MediaIndexStore(db).close()
+
+    counts = [(2 * EPHEMERAL_PAIRS, IMAGE_VARIANTS), *(tx.image_cache_rows for tx in committed)]
+    evicted = [(a[0] - b[0], a[1] - b[1]) for a, b in itertools.pairwise(counts)]
+    # Any three rows in turn of either cache hold at most two image ones, so above the limit the
+    # walk's own bound holds the deletes to two.
+    assert max(ephemeral for ephemeral, _ in evicted) == 2
+    assert max(variants for _, variants in evicted) == min(variant_limit, 2)
+    evicting = [i for i, (e, v) in enumerate(evicted) if e or v]
+    marked = next(i for i, tx in enumerate(committed) if ALPHA_MARK_KEY in tx.meta)
+    assert marked >= evicting[-1]  # the walk goes on past the last image variant
+    assert all(set(ALPHA_EVICT_KEYS) & set(tx.meta) for tx in committed[:marked])
+    assert not set(ALPHA_EVICT_KEYS) & set(committed[marked].meta)
+    _assert_image_caches_evicted(db)
+
+
+def test_image_cache_eviction_stops_once_an_older_build_finishes_it(
+    pre_alpha_cache_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A build from before #90 opened part way finds no alpha_unchecked_vectors, so it creates
+    it, queues the marking with a plain INSERT and evicts the rest in one go, as ce0be70 does.
+    The next chunk drops the cursors and walks no further, and the marking still runs."""
+    db = pre_alpha_cache_db
+    monkeypatch.setattr(store_module, "_ALPHA_EVICT_SCAN_ROWS", 3, raising=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(MediaIndexStore, "_finish_backfills", lambda self: None)
+        store = MediaIndexStore(db)
+    try:
+        assert store._evict_image_caches_chunk()
+        assert 0 < _image_cache_rows(db)[0] < 2 * EPHEMERAL_PAIRS
+        assert "alpha_unchecked_vectors" not in _index_names(db)
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute(ALPHA_TABLE)
+            conn.execute("INSERT INTO store_meta(key, value) VALUES (?, 'null')", (ALPHA_MARK_KEY,))
+            conn.execute(
+                "DELETE FROM ephemeral_vectors WHERE layout_space_id NOT LIKE '%|mod=%' "
+                "OR layout_space_id LIKE '%|mod=image|ext=%'"
+            )
+            conn.execute("DELETE FROM v2_variant_vectors WHERE extraction_key LIKE 'image:%'")
+            conn.execute(
+                "INSERT INTO ephemeral_vectors "
+                "(file_sha256, layout_space_id, dim, vector_blob, created_at) "
+                "VALUES ('sha-fresh', ?, ?, ?, 1.0)",
+                (EPHEMERAL_IMAGE_SPACE, DIM, _axis(0).tobytes()),
+            )
+        assert not store._evict_image_caches_chunk()
+        assert not set(ALPHA_EVICT_KEYS) & set(_meta(db))
+    finally:
+        store.close()
+    assert _image_cache_rows(db) == (1, 0)  # computed after the eviction, so it stays
+    MediaIndexStore(db).close()
+    assert _alpha_marks(db) == IMAGES
+    assert ALPHA_MARK_KEY not in _meta(db)
+
+
+_KILL_IN_SECOND_IMAGE_VARIANT_CHUNK = """
+import os, signal, sys
+from pathlib import Path
+from media_index import store
+from media_index.store import MediaIndexStore
+
+store._ALPHA_VARIANT_EVICT_ROWS = 2
+init = MediaIndexStore._init_schema
+deletes = 0
+
+def die_in_second_chunk() -> None:
+    global deletes
+    deletes += 1
+    if deletes == 3:  # the first variant of the second chunk, before it commits
+        os.kill(os.getpid(), signal.SIGKILL)
+
+def init_then_arm(self: MediaIndexStore) -> None:
+    init(self)
+    self._conn.create_function("die_in_second_chunk", 0, die_in_second_chunk)
+    self._conn.execute(
+        "CREATE TEMP TRIGGER die AFTER DELETE ON main.v2_variant_vectors "
+        "BEGIN SELECT die_in_second_chunk(); END"
+    )
+
+MediaIndexStore._init_schema = init_then_arm
+MediaIndexStore(Path(sys.argv[1]))
+"""
+
+
+def test_image_cache_eviction_resumes_after_a_kill(pre_alpha_cache_db: Path) -> None:
+    """A process killed inside a variant chunk loses only that chunk, leaving the table to
+    come; the next open evicts the rest and marks every image."""
+    db = pre_alpha_cache_db
+    killed = subprocess.run(
+        [sys.executable, "-c", _KILL_IN_SECOND_IMAGE_VARIANT_CHUNK, str(db)], check=False
+    )
+    assert killed.returncode == -signal.SIGKILL
+    assert _image_cache_rows(db) == (0, IMAGE_VARIANTS - 2)
+    assert "alpha_unchecked_vectors" not in _index_names(db)
+    assert ALPHA_EVICT_KEYS[1] in _meta(db)
+
+    MediaIndexStore(db).close()
+    _assert_image_caches_evicted(db)

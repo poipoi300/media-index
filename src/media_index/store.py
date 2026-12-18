@@ -67,6 +67,18 @@ _VIDEO_REPOOL_CURSOR_KEYS = (
     _VIDEO_VARIANT_REPOOL_KEY,
     _VIDEO_EPHEMERAL_EVICT_KEY,
 )
+# store_meta keys holding the key of the last ephemeral_vectors row, and of the last
+# v2_variant_vectors row, that the eviction of image cache entries kept, JSON null before one,
+# until each cache is walked. alpha_unchecked_vectors is created once both are, and older builds
+# take that table to mean the caches are evicted.
+_ALPHA_EPHEMERAL_EVICT_KEY = "alpha_image_ephemeral_vectors_evict"
+_ALPHA_VARIANT_EVICT_KEY = "alpha_image_variant_vectors_evict"
+_ALPHA_EVICT_CURSOR_KEYS = (_ALPHA_EPHEMERAL_EVICT_KEY, _ALPHA_VARIANT_EVICT_KEY)
+# Cache rows walked per write transaction, as for ephemeral video vectors.
+_ALPHA_EVICT_SCAN_ROWS = 256
+# Image variants deleted per write transaction: each takes its units, which may each hold a
+# multi-vector blob, as the video re-pool bounds the variants it rewrites.
+_ALPHA_VARIANT_EVICT_ROWS = 32
 # Seconds a backfill leaves the write lock free before each chunk: longer than the 100 ms that
 # SQLite's busy handler sleeps between tries, so a writer waiting on the lock gets it.
 _BACKFILL_PAUSE_S = 0.1
@@ -884,6 +896,9 @@ class MediaIndexStore:
             # Deciding the spaces queues their fill, which the same method goes on to drain.
             _MODEL_ID_DECIDE_KEY: self._fill_model_id_chunk,
             _MODEL_ID_BACKFILL_KEY: self._fill_model_id_chunk,
+            # The eviction's last chunk queues the marking, which runs next.
+            _ALPHA_EPHEMERAL_EVICT_KEY: self._evict_image_caches_chunk,
+            _ALPHA_VARIANT_EVICT_KEY: self._evict_image_caches_chunk,
             _ALPHA_MARK_KEY: self._mark_alpha_unchecked_chunk,
             _UNIT_COUNT_BACKFILL_KEY: self._fill_unit_count_chunk,
             # The file vectors' last chunk queues the variant cache, whose last chunk queues the
@@ -891,18 +906,11 @@ class MediaIndexStore:
             _VIDEO_REPOOL_KEY: self._repool_video_chunk,
             _VIDEO_VARIANT_REPOOL_KEY: self._repool_video_chunk,
         }
-        # Most opens find nothing to fill: check without taking the write lock.
-        pending = {
-            str(row["key"])
-            for row in self._conn.execute(
-                f"SELECT key FROM store_meta WHERE key IN ({', '.join('?' * len(fills))})",
-                tuple(fills),
-            )
-        }
-        # Pause before every chunk, the first included: init's transaction or another fill's
-        # last chunk has just committed.
+        # Most opens find nothing to fill: check without taking the write lock, and just before
+        # each fill, as an earlier one may queue it. Pause before every chunk, the first
+        # included: init's transaction or another fill's last chunk has just committed.
         for key, fill_chunk in fills.items():
-            if key in pending:
+            if self._conn.execute("SELECT 1 FROM store_meta WHERE key = ?", (key,)).fetchone():
                 time.sleep(_BACKFILL_PAUSE_S)
                 while fill_chunk():
                     time.sleep(_BACKFILL_PAUSE_S)
@@ -1134,14 +1142,10 @@ class MediaIndexStore:
             if cursor is not None:
                 changed, more = self._repool_video_files_in_tx(now, *cursor)
             # The variant cache's cursor stays beside the eviction's until the eviction ends.
-            elif (
-                after := self._rowid_after(
-                    _VIDEO_EPHEMERAL_EVICT_KEY,
-                    "ephemeral_vectors",
-                    ("file_sha256", "layout_space_id"),
-                )
-            ) is not None:
-                changed, more = self._evict_ephemeral_videos_in_tx(after)
+            elif self._conn.execute(
+                "SELECT 1 FROM store_meta WHERE key = ?", (_VIDEO_EPHEMERAL_EVICT_KEY,)
+            ).fetchone():
+                changed, more = self._evict_ephemeral_videos_in_tx()
             else:
                 changed, more = self._repool_video_variants_in_tx(now)
             if changed:
@@ -1306,45 +1310,74 @@ class MediaIndexStore:
             )
         return changed, True
 
-    def _evict_ephemeral_videos_in_tx(self, after: int) -> tuple[bool, bool]:
-        """Evict the video vectors among the next ``_VIDEO_EPHEMERAL_EVICT_ROWS`` ephemeral
-        vectors, and mark the re-pool done after the last.
+    def _evict_rows_in_tx(
+        self,
+        meta_key: str,
+        table: str,
+        key_columns: tuple[str, ...],
+        evict_if: str,
+        *,
+        scan: int,
+        limit: int | None = None,
+    ) -> tuple[bool, bool]:
+        """Delete the rows matching ``evict_if`` among the next ``scan`` rows of ``table`` after a
+        rowid cursor (see :meth:`_rowid_after`), stopping at the ``limit``-th deleted.
 
-        Ephemeral video cache rows have no stored unit vectors to re-pool, so they go, and
-        on-demand ``embed_paths`` recomputes clean visual vectors. Rows go in rowid order and
-        ``layout_space_id`` precedes the blob, so the walk reads no blob; deleting a row reads
-        its overflow pages to free them. The cursor keeps the key of the last row the walk kept,
-        since an evicted row cannot be looked up again (see :meth:`_rowid_after`); if that row
-        is gone, the walk starts over among the rows left. ``after`` is the rowid it goes on
-        after. Returns whether any row was evicted and whether rows may remain.
+        Rows go in rowid order. ``evict_if`` and ``key_columns`` must read only columns before
+        the row's blob, so the walk reads no blob; deleting a row reads its overflow pages to
+        free them. The cursor keeps the key of the last row the walk kept, since a deleted row
+        cannot be looked up again; if that row is gone, the walk starts over among the rows
+        left. The caller checks that the cursor exists. Returns whether any row was deleted and
+        whether rows may remain: once none do, the caller ends the walk and drops the cursor.
         """
+        after = self._rowid_after(meta_key, table, key_columns)
+        assert after is not None, meta_key
+        cap = scan if limit is None else limit
         keys = self._conn.execute(
-            """
-            SELECT rowid, file_sha256, layout_space_id,
-                   layout_space_id LIKE '%|mod=video|ext=%' AS video
-            FROM ephemeral_vectors WHERE rowid > ? ORDER BY rowid LIMIT ?
+            f"""
+            SELECT rowid, {", ".join(key_columns)}, {evict_if} AS evict
+            FROM {table} WHERE rowid > ? ORDER BY rowid LIMIT ?
             """,
-            (after, _VIDEO_EPHEMERAL_EVICT_ROWS),
+            (after, scan),
         ).fetchall()
         evict: list[tuple[int]] = []
         last_kept: sqlite3.Row | None = None
         for key in keys:
-            if key["video"]:
+            if not key["evict"]:
+                last_kept = key
+            elif len(evict) < cap:
                 evict.append((int(key["rowid"]),))
             else:
-                last_kept = key
-        self._conn.executemany("DELETE FROM ephemeral_vectors WHERE rowid = ?", evict)
-        if len(keys) == _VIDEO_EPHEMERAL_EVICT_ROWS:
-            # If every row walked went, the next walk still starts after the same kept row.
-            if last_kept is not None:
-                self._conn.execute(
-                    "UPDATE store_meta SET value = ? WHERE key = ?",
-                    (
-                        json.dumps([last_kept["file_sha256"], last_kept["layout_space_id"]]),
-                        _VIDEO_EPHEMERAL_EVICT_KEY,
-                    ),
-                )
-            return bool(evict), True
+                break  # the next walk goes on from the last row kept
+        self._conn.executemany(f"DELETE FROM {table} WHERE rowid = ?", evict)
+        if len(keys) < scan and len(evict) < cap:
+            return bool(evict), False
+        # If every row walked went, the next walk still starts after the same kept row.
+        if last_kept is not None:
+            self._conn.execute(
+                "UPDATE store_meta SET value = ? WHERE key = ?",
+                (json.dumps([last_kept[column] for column in key_columns]), meta_key),
+            )
+        return bool(evict), True
+
+    def _evict_ephemeral_videos_in_tx(self) -> tuple[bool, bool]:
+        """Evict the video vectors among the next ``_VIDEO_EPHEMERAL_EVICT_ROWS`` ephemeral
+        vectors (see :meth:`_evict_rows_in_tx`), and mark the re-pool done after the last.
+
+        Ephemeral video cache rows have no stored unit vectors to re-pool, so they go, and
+        on-demand ``embed_paths`` recomputes clean visual vectors. The condition reads only
+        ``layout_space_id``, which precedes the blob. Returns whether any row was evicted and
+        whether rows may remain.
+        """
+        evicted, more = self._evict_rows_in_tx(
+            _VIDEO_EPHEMERAL_EVICT_KEY,
+            "ephemeral_vectors",
+            ("file_sha256", "layout_space_id"),
+            "layout_space_id LIKE '%|mod=video|ext=%'",
+            scan=_VIDEO_EPHEMERAL_EVICT_ROWS,
+        )
+        if more:
+            return evicted, True
         self._conn.execute(
             "DELETE FROM store_meta WHERE key IN (?, ?)",
             (_VIDEO_VARIANT_REPOOL_KEY, _VIDEO_EPHEMERAL_EVICT_KEY),
@@ -1353,7 +1386,7 @@ class MediaIndexStore:
             "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, '1')",
             (_VIDEO_REPOOL_DONE_KEY,),
         )
-        return bool(evict), False
+        return evicted, False
 
     def _repool_video_variant(self, now: float, sha: str, space_id: str, ext_key: str) -> bool:
         """Re-pool one cached variant's vector from its ``#vseg=`` units if it pooled
@@ -1427,8 +1460,8 @@ class MediaIndexStore:
         )
 
     def _migrate_alpha_unchecked(self) -> None:
-        """Create the transparency-check marks, queue the marking of legacy images, and evict
-        image caches.
+        """Create the transparency-check marks and queue the marking of legacy images, once the
+        image caches are evicted.
 
         The marks live in ``alpha_unchecked_vectors``, one row per marked file vector, which
         goes with its vector row. Marking a ``file_vectors`` column instead rewrote every image
@@ -1439,11 +1472,69 @@ class MediaIndexStore:
         until a new build finishes it on its next open. Indexes that marked rows in the old
         ``alpha_unchecked`` column carry those marks over, read through its partial index, and
         keep the column unread: dropping it would rewrite the table.
+
+        Content-addressed caches carry no source path to probe, so their image entries go and
+        the next ad-hoc or v2 request recomputes them with composited transparency. Neither
+        cache has a bound, so when either has a row, init only queues the eviction (see
+        :meth:`_evict_image_caches_chunk`), whose last chunk creates the table and queues the
+        marking. Older builds evict in init whenever the table is missing, so one opened before
+        the eviction ends evicts the rest in one go rather than reading stale image vectors.
+        They also queue the marking with a plain INSERT, which fails if the key is there, so this
+        build queues it only in the transaction that creates the table.
         """
-        if self._conn.execute(
+        if self._drop_alpha_evict_cursors_if_done():
+            return
+        cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(file_vectors)").fetchall()
+        }
+        if "alpha_unchecked" in cols:
+            # The column's migration already evicted the image caches.
+            self._create_alpha_unchecked_table()
+            self._conn.execute(
+                """
+                INSERT INTO alpha_unchecked_vectors (path, layout_space_id)
+                SELECT path, layout_space_id FROM file_vectors WHERE alpha_unchecked = 1
+                """
+            )
+            self._conn.execute("DROP INDEX IF EXISTS idx_vectors_alpha_unchecked")
+            return
+        if self._alpha_evict_pending():
+            return  # resumed after init
+        if any(
+            self._conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+            for table in ("ephemeral_vectors", "v2_variant_vectors")
+        ):
+            self._conn.executemany(
+                "INSERT INTO store_meta(key, value) VALUES (?, 'null')",
+                [(key,) for key in _ALPHA_EVICT_CURSOR_KEYS],
+            )
+            return
+        self._queue_alpha_marking_in_tx()
+
+    def _alpha_evict_pending(self) -> bool:
+        """Whether either image cache's eviction cursor is in ``store_meta``."""
+        placeholders = ", ".join("?" * len(_ALPHA_EVICT_CURSOR_KEYS))
+        return bool(
+            self._conn.execute(
+                f"SELECT 1 FROM store_meta WHERE key IN ({placeholders})", _ALPHA_EVICT_CURSOR_KEYS
+            ).fetchone()
+        )
+
+    def _drop_alpha_evict_cursors_if_done(self) -> bool:
+        """Drop the image caches' eviction cursors if ``alpha_unchecked_vectors`` exists, and
+        return whether it does: an older build, opened meanwhile, may have evicted the rest."""
+        if not self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'alpha_unchecked_vectors'"
         ).fetchone():
-            return
+            return False
+        placeholders = ", ".join("?" * len(_ALPHA_EVICT_CURSOR_KEYS))
+        self._conn.execute(
+            f"DELETE FROM store_meta WHERE key IN ({placeholders})", _ALPHA_EVICT_CURSOR_KEYS
+        )
+        return True
+
+    def _create_alpha_unchecked_table(self) -> None:
         self._conn.execute(
             """
             CREATE TABLE alpha_unchecked_vectors (
@@ -1455,34 +1546,56 @@ class MediaIndexStore:
             ) WITHOUT ROWID
             """
         )
-        cols = {
-            str(row["name"])
-            for row in self._conn.execute("PRAGMA table_info(file_vectors)").fetchall()
-        }
-        if "alpha_unchecked" in cols:
-            # The column's migration already evicted the image caches.
-            self._conn.execute(
-                """
-                INSERT INTO alpha_unchecked_vectors (path, layout_space_id)
-                SELECT path, layout_space_id FROM file_vectors WHERE alpha_unchecked = 1
-                """
-            )
-            self._conn.execute("DROP INDEX IF EXISTS idx_vectors_alpha_unchecked")
-            return
+
+    def _queue_alpha_marking_in_tx(self) -> None:
+        """Create ``alpha_unchecked_vectors`` and queue the marking of legacy images."""
+        self._create_alpha_unchecked_table()
         if self._conn.execute("SELECT 1 FROM file_vectors LIMIT 1").fetchone():
             self._conn.execute(
                 "INSERT INTO store_meta(key, value) VALUES (?, 'null')", (_ALPHA_MARK_KEY,)
             )
-        # Content-addressed caches carry no source path to probe; evict image entries so
-        # the next ad-hoc or v2 request recomputes them with composited transparency.
-        self._conn.execute(
-            """
-            DELETE FROM ephemeral_vectors
-            WHERE layout_space_id NOT LIKE '%|mod=%'
-               OR layout_space_id LIKE '%|mod=image|ext=%'
-            """
-        )
-        self._conn.execute("DELETE FROM v2_variant_vectors WHERE extraction_key LIKE 'image:%'")
+
+    def _evict_image_caches_chunk(self) -> bool:
+        """Evict the image entries among the next ephemeral vectors or, once those are walked,
+        the next cached variants, each under a cursor of its own (see :meth:`_evict_rows_in_tx`).
+
+        A chunk walks at most ``_ALPHA_EVICT_SCAN_ROWS`` rows and deletes at most
+        ``_ALPHA_VARIANT_EVICT_ROWS`` variants, each with its units. The last one creates
+        ``alpha_unchecked_vectors`` and queues the marking (see :meth:`_migrate_alpha_unchecked`).
+        Returns whether rows may remain.
+        """
+        with self._write_transaction():
+            if self._drop_alpha_evict_cursors_if_done():
+                return False  # an older build, opened meanwhile, finished the rest in one go
+            if self._conn.execute(
+                "SELECT 1 FROM store_meta WHERE key = ?", (_ALPHA_EPHEMERAL_EVICT_KEY,)
+            ).fetchone():
+                key = _ALPHA_EPHEMERAL_EVICT_KEY
+                _, more = self._evict_rows_in_tx(
+                    key,
+                    "ephemeral_vectors",
+                    ("file_sha256", "layout_space_id"),
+                    "layout_space_id NOT LIKE '%|mod=%' "
+                    "OR layout_space_id LIKE '%|mod=image|ext=%'",
+                    scan=_ALPHA_EVICT_SCAN_ROWS,
+                )
+            else:
+                key = _ALPHA_VARIANT_EVICT_KEY
+                _, more = self._evict_rows_in_tx(
+                    key,
+                    "v2_variant_vectors",
+                    ("file_sha256", "layout_space_id", "extraction_key"),
+                    "extraction_key LIKE 'image:%'",
+                    scan=_ALPHA_EVICT_SCAN_ROWS,
+                    limit=_ALPHA_VARIANT_EVICT_ROWS,
+                )
+            if more:
+                return True
+            self._conn.execute("DELETE FROM store_meta WHERE key = ?", (key,))
+            if self._alpha_evict_pending():
+                return True
+            self._queue_alpha_marking_in_tx()
+            return False
 
     def _mark_alpha_unchecked_chunk(self) -> bool:
         """Mark the images among the next ``_ALPHA_MARK_CHUNK_ROWS`` file vectors.
