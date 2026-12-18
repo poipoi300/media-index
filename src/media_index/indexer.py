@@ -205,6 +205,14 @@ type _ReadView = Callable[[], AbstractContextManager[MediaIndexStore]]
 type _UnitRecords = list[tuple[str, MultiVectorRecord]]
 
 
+@dataclass(frozen=True, slots=True)
+class _Unindexed:
+    """Why an explicit path has no current indexed record: it is not indexed in the layout
+    space, or it changed since it was indexed. Its image can be encoded ad hoc (#91)."""
+
+    reason: str
+
+
 def _resolve_raw_path(raw: str) -> Path:
     """A caller's path with ``~`` expanded and symlinks resolved; a missing file resolves too.
 
@@ -249,18 +257,20 @@ def _read_index_vectors(
 
 def _read_indexed_records(
     read_view: _ReadView, paths: Sequence[str], layout_id: str
-) -> dict[str, _UnitRecords | str]:
-    """The indexed multi-vector units of each explicit path, or why it has none.
+) -> dict[str, _UnitRecords | _Unindexed | str]:
+    """The indexed multi-vector units of each explicit path, once, or why it has none.
 
     A file is hashed only when its size matches its index row but its mtime does not."""
-    out: dict[str, _UnitRecords | str] = {}
+    out: dict[str, _UnitRecords | _Unindexed | str] = {}
     with read_view() as view:
         for raw in dict.fromkeys(paths):
             out[raw] = _indexed_records_of(view, raw, layout_id)
     return out
 
 
-def _indexed_records_of(view: MediaIndexStore, raw: str, layout_id: str) -> _UnitRecords | str:
+def _indexed_records_of(
+    view: MediaIndexStore, raw: str, layout_id: str
+) -> _UnitRecords | _Unindexed | str:
     try:
         path = _resolve_raw_path(raw)
         st = path.lstat()
@@ -270,8 +280,8 @@ def _indexed_records_of(view: MediaIndexStore, raw: str, layout_id: str) -> _Uni
         return f"Not a regular file: {path}"
     meta = view.get_file_meta(str(path), layout_id)
     if meta is None:
-        return "Not indexed in this layout space, so it has no multi-vector record"
-    stale = "Changed since it was indexed, so its multi-vector record is stale"
+        return _Unindexed("Not indexed in this layout space")
+    stale = _Unindexed("Changed since it was indexed")
     if st.st_size != meta.size:
         return stale
     if st.st_mtime_ns != meta.mtime_ns:
@@ -286,6 +296,15 @@ def _indexed_records_of(view: MediaIndexStore, raw: str, layout_id: str) -> _Uni
         for unit in view.get_file_units_with_vectors(str(path), layout_id)
         if unit.multi_vector is not None
     ]
+
+
+def _unit_multi_vector(unit: UnitRecord | UnitVectorRow) -> MultiVectorRecord | None:
+    """A unit's multi-vector record: an encoded unit's own, a stored row's decoded."""
+    if isinstance(unit, UnitRecord):
+        return unit.multi_vector
+    if unit.multi_vector_blob is None:
+        return None
+    return MultiVectorRecord.from_bytes(unit.multi_vector_blob, dim=unit.dim)
 
 
 type _EphemeralHit = tuple[Path, bytes, str, int, int, np.ndarray]
@@ -2444,6 +2463,9 @@ class MediaIndexer:
     ) -> None:
         self.store = store
         self._layout_lock = asyncio.Lock()
+        # Held while text axes encode ad-hoc images, so a call that wants an image another
+        # call is encoding, such as a client's retry after its timeout, finds it cached.
+        self._ad_hoc_axis_lock = asyncio.Lock()
         self.backend = backend
         self.gpu = gpu
         self.default_pool: PoolMode = default_pool
@@ -5571,8 +5593,12 @@ class MediaIndexer:
         *,
         pool: PoolMode,
         device: DeviceRequest,
+        encoded_on: DeviceUsed = "cpu",
     ) -> dict[str, Any]:
-        """Score text axes by gated MaxSim, listing unscorable paths under ``errors``."""
+        """Score text axes by gated MaxSim, listing unscorable paths under ``errors``.
+
+        ``encoded_on`` is where the files were encoded, if any were; the reply's
+        ``device_used`` is the GPU if they or the prompts were encoded there."""
         errors = errors | {
             path: "No multi-vector record in this layout space"
             for path, units in units_by_path.items()
@@ -5594,10 +5620,61 @@ class MediaIndexer:
         return {
             **self._layout_meta(pool),
             "scoring_mode": "maxsim",
-            "device_used": device_used,
+            "device_used": "gpu" if "gpu" in (device_used, encoded_on) else "cpu",
             "scores": scores,
             "errors": errors | score_errors,
         }
+
+    async def _ad_hoc_image_records(
+        self, reasons: dict[str, str], pool: PoolMode, device: DeviceRequest
+    ) -> tuple[dict[str, _UnitRecords], dict[str, str], DeviceUsed]:
+        """The multi-vector units of ad-hoc images for a text axis, with errors for the rest.
+
+        ``reasons`` maps each path with no current indexed record to why it has none. Its
+        image's units come from the content-addressed v2 variant cache, or are encoded and
+        stored there, as ``search_paths`` with ``persist`` does, so the next call reads them.
+        Other kinds are not encoded: a video could take minutes."""
+        records: dict[str, _UnitRecords] = {}
+        errors: dict[str, str] = {}
+        device_used: DeviceUsed = "cpu"
+        if not reasons:
+            return records, errors, device_used
+        async with self._ad_hoc_axis_lock:
+            checks = await _run_in_thread_shielded(
+                _inspect_and_hash_paths, list(reasons), modalities_filter=frozenset({"image"})
+            )
+            images: list[tuple[int, _PathCheck]] = []
+            for idx, chk in enumerate(checks):
+                if chk.status == "ok":
+                    images.append((idx, chk))
+                elif chk.status == "filtered":
+                    errors[chk.raw] = (
+                        f"{reasons[chk.raw]}, and only images are encoded ad hoc, "
+                        "so it has no multi-vector record"
+                    )
+                else:
+                    errors[chk.raw] = chk.error or chk.status
+            encoded, failures, device_used = await self._encode_path_checks(
+                images,
+                specs=self.embedding_space_specs(pool),
+                use_pool=pool,
+                device=device,
+                persist=True,
+                need_units=True,
+            )
+        for idx, chk in images:
+            result = encoded.get(idx)
+            if idx in failures:
+                errors[chk.raw] = failures[idx][1]
+            elif result is None or result.units is None:
+                errors[chk.raw] = "Backend returned no record"
+            else:
+                records[chk.raw] = [
+                    (unit.unit_id, rec)
+                    for unit in result.units
+                    if (rec := _unit_multi_vector(unit)) is not None
+                ]
+        return records, errors, device_used
 
     def list_spaces(self, roots: Sequence[str] | None = None) -> dict[str, Any]:
         """List stored spaces, dimensions, file counts and text support."""
@@ -5912,9 +5989,10 @@ class MediaIndexer:
     ) -> dict[str, Any]:
         """Score ad-hoc image paths against text queries under one inference slot.
 
-        A backend with ``maxsim_text_axes`` scores only paths indexed in the layout space,
-        by gated MaxSim over their multi-vector units, and lists every other path under
-        ``errors`` without encoding it.
+        A backend with ``maxsim_text_axes`` scores each path by gated MaxSim over its
+        multi-vector units: an indexed path's stored ones while the file matches its index
+        row, as ``score_texts`` scores it. Any other image is encoded once and cached by
+        content (#91); any other file goes under ``errors``.
         """
         use_pool = pool or self.default_pool
         layout_id = self.backend.layout_space_id(use_pool)
@@ -5922,15 +6000,24 @@ class MediaIndexer:
             found_by_path = await _run_in_thread_shielded(
                 _read_indexed_records, self.store.read_view, paths, layout_id
             )
+            unindexed = {
+                raw: found.reason
+                for raw, found in found_by_path.items()
+                if isinstance(found, _Unindexed)
+            }
+            ad_hoc, errors, encoded_on = await self._ad_hoc_image_records(
+                unindexed, use_pool, device
+            )
             units_by_path: dict[str, _UnitRecords] = {}
-            errors: dict[str, str] = {}
             for raw, found in found_by_path.items():
                 if isinstance(found, str):
                     errors[raw] = found
-                else:
+                elif isinstance(found, list):
                     units_by_path[raw] = found
+                elif raw in ad_hoc:
+                    units_by_path[raw] = ad_hoc[raw]
             return await self._maxsim_axis_reply(
-                units_by_path, errors, texts, pool=use_pool, device=device
+                units_by_path, errors, texts, pool=use_pool, device=device, encoded_on=encoded_on
             )
         hits, misses, errors_out = await _run_in_thread_shielded(
             _read_with_ephemeral_vectors, self.store.read_view, paths, layout_id
@@ -7872,11 +7959,7 @@ class MediaIndexer:
             stem = chk.resolved.stem
             for u in units:
                 sem_score = 0.0
-                mv_rec: MultiVectorRecord | None = None
-                if isinstance(u, UnitRecord):
-                    mv_rec = u.multi_vector
-                elif u.multi_vector_blob is not None:
-                    mv_rec = MultiVectorRecord.from_bytes(u.multi_vector_blob, dim=u.dim)
+                mv_rec = _unit_multi_vector(u)
 
                 if mv_rec is not None and q_tokens:
                     target = _query_target(u.unit_id, q_tokens)

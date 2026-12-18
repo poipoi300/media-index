@@ -25,7 +25,8 @@ them needs to run anything in the background.
   (at most 128 x 64D int8 vectors per image, page or video segment). Search ranks with its
   gated MaxSim; the 64D mean vector is the layout vector. Text axes (`score_texts`,
   `score_texts_paths`) score each file by the same gated MaxSim over its stored multi-vectors
-  (`scoring_mode` `maxsim`); `score_paths` still scores the mean vector by cosine
+  (`scoring_mode` `maxsim`); `score_texts_paths` encodes an image outside the index once and
+  caches its multi-vectors by content; `score_paths` still scores the mean vector by cosine
   (`cosine_mu_avg`). It runs only on CUDA: `auto` never falls back to
   the CPU (indexing holds under a yield lease; short VRAM gives the retryable
   `insufficient_vram`), layout fits still may, and it needs the `omnievie` extra with a

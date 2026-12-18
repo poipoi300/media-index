@@ -771,16 +771,32 @@ async def test_maxsim_score_texts_matches_semantic_search(tmp_path: Path) -> Non
         store.close()
 
 
+def _count_image_records(monkeypatch: pytest.MonkeyPatch, stub: _VisualStub) -> list[int]:
+    """Count the images ``stub`` encodes into multi-vector records from now on."""
+    counted = [0]
+    encode = stub.encode_images_multi_vector
+
+    def counting(images: Sequence[object], *, device: str = "cpu") -> list[MultiVectorRecord]:
+        counted[0] += len(images)
+        return encode(images, device=device)
+
+    monkeypatch.setattr(stub, "encode_images_multi_vector", counting)
+    return counted
+
+
 @pytest.mark.asyncio
-async def test_maxsim_score_texts_paths_scores_indexed_records_and_errors_the_rest(
-    tmp_path: Path,
+async def test_maxsim_score_texts_paths_scores_indexed_records_and_encodes_other_images(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``score_texts_paths`` reports MaxSim for every chunk; a path with no current
-    multi-vector record (ad hoc, changed since indexing, missing) goes under ``errors``."""
+    """``score_texts_paths`` reports MaxSim for every chunk. An indexed path scores its stored
+    records, exactly as ``score_texts`` scores it, and is not encoded again. An ad-hoc or
+    changed image is encoded from its current content (#91). Other paths go under
+    ``errors``."""
     root = tmp_path / "media"
     _colour_images(root, ["red", "blue", "green"])
     adhoc = tmp_path / "adhoc"
     _colour_images(adhoc, ["red"])
+    (adhoc / "notes.txt").write_text("red", encoding="utf-8")
     stub = _MaxSimAxisStub()
     store, indexer = _maxsim_indexer(tmp_path, stub)
     try:
@@ -793,13 +809,24 @@ async def test_maxsim_score_texts_paths_scores_indexed_records_and_errors_the_re
 
         Image.new("RGB", (64, 48), (0, 0, 255)).save(green)
         missing = str(tmp_path / "missing.png")
+        adhoc_red, notes = str(adhoc / "red.png"), str(adhoc / "notes.txt")
+        encoded = _count_image_records(monkeypatch, stub)
         res = await indexer.score_texts_paths(
-            paths=[red, blue, green, str(adhoc / "red.png"), missing], texts=texts
+            paths=[red, blue, green, adhoc_red, notes, missing], texts=texts
         )
         assert res["scoring_mode"] == axis["scoring_mode"] == "maxsim"
         assert (res["layout_space_id"], res["dim"]) == (axis["layout_space_id"], axis["dim"])
-        assert res["scores"] == {red: axis["scores"][red], blue: axis["scores"][blue]}
-        assert set(res["errors"]) == {green, str(adhoc / "red.png"), missing}
+        # Same content, same score; the changed green now scores as the blue it shows.
+        assert res["scores"] == {
+            red: axis["scores"][red],
+            blue: axis["scores"][blue],
+            green: axis["scores"][blue],
+            adhoc_red: axis["scores"][red],
+        }
+        assert list(res["scores"]) == [red, blue, green, adhoc_red]  # in request order
+        assert set(res["errors"]) == {notes, missing}
+        assert "only images" in res["errors"][notes]
+        assert encoded[0] == 2  # green and the ad-hoc red, not the indexed paths
         _assert_unit_scores(res["scores"], len(texts))
 
         # Touched but unchanged: the content hash shows its record still holds.
@@ -814,8 +841,63 @@ async def test_maxsim_score_texts_paths_scores_indexed_records_and_errors_the_re
         only_errors = await indexer.score_texts_paths(paths=[missing], texts=texts)
         assert only_errors["scoring_mode"] == "maxsim"
         assert only_errors["scores"] == {} and set(only_errors["errors"]) == {missing}
-        no_texts = await indexer.score_texts_paths(paths=[red], texts=[])
-        assert no_texts["scoring_mode"] == "maxsim" and no_texts["scores"] == {red: []}
+        no_texts = await indexer.score_texts_paths(paths=[red, adhoc_red], texts=[])
+        assert no_texts["scoring_mode"] == "maxsim"
+        assert no_texts["scores"] == {red: [], adhoc_red: []}
+        assert encoded[0] == 2
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_maxsim_ad_hoc_image_scores_as_it_will_once_indexed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#91: an ad-hoc image is encoded once, scores the same on the next call from the
+    content-addressed cache, and scores then what ``score_texts`` gives it once indexed."""
+    adhoc = tmp_path / "adhoc"
+    _colour_images(adhoc, ["red", "blue", "green"])
+    paths = [str(adhoc / f"{n}.png") for n in ("red", "blue", "green")]
+    texts = ["red", "green blue", "blue red green"]
+    stub = _MaxSimAxisStub()
+    store, indexer = _maxsim_indexer(tmp_path, stub)
+    try:
+        encoded = _count_image_records(monkeypatch, stub)
+        first = await indexer.score_texts_paths(paths=paths, texts=texts)
+        assert first["scoring_mode"] == "maxsim" and first["errors"] == {}
+        assert list(first["scores"]) == paths and encoded[0] == 3
+        _assert_unit_scores(first["scores"], len(texts))
+        assert first["scores"][paths[0]][0] > first["scores"][paths[1]][0]  # the axis spreads
+
+        again = await indexer.score_texts_paths(paths=paths, texts=texts)
+        assert again["scores"] == first["scores"] and encoded[0] == 3
+
+        assert (await indexer.index_folders([str(adhoc)]))["indexed"] == 3
+        axis = await indexer.score_texts(roots=[str(adhoc)], texts=texts)
+        assert axis["scores"] == first["scores"]
+        indexed = await indexer.score_texts_paths(paths=paths, texts=texts)
+        assert indexed["scores"] == first["scores"]
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_maxsim_concurrent_calls_encode_an_ad_hoc_image_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A call that arrives while another encodes the same ad-hoc image, such as a client's
+    retry after its timeout, waits for that encode and reads its cached records."""
+    adhoc = tmp_path / "adhoc"
+    _colour_images(adhoc, ["red"])
+    stub = _MaxSimAxisStub()
+    store, indexer = _maxsim_indexer(tmp_path, stub)
+    try:
+        encoded = _count_image_records(monkeypatch, stub)
+        call = indexer.score_texts_paths(paths=[str(adhoc / "red.png")], texts=["red"])
+        first, second = await asyncio.gather(
+            call, indexer.score_texts_paths(paths=[str(adhoc / "red.png")], texts=["red"])
+        )
+        assert first == second and first["errors"] == {} and encoded[0] == 1
     finally:
         store.close()
 
