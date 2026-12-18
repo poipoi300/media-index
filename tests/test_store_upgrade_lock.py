@@ -272,18 +272,55 @@ def test_a_fill_queued_by_an_earlier_build_resumes(tmp_path: Path) -> None:
     assert _pending_backfill(db) is None
 
 
+def test_model_id_index_is_built_after_init_and_before_any_fill(
+    legacy_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Building the (space, model) index reads every file vector, so init leaves it to the
+    transaction that decides the spaces; every fill chunk finds it built."""
+    with monkeypatch.context() as patch:
+        patch.setattr(MediaIndexStore, "_finish_backfills", lambda self: None)
+        MediaIndexStore(legacy_db).close()
+        MediaIndexStore(legacy_db).close()  # reopened before deciding, too
+    assert "idx_vectors_space_model" not in _index_names(legacy_db)
+
+    fill_chunk: Callable[[MediaIndexStore], bool] = MediaIndexStore._fill_model_id_chunk
+    indexed_before: list[bool] = []
+
+    def check_and_fill(self: MediaIndexStore) -> bool:
+        indexed_before.append("idx_vectors_space_model" in _index_names(legacy_db))
+        return fill_chunk(self)
+
+    monkeypatch.setattr(MediaIndexStore, "_fill_model_id_chunk", check_and_fill)
+    MediaIndexStore(legacy_db).close()
+    assert indexed_before[0] is False  # the decision builds it
+    assert all(indexed_before[1:])
+    assert _models(legacy_db) == {"m:1": ROWS, "m2": 1}
+
+
 def test_an_upgraded_index_opens_without_a_second_write_transaction(
     legacy_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Once the backfills are done, opening takes the write lock for init alone; so does
-    creating an index, which has nothing to backfill."""
+    """Once the backfills are done, opening takes the write lock for init alone and writes
+    nothing, so it pays no fsync of a fresh WAL's header; creating an index has nothing to
+    backfill either."""
     MediaIndexStore(legacy_db).close()
 
     def no_write_transaction(self: MediaIndexStore) -> None:
         raise AssertionError("opened a write transaction with no backfill pending")
 
+    init = MediaIndexStore._init_schema
+    wal = Path(f"{legacy_db}-wal")
+    wal_after_init: list[int] = []
+
+    def init_and_measure(self: MediaIndexStore) -> None:
+        init(self)
+        wal_after_init.append(wal.stat().st_size if wal.exists() else 0)
+
     monkeypatch.setattr(MediaIndexStore, "_write_transaction", no_write_transaction)
+    monkeypatch.setattr(MediaIndexStore, "_init_schema", init_and_measure)
+    assert not wal.exists()  # the last close checkpointed and removed it
     MediaIndexStore(legacy_db).close()
+    assert wal_after_init == [0]
     MediaIndexStore(legacy_db.parent / "new.db").close()
 
 

@@ -747,7 +747,7 @@ class MediaIndexStore:
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_vectors_updated ON file_vectors(updated_at)"
                 )
-                # idx_vectors_space_model comes with its column, in _migrate_file_vectors_model_id.
+                # idx_vectors_space_model: see _migrate_file_vectors_model_id.
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_failures_root ON file_failures(root_path)"
                 )
@@ -837,18 +837,26 @@ class MediaIndexStore:
         either here would hold the init write lock in proportion to the tables (85 MB of WAL
         for the 9,655 rows of a 313 MB index). Init only records that the spaces are to be
         decided; :meth:`_fill_model_id_chunk` decides them without the lock and fills them in
-        short transactions after init commits.
+        short transactions after init commits. Building the (space, model) index reads every
+        row too, so while the spaces are to be decided it waits for the deciding transaction
+        (see :meth:`_decide_model_id_spaces`). An older build opened meanwhile builds it in its
+        own init.
         """
         cols = {
             str(row["name"])
             for row in self._conn.execute("PRAGMA table_info(file_vectors)").fetchall()
         }
-        added = "model_id" not in cols
-        if added:
+        if "model_id" not in cols:
             self._conn.execute("ALTER TABLE file_vectors ADD COLUMN model_id TEXT")
             self._conn.execute(
                 "INSERT INTO store_meta(key, value) VALUES (?, '1')", (_MODEL_ID_DECIDE_KEY,)
             )
+        elif not self._conn.execute(
+            "SELECT 1 FROM store_meta WHERE key = ?", (_MODEL_ID_DECIDE_KEY,)
+        ).fetchone():
+            self._create_model_id_index()
+
+    def _create_model_id_index(self) -> None:
         # Index before filling: a filled row stores its model_id after the vector blob, so
         # indexing afterwards reads every row's blob (seconds per 10k rows, not milliseconds).
         self._conn.execute(
@@ -860,8 +868,11 @@ class MediaIndexStore:
         """Record the spaces whose unit records agree on one model their id starts with.
 
         The read scans every unit record, so it runs outside any transaction: in WAL mode a
-        reader holds no lock a writer waits on. The write that follows records the result
-        only if no other opener has recorded one since.
+        reader holds no lock a writer waits on. The write that follows builds the (space,
+        model) index the fill picks rows through and records the result only if no other opener
+        has recorded one since. The build still holds the write lock for a time that grows with
+        ``file_vectors``, but in a transaction of its own rather than on top of init's
+        migrations and its first write's fsync of a fresh WAL header.
         """
         spaces = self._conn.execute("""
             SELECT layout_space_id, MIN(model_id) AS model_id FROM unit_vectors
@@ -873,6 +884,7 @@ class MediaIndexStore:
             if str(row["layout_space_id"]).startswith(f"{row['model_id']}:")
         }
         with self._write_transaction():
+            self._create_model_id_index()
             decided = self._conn.execute(
                 "DELETE FROM store_meta WHERE key = ?", (_MODEL_ID_DECIDE_KEY,)
             ).rowcount
