@@ -771,9 +771,9 @@ class OmniEVIE4BBackend:
         device: DeviceUsed,
     ) -> Iterator[list[tuple[int, Any, G]]]:
         """Run each batch, yielding its ``(index, visual tokens, grid)`` as soon as its forward
-        pass ends, as ``tokens(model, indices, inputs, output)`` picks them out. ``prep`` builds
-        the next batch's model ``inputs`` meanwhile; it alone advances ``batches``, one job at a
-        time."""
+        pass ends, as ``tokens(model, indices, inputs, output)`` picks them out (for video the
+        grid is a list, one per temporal group). ``prep`` builds the next batch's model
+        ``inputs`` meanwhile; it alone advances ``batches``, one job at a time."""
         model = self._ensure_loaded(device)
         stopped = threading.Event()
 
@@ -987,11 +987,10 @@ class OmniEVIE4BBackend:
             return []
         from omnievie import media, pooling
 
-        model = self._ensure_loaded(device)
-
         def inputs(batch: list[Sequence[Image.Image]]) -> Any:
             [frames] = batch
             clip = media.prepare_frames([f.convert("RGB") for f in frames], media.VIDEO_TOKEN_CAP)
+            model = self._ensure_loaded(device)
             with self._processor_lock:
                 return model.processor.video([clip])
 

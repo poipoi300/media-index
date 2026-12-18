@@ -7,7 +7,7 @@ import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import numpy as np
 import pytest
@@ -468,7 +468,6 @@ async def test_indexer_uses_visual_multi_vectors_and_video_target_queries(
     tmp_path: Path,
 ) -> None:
     import shutil
-    import subprocess
 
     from PIL import Image
 
@@ -479,21 +478,7 @@ async def test_indexer_uses_visual_multi_vectors_and_video_target_queries(
     for name in ("red", "blue"):
         Image.new("RGB", (64, 48), _VisualStub.COLOURS[name]).save(root / f"{name}.png")
     clip = root / "green.mp4"
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=c=0x00ff00:s=64x48:d=2",
-            "-pix_fmt",
-            "yuv420p",
-            str(clip),
-        ],
-        check=True,
-    )
+    _lavfi_clip(clip, [("green", 2)])
     store = MediaIndexStore(tmp_path / "index.db")
     stub = _VisualStub()
     backend = HybridLayoutRetrievalBackend(
@@ -664,28 +649,13 @@ class _NativeVideoStub(StubImageBackend):
 @pytest.mark.asyncio
 async def test_indexer_embeds_video_segments_natively_when_supported(tmp_path: Path) -> None:
     import shutil
-    import subprocess
 
     if shutil.which("ffmpeg") is None:
         pytest.skip("ffmpeg required")
     root = tmp_path / "media"
     root.mkdir()
     clip = root / "clip.mp4"
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=c=0x00ff00:s=64x48:d=2",
-            "-pix_fmt",
-            "yuv420p",
-            str(clip),
-        ],
-        check=True,
-    )
+    _lavfi_clip(clip, [("green", 2)])
     store = MediaIndexStore(tmp_path / "index.db")
     backend = _NativeVideoStub()
     gpu = GpuResourceManager(
@@ -757,28 +727,13 @@ async def test_maxsim_score_texts_matches_semantic_search(tmp_path: Path) -> Non
     """#89: OmniEVIE text axes score each file by its best unit's gated MaxSim, the same
     score ``search`` gives it, including the video query target for clip segments."""
     import shutil
-    import subprocess
 
     if shutil.which("ffmpeg") is None:
         pytest.skip("ffmpeg required")
     root = tmp_path / "media"
     _colour_images(root, ["red", "blue"])
     clip = root / "green.mp4"
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=c=0x00ff00:s=64x48:d=2",
-            "-pix_fmt",
-            "yuv420p",
-            str(clip),
-        ],
-        check=True,
-    )
+    _lavfi_clip(clip, [("green", 2)])
     stub = _MaxSimAxisStub()
     store, indexer = _maxsim_indexer(tmp_path, stub)
     try:
@@ -958,21 +913,26 @@ class _SegmentBatchStub(_VisualStub):
         raise AssertionError("segments go to the backend in batches")
 
 
-def _lavfi_clip(path: Path, seconds: int) -> None:
+def _lavfi_clip(path: Path, spans: Sequence[tuple[str, int]]) -> None:
+    """A 64x48 clip of solid colours, each ``(name, seconds)`` long, one after another."""
     import shutil
     import subprocess
 
     if shutil.which("ffmpeg") is None:
         pytest.skip("ffmpeg required")
+    sources = []
+    for name, seconds in spans:
+        r, g, b = _VisualStub.COLOURS[name]
+        sources += ["-f", "lavfi", "-i", f"color=c=0x{r:02x}{g:02x}{b:02x}:s=64x48:d={seconds}"]
+    inputs = "".join(f"[{i}]" for i in range(len(spans)))
     subprocess.run(
         [
             "ffmpeg",
             "-loglevel",
             "error",
-            "-f",
-            "lavfi",
-            "-i",
-            f"color=c=0x00ff00:s=64x48:d={seconds}",
+            *sources,
+            "-filter_complex",
+            f"{inputs}concat=n={len(spans)}:v=1:a=0",
             "-pix_fmt",
             "yuv420p",
             str(path),
@@ -993,10 +953,16 @@ async def test_indexer_encodes_a_videos_segments_in_bounded_batches(
     from media_index import indexer as indexer_module
 
     monkeypatch.setattr(indexer_module, "_VIDEO_SEGMENTS_PER_CALL", 2)
+    segment_frames = indexer_module._segment_frames
+
+    def frameless_second(seg: Any) -> list[Any]:
+        return [] if seg.unit_index == 1 else segment_frames(seg)
+
+    monkeypatch.setattr(indexer_module, "_segment_frames", frameless_second)
     root = tmp_path / "media"
     root.mkdir()
-    clip = root / "green.mp4"
-    _lavfi_clip(clip, 150)  # three 60 s segments
+    clip = root / "clip.mp4"
+    _lavfi_clip(clip, [("red", 60), ("green", 60), ("blue", 60), ("green", 30)])
     store = MediaIndexStore(tmp_path / "index.db")
     stub = _SegmentBatchStub()
     gpu = GpuResourceManager(
@@ -1011,10 +977,20 @@ async def test_indexer_encodes_a_videos_segments_in_bounded_batches(
         assert res["indexed"] == 1, res
         rows = store.load_unit_vectors(layout_space_id=stub.layout_space_id("mean"))
         vseg = sorted((r for r in rows if "#vseg=" in r.unit_id), key=lambda r: r.unit_id)
-        assert [r.unit_id.rsplit("=", 1)[1] for r in vseg] == ["0", "1", "2"]
-        green = stub._colour_record(Image.new("RGB", (64, 48), (0, 255, 0))).to_bytes()
-        assert all(r.multi_vector_blob == green for r in vseg)
-        assert stub.segment_calls == [2, 1]
+        assert [r.unit_id.rsplit("=", 1)[1] for r in vseg] == ["0", "1", "2", "3"]
+
+        def record(name: str) -> bytes:
+            image = Image.new("RGB", (64, 48), _VisualStub.COLOURS[name])
+            return stub._colour_record(image).to_bytes()
+
+        # Segment 1 has no frames to encode: it keeps no record, and the others their own.
+        assert [r.multi_vector_blob for r in vseg] == [
+            record("red"),
+            None,
+            record("blue"),
+            record("green"),
+        ]
+        assert stub.segment_calls == [1, 2]  # segments 0-1 and 2-3, without the frameless one
         assert stub.video_calls == 0
     finally:
         store.close()

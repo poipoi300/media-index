@@ -176,6 +176,14 @@ class MultimodalRetrievalBackend(EmbeddingBackend, Protocol):
     ) -> np.ndarray: ...
 
 
+_VIDEO_RECORD_CALLS = ("encode_video_segments_multi_vector", "encode_video_multi_vector")
+
+
+def gives_video_records(backend: Any) -> bool:
+    """Whether :func:`encode_video_segment_records` gets records from ``backend``."""
+    return any(callable(getattr(backend, name, None)) for name in _VIDEO_RECORD_CALLS)
+
+
 def encode_video_segment_records(
     backend: Any, segments: Sequence[Sequence[Any]], *, device: DeviceUsed
 ) -> list[MultiVectorRecord | None]:
@@ -183,13 +191,14 @@ def encode_video_segment_records(
     ``encode_video_segments_multi_vector`` when it has one, so it can overlap one segment's
     work with the next's (``media-index#84``), else one ``encode_video_multi_vector`` call per
     segment, else ``None`` for each."""
-    batch = getattr(backend, "encode_video_segments_multi_vector", None)
+    batch_name, single_name = _VIDEO_RECORD_CALLS
+    batch = getattr(backend, batch_name, None)
     if callable(batch):
         records: list[MultiVectorRecord | None] = list(batch(segments, device=device))
         if len(records) != len(segments):
             raise RuntimeError(f"{len(records)} records for {len(segments)} video segments")
         return records
-    single = getattr(backend, "encode_video_multi_vector", None)
+    single = getattr(backend, single_name, None)
     if not callable(single):
         return [None] * len(segments)
     return [single([frames], device=device) for frames in segments]

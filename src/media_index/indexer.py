@@ -66,7 +66,7 @@ from media_index.manifold import (
     projection_params,
     validate_weights,
 )
-from media_index.multimodal_backends import encode_video_segment_records
+from media_index.multimodal_backends import encode_video_segment_records, gives_video_records
 from media_index.multivector import (
     MultiVectorRecord,
     ThreeStageMultiVectorIndex,
@@ -208,14 +208,6 @@ def _decode_rgb(raw: bytes) -> Image.Image | None:
         return decode_upright_rgb(raw)
     except (OSError, ValueError, Image.DecompressionBombError):
         return None
-
-
-def _has_video_records(backend: object) -> bool:
-    """Whether ``backend`` gives video segments multi-vector records."""
-    return any(
-        callable(getattr(backend, name, None))
-        for name in ("encode_video_segments_multi_vector", "encode_video_multi_vector")
-    )
 
 
 def _segment_frames(seg: VideoVisualSegment) -> list[Image.Image]:
@@ -1961,7 +1953,7 @@ def _prepare_video_item_cpu(
             include_jpeg=not native_video,
         )
         prepared_segments: list[dict[str, Any] | None] = []
-        keep_raw_frames = _has_video_records(backend)
+        keep_raw_frames = gives_video_records(backend)
         if can_prepare_video:
             for seg_i, seg in enumerate(segments):
                 frames = _segment_frames(seg)
@@ -3327,7 +3319,7 @@ class MediaIndexer:
 
         if kind == "video":
             native_video = bool(getattr(self.backend, "supports_native_video", False))
-            video_mv = _has_video_records(self.backend)
+            video_mv = gives_video_records(self.backend)
             if prepared_video is not None:
                 segments = prepared_video.segments
                 prepared_segments = prepared_video.prepared_segments

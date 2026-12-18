@@ -290,8 +290,10 @@ def test_pooling_jobs_in_flight_never_exceed_the_cap(
     lock = threading.Lock()
     finished = [0]
     in_flight: list[int] = []
+    full = threading.Event()  # pooling waits until the forward passes have filled the cap
 
     def slow_pool(tokens: FakeArray, grids: list[list[int]]) -> FakeArray:
+        _wait(full, "the forward passes never ran ahead of the pooling")
         time.sleep(0.02)
         with lock:
             finished[0] += 1
@@ -301,6 +303,8 @@ def test_pooling_jobs_in_flight_never_exceed_the_cap(
         # Segments before this one have all been handed to the pooling threads.
         with lock:
             in_flight.append(segment - finished[0])
+            if in_flight[-1] == workers:
+                full.set()
 
     _fake_omnievie(monkeypatch, slow_pool)
     tags = list(range(10, 130, 10))
@@ -354,13 +358,17 @@ def test_video_errors_surface_after_every_job_has_stopped(
             if segment == 2:
                 raise RuntimeError(f"{stage} failed")
 
-        model = _FakeVideoModel(**{f"before_{'run' if stage == 'forward' else stage}": fail_third})
+        if stage == "forward":
+            model = _FakeVideoModel(before_run=fail_third)
+        else:
+            model = _FakeVideoModel(before_preprocess=fail_third)
         model.video = tracked(model.video)  # type: ignore[method-assign]
         with pytest.raises(RuntimeError, match=f"{stage} failed"):
             _backend(model, pool_workers=workers).encode_video_segments_multi_vector(
                 _segments(tags)
             )
         assert active[0] == 0
+        # Segments 0-2, and at most segment 3 preprocessed during forward 2.
         assert len(model.clips) <= 4
 
 
