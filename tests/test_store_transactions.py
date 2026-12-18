@@ -103,6 +103,7 @@ def test_every_store_method_that_owns_a_transaction_is_checked_here() -> None:
         "_decide_model_id_spaces",
         "_fill_model_id_chunk",
         "_fill_unit_count_chunk",
+        "_mark_alpha_unchecked_chunk",
         "_repool_video_chunk",
         "_write_transaction",
     }

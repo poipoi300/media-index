@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 
@@ -117,18 +118,20 @@ def test_model_id_upgrade_defers_the_decision_past_init(
         store.close()
 
 
-def _record_locked_reads(monkeypatch: pytest.MonkeyPatch) -> set[str]:
-    """Collect the tables a store reads while its connection holds a transaction, from init
-    through its post-init backfills. The authorizer runs as each statement is prepared."""
-    tables: set[str] = set()
+def _record_locked_reads(monkeypatch: pytest.MonkeyPatch) -> dict[str, set[str]]:
+    """Collect the tables a store reads while its connection holds a transaction, each with
+    the columns read, from init through its post-init backfills. The authorizer runs as each
+    statement is prepared; a statement that reads no column, such as ``SELECT 1 FROM t``,
+    reports the empty name."""
+    tables: defaultdict[str, set[str]] = defaultdict(set)
     init = MediaIndexStore._init_schema
 
     def recording_init(self: MediaIndexStore) -> None:
         conn = self._conn
 
-        def authorize(action: int, arg1: str | None, *_: str | None) -> int:
+        def authorize(action: int, arg1: str | None, arg2: str | None, *_: str | None) -> int:
             if action == sqlite3.SQLITE_READ and arg1 and conn.in_transaction:
-                tables.add(arg1)
+                tables[arg1].add(arg2 or "")
             return sqlite3.SQLITE_OK
 
         conn.set_authorizer(authorize)
@@ -507,7 +510,7 @@ def pre_repool_db(tmp_path: Path) -> Path:
     return db
 
 
-def _record_init_reads(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+def _record_init_reads(monkeypatch: pytest.MonkeyPatch) -> dict[str, set[str]]:
     """Collect the tables init reads, and stop the store before its post-init backfills."""
     monkeypatch.setattr(MediaIndexStore, "_finish_backfills", lambda self: None)
     return _record_locked_reads(monkeypatch)
@@ -610,3 +613,119 @@ def test_unit_backfills_commit_in_bounded_chunks(
     meta = _meta(db)
     assert meta["video_visual_file_vectors_v1"] == "1"
     assert not {"file_vectors_unit_count_backfill", "video_visual_file_vectors_repool"} & set(meta)
+
+
+# Indexes from before images awaited a transparency check (#82). Marking reads every
+# file vector's key and each one's ``files`` row, so init must leave it to the backfills.
+
+ALPHA_MARK_KEY = "file_vectors_alpha_unchecked_mark"
+IMAGES = {f"img{i:03d}.png" for i in range(ROWS)}
+
+
+@pytest.fixture
+def pre_alpha_mixed_db(tmp_path: Path) -> Path:
+    """``ROWS`` images and ``VIDEOS`` videos, from before the marks."""
+    db = tmp_path / "pre-alpha-mixed.db"
+    _build_unit_index(db)
+    _drop_alpha_marks(db)
+    return db
+
+
+def test_alpha_upgrade_reads_no_vector_keys_inside_init(
+    pre_alpha_mixed_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Init only creates the side table and records the marking; it runs after init commits."""
+    with monkeypatch.context() as patch:
+        init_reads = _record_init_reads(patch)
+        MediaIndexStore(pre_alpha_mixed_db).close()
+    # Init may ask whether file_vectors has a row, but reads none of its keys.
+    assert init_reads["file_vectors"] <= {""}, f"init read {init_reads['file_vectors']}"
+    assert "kind" not in init_reads["files"]
+    assert _alpha_marks(pre_alpha_mixed_db) == set()
+    assert _meta(pre_alpha_mixed_db)[ALPHA_MARK_KEY] == "null"
+
+    MediaIndexStore(pre_alpha_mixed_db).close()
+    assert _alpha_marks(pre_alpha_mixed_db) == IMAGES
+    assert ALPHA_MARK_KEY not in _meta(pre_alpha_mixed_db)
+
+
+def test_alpha_marking_commits_in_bounded_chunks(
+    pre_alpha_mixed_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each write transaction marks the images among a bounded chunk of keys and another
+    writer gets the lock between chunks; stores opened together, or reopened part way, skip
+    no image."""
+    db = pre_alpha_mixed_db
+    chunk = 6
+    monkeypatch.setattr(store_module, "_ALPHA_MARK_CHUNK_ROWS", chunk)
+    mark_chunk: Callable[[MediaIndexStore], bool] = MediaIndexStore._mark_alpha_unchecked_chunk
+    per_chunk: list[int] = []
+
+    def mark_and_check(self: MediaIndexStore) -> bool:
+        before = len(_alpha_marks(db))
+        more = mark_chunk(self)
+        per_chunk.append(len(_alpha_marks(db)) - before)
+        with contextlib.closing(sqlite3.connect(db, timeout=0)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("COMMIT")
+        return more
+
+    monkeypatch.setattr(MediaIndexStore, "_mark_alpha_unchecked_chunk", mark_and_check)
+    with monkeypatch.context() as patch:
+        patch.setattr(MediaIndexStore, "_finish_backfills", lambda self: None)
+        first, second = MediaIndexStore(db), MediaIndexStore(db)
+        try:
+            assert first._mark_alpha_unchecked_chunk()
+            assert second._mark_alpha_unchecked_chunk()
+        finally:
+            first.close()
+            second.close()
+    # The ten videos' keys, "clip...", sort first: the second chunk reaches two images.
+    assert _alpha_marks(db) == {"img000.png", "img001.png"}
+    MediaIndexStore(db).close()
+
+    assert len(per_chunk) == (ROWS + VIDEOS) // chunk + 1
+    assert max(per_chunk) <= chunk
+    assert sum(per_chunk) == ROWS
+    assert _alpha_marks(db) == IMAGES
+    assert ALPHA_MARK_KEY not in _meta(db)
+
+
+def test_a_partly_marked_index_resumes_around_an_older_builds_writes(
+    pre_alpha_mixed_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A build from before #82 sees the side table and leaves the marking pending. Images it
+    indexes ahead of the cursor are marked when a new build resumes; images behind it are
+    not, as images indexed after a one-shot marking were not."""
+    db = pre_alpha_mixed_db
+    monkeypatch.setattr(store_module, "_ALPHA_MARK_CHUNK_ROWS", ROWS // 2)
+    behind, ahead = "a-behind.png", "zz-ahead.png"
+    with monkeypatch.context() as patch:
+        patch.setattr(MediaIndexStore, "_finish_backfills", lambda self: None)
+        store = MediaIndexStore(db)
+        try:
+            assert store._mark_alpha_unchecked_chunk()
+            cursor = json.loads(_meta(db)[ALPHA_MARK_KEY])
+            assert str(db.parent / behind) < cursor[0] < str(db.parent / ahead)
+            assert set() < _alpha_marks(db) < IMAGES
+            # Indexing a new image writes no mark, as an older build's indexing does.
+            for name in (behind, ahead):
+                store.upsert_indexed_file(
+                    path=str(db.parent / name),
+                    root_path=str(db.parent),
+                    size=1,
+                    mtime_ns=1,
+                    digest=f"sha-{name}",
+                    kind="image",
+                    width=4,
+                    height=4,
+                    layout_space_id=SPACE,
+                    vector=np.ones(DIM, dtype=np.float32),
+                    model_id="m:1",
+                )
+        finally:
+            store.close()
+
+    MediaIndexStore(db).close()
+    assert _alpha_marks(db) == IMAGES | {ahead}
+    assert ALPHA_MARK_KEY not in _meta(db)

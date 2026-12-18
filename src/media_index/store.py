@@ -31,6 +31,13 @@ _MODEL_ID_BACKFILL_CHUNK_ROWS = 256
 _UNIT_COUNT_BACKFILL_KEY = "file_vectors_unit_count_backfill"
 # file_vectors rows counted per write transaction, each rewritten when it has several units.
 _UNIT_COUNT_BACKFILL_CHUNK_ROWS = 256
+# store_meta key holding the transparency-check marking's cursor, as for unit_count, until
+# every file vector's key is read.
+_ALPHA_MARK_KEY = "file_vectors_alpha_unchecked_mark"
+# file_vectors keys read per write transaction. A chunk writes only small mark rows, so the
+# bound is how long it holds the lock: 2048 cold keys took at most 0.2-0.5 s at load 64-108,
+# under the 0.7-1.3 s of a model id fill chunk, and fewer chunks spend less time paused.
+_ALPHA_MARK_CHUNK_ROWS = 2048
 # store_meta key set to '1' once video file vectors pool their visual units alone.
 _VIDEO_REPOOL_DONE_KEY = "video_visual_file_vectors_v1"
 # store_meta key holding the video re-pool's cursor, as for unit_count, until the done key is set.
@@ -449,9 +456,11 @@ class MediaIndexStore:
         """Create and migrate the schema in one transaction that holds the write lock.
 
         Other openers wait on it for at most ``busy_timeout``, so a migration here must not
-        read or rewrite ``file_vectors`` or ``unit_vectors`` rows in proportion to the table:
-        each carries a vector blob. A per-row fill belongs after init, in short transactions
-        (see :meth:`_finish_backfills`).
+        read or rewrite ``file_vectors`` or ``unit_vectors`` rows, each carrying a vector blob,
+        in proportion to the table, nor even their keys alone: the tables grow with the index.
+        A per-row fill belongs after init, in short transactions (see
+        :meth:`_finish_backfills`). The one exception copies the marks of the column-era
+        ``alpha_unchecked`` through its partial index (see :meth:`_migrate_alpha_unchecked`).
         """
         prev_isolation = self._conn.isolation_level
         self._conn.isolation_level = None
@@ -852,6 +861,7 @@ class MediaIndexStore:
             # Deciding the spaces queues their fill, which the same method goes on to drain.
             _MODEL_ID_DECIDE_KEY: self._fill_model_id_chunk,
             _MODEL_ID_BACKFILL_KEY: self._fill_model_id_chunk,
+            _ALPHA_MARK_KEY: self._mark_alpha_unchecked_chunk,
             _UNIT_COUNT_BACKFILL_KEY: self._fill_unit_count_chunk,
             _VIDEO_REPOOL_KEY: self._repool_video_chunk,
         }
@@ -1203,14 +1213,18 @@ class MediaIndexStore:
         )
 
     def _migrate_alpha_unchecked(self) -> None:
-        """Mark legacy image rows for one-time transparency refresh and evict image caches.
+        """Create the transparency-check marks, queue the marking of legacy images, and evict
+        image caches.
 
         The marks live in ``alpha_unchecked_vectors``, one row per marked file vector, which
         goes with its vector row. Marking a ``file_vectors`` column instead rewrote every image
-        row's vector blob inside init's write lock (#72). The table exists once the marking has
-        run, so it is created here, never ahead of this check. Indexes that marked rows in the
-        old ``alpha_unchecked`` column carry those marks over and keep the column unread:
-        dropping it would rewrite the table.
+        row's vector blob inside init's write lock (#72). The table is created here, never
+        ahead of this check, and marking images reads every file vector's key, so init only
+        records it: :meth:`_mark_alpha_unchecked_chunk` marks them after init commits. Builds
+        that marked in init see the table, skip the marking, and read the marks made so far
+        until a new build finishes it on its next open. Indexes that marked rows in the old
+        ``alpha_unchecked`` column carry those marks over, read through its partial index, and
+        keep the column unread: dropping it would rewrite the table.
         """
         if self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'alpha_unchecked_vectors'"
@@ -1241,15 +1255,10 @@ class MediaIndexStore:
             )
             self._conn.execute("DROP INDEX IF EXISTS idx_vectors_alpha_unchecked")
             return
-        # Reads each vector's key from the primary key index, not its blob.
-        self._conn.execute(
-            """
-            INSERT INTO alpha_unchecked_vectors (path, layout_space_id)
-            SELECT v.path, v.layout_space_id
-            FROM file_vectors AS v JOIN files AS f ON f.path = v.path
-            WHERE f.kind = 'image'
-            """
-        )
+        if self._conn.execute("SELECT 1 FROM file_vectors LIMIT 1").fetchone():
+            self._conn.execute(
+                "INSERT INTO store_meta(key, value) VALUES (?, 'null')", (_ALPHA_MARK_KEY,)
+            )
         # Content-addressed caches carry no source path to probe; evict image entries so
         # the next ad-hoc or v2 request recomputes them with composited transparency.
         self._conn.execute(
@@ -1260,6 +1269,35 @@ class MediaIndexStore:
             """
         )
         self._conn.execute("DELETE FROM v2_variant_vectors WHERE extraction_key LIKE 'image:%'")
+
+    def _mark_alpha_unchecked_chunk(self) -> bool:
+        """Mark the images among the next ``_ALPHA_MARK_CHUNK_ROWS`` file vectors.
+
+        Returns whether rows may remain. Keys come from the primary key index, without reading
+        blobs, and the cursor runs over every key, so a chunk reads a bounded number of rows
+        however few of them are images.
+        """
+        with self._write_transaction():
+            cursor = self._file_vector_cursor(_ALPHA_MARK_KEY)
+            if cursor is None:
+                return False
+            after, params = cursor
+            keys = self._conn.execute(
+                f"""
+                SELECT v.path, v.layout_space_id, f.kind
+                FROM file_vectors AS v LEFT JOIN files AS f ON f.path = v.path
+                WHERE {after}
+                ORDER BY v.path, v.layout_space_id LIMIT ?
+                """,
+                (*params, _ALPHA_MARK_CHUNK_ROWS),
+            ).fetchall()
+            self._conn.executemany(
+                "INSERT INTO alpha_unchecked_vectors (path, layout_space_id) VALUES (?, ?)",
+                [(key["path"], key["layout_space_id"]) for key in keys if key["kind"] == "image"],
+            )
+            more = len(keys) == _ALPHA_MARK_CHUNK_ROWS
+            self._advance_file_vector_cursor(_ALPHA_MARK_KEY, keys[-1] if more else None)
+            return more
 
     def _migrate_files_casefold_columns(self) -> None:
         """Add and backfill Unicode casefolded filename/stem columns on legacy databases."""
