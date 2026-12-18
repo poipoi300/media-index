@@ -88,10 +88,11 @@ def git(*args: str) -> str:
     ).stdout
 
 
-def load_before(ref: str) -> tuple[ModuleType, str]:
-    """The backend module at ``ref``, under its own name, and that commit's full SHA."""
+def load_before(ref: str, shared: tuple[str, ...] = SHARED) -> tuple[ModuleType, str]:
+    """The backend module at ``ref``, under its own name, and that commit's full SHA. The
+    ``shared`` modules it imports from this tree must not have changed since ``ref``."""
     sha = git("rev-parse", f"{ref}^{{commit}}").strip()
-    drift = git("diff", "--stat", sha, "--", *SHARED).strip()
+    drift = git("diff", "--stat", sha, "--", *shared).strip()
     if drift:
         raise SystemExit(f"modules the old backend imports changed since {sha}:\n{drift}")
     source = git("show", f"{sha}:{BACKEND}")
