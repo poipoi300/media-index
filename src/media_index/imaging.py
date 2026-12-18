@@ -313,17 +313,57 @@ def _zero_coded_mcu(
 
     ``frame`` and ``scan`` are the frame and scan headers' segments, from their markers, and
     ``first_codes`` holds the ``_first_codes`` of the tables in effect. In a progressive frame,
-    only a DC first scan is read. None when a component or table the scan uses is missing, the
-    frame declares no size or sampling factors libjpeg refuses, or a progressive scan codes
-    other coefficients or refines earlier ones.
+    only a DC first scan is read. None when ``_scan_layout`` reads no layout from the headers, a
+    table the scan uses is missing, or a progressive scan codes other coefficients or refines
+    earlier ones.
     """
-    if len(frame) < 10 or len(frame) < 10 + 3 * frame[9]:
-        return None
-    if len(scan) < 5 or len(scan) < 8 + 2 * scan[4]:
+    layout = _scan_layout(frame, scan)
+    if layout is None:
         return None
     progressive = frame[1] == _PROGRESSIVE_HUFFMAN_FRAME
     spectral_start, spectral_end, successive_approximation = scan[5 + 2 * scan[4] : 8 + 2 * scan[4]]
     if progressive and (spectral_start, spectral_end, successive_approximation >> 4) != (0, 0, 0):
+        return None
+    selectors = scan[6 : 5 + 2 * scan[4] : 2]
+    bits = 0
+    uniform = True
+    for component, selector in zip(layout.components, selectors, strict=True):
+        dc = first_codes.get(selector >> 4)
+        ac = _DC_SCAN_AC_CODE if progressive else first_codes.get(0x10 | selector & 15)
+        block = None if dc is None or ac is None else _zero_coded_block(dc, ac)
+        if block is None:
+            return None
+        h, v = layout.sampling[component]
+        bits += block.bits * (h * v if len(layout.components) > 1 else 1)
+        uniform = uniform and block.uniform
+    if not uniform:
+        return _ZeroCodedMcu(bits, 1)
+    mcus = layout.mcus
+    return _ZeroCodedMcu(bits, min(mcus, restart_interval) if restart_interval else mcus)
+
+
+class _ScanLayout(NamedTuple):
+    """The frame components a scan codes, and how many MCUs it codes them in."""
+
+    #: Each frame component's horizontal and vertical sampling factors, by position.
+    sampling: list[tuple[int, int]]
+    #: The frame components the scan codes, by position, as ``_scan_components`` matches them.
+    components: list[int]
+    #: MCUs the scan codes.
+    mcus: int
+
+
+def _scan_layout(frame: bytes, scan: bytes) -> _ScanLayout | None:
+    """Which components a scan codes, and in how many MCUs, as libjpeg reads its headers.
+
+    ``frame`` and ``scan`` are the frame and scan headers' segments, from their markers. None
+    when a header is shorter than its counts say, when the frame declares sampling factors
+    libjpeg refuses or no size, as when a DNL marker gives its height, or when
+    ``_scan_components`` matches none.
+    """
+    if len(frame) < 10 or len(frame) < 10 + 3 * frame[9]:
+        return None
+    if len(scan) < 5 or len(scan) < 8 + 2 * scan[4]:
         return None
     height = int.from_bytes(frame[5:7], "big")
     width = int.from_bytes(frame[7:9], "big")
@@ -332,23 +372,9 @@ def _zero_coded_mcu(
         return None
     if any(not 1 <= f <= 4 for factors in sampling for f in factors):
         return None
-    selectors = scan[6 : 5 + 2 * scan[4] : 2]
     components = _scan_components(frame[10 : 10 + 3 * frame[9] : 3], scan[5 : 5 + 2 * scan[4] : 2])
     if not components:
         return None
-    bits = 0
-    uniform = True
-    for component, selector in zip(components, selectors, strict=True):
-        dc = first_codes.get(selector >> 4)
-        ac = _DC_SCAN_AC_CODE if progressive else first_codes.get(0x10 | selector & 15)
-        block = None if dc is None or ac is None else _zero_coded_block(dc, ac)
-        if block is None:
-            return None
-        h, v = sampling[component]
-        bits += block.bits * (h * v if len(components) > 1 else 1)
-        uniform = uniform and block.uniform
-    if not uniform:
-        return _ZeroCodedMcu(bits, 1)
     h_max = max(h for h, _ in sampling)
     v_max = max(v for _, v in sampling)
     if len(components) > 1:
@@ -357,7 +383,7 @@ def _zero_coded_mcu(
         # A scan of one component codes it a block at a time, at its own sampled size.
         h, v = sampling[components[0]]
         mcus = -(-width * h // (8 * h_max)) * -(-height * v // (8 * v_max))
-    return _ZeroCodedMcu(bits, min(mcus, restart_interval) if restart_interval else mcus)
+    return _ScanLayout(sampling, components, mcus)
 
 
 def _scan_components(frame_ids: bytes, scan_ids: bytes) -> list[int] | None:
@@ -521,6 +547,9 @@ class _Scan(NamedTuple):
     first_interval_end: int | None
     #: Number of the restart marker the scan's data expects next, 0 to 7.
     next_restart: int
+    #: Whether the scan has restart intervals and its data holds fewer restart markers than
+    #: whole data does: one after each interval but the last.
+    restarts_missing: bool
 
 
 def _scan_data_ends_in_first_band(raw: bytes, img: ImageFile.ImageFile) -> bool:
@@ -539,8 +568,11 @@ def _scan_data_ends_in_first_band(raw: bytes, img: ImageFile.ImageFile) -> bool:
     data. The inserted data is zero bytes, which libjpeg decodes as MCUs of its Huffman tables'
     first codes, or as its arithmetic decoder's own zero bytes; in a scan with restart
     intervals, it is followed by the next restart marker and the scan's first interval, which
-    libjpeg decodes as the picture's first MCUs. When Huffman-coded data ends with a restart
-    marker, the first interval alone is inserted.
+    libjpeg decodes as the picture's first MCUs. When data ends with a restart marker, the first
+    interval alone is inserted. Arithmetic-coded data is probed as data that stops in the
+    interval the marker starts, as its last interval may code no byte; when it lacks a restart
+    marker that whole data holds, it is also probed with the first interval alone, and either
+    probe can refuse it.
 
     A scan that reached its last MCU decodes no MCU from the inserted data, so the probe's rows
     match the picture's: an arithmetic-coded one may read its zero bytes, which its decoder
@@ -560,14 +592,22 @@ def _scan_data_ends_in_first_band(raw: bytes, img: ImageFile.ImageFile) -> bool:
       them, is refused.
     - Without restart intervals, the probe's zero bytes decode as the fill when the last block
       the picture holds is exactly mid-grey and its tables' first codes mean "no change".
-    - An arithmetic-coded scan is refused only when the probe's replay of its first restart
-      interval changes rows: its zero bytes decode as the decoder's own, and fill the interval
-      the data stops in, or that a restart marker ending the data starts, which may code no
-      byte. So one without restart intervals, or whose data stops in, or at the start of, an
-      interval that reaches past the row below the first band, or whose data or first interval
-      codes no byte, is kept. Its bytes cannot tell such a cut from whole data: libjpeg's
-      encoder leaves out the zero bytes that end a scan's data, which its decoder supplies, so
-      whole data can end early too, before MCUs that code as zero bits.
+    - An arithmetic-coded scan whose data stops in an interval is refused only when the probe's
+      replay of its first restart interval changes rows: its zero bytes decode as the decoder's
+      own, and fill the interval the data stops in. So one without restart intervals, or whose
+      data stops in an interval that reaches past the row below the first band, or whose first
+      interval codes no byte, is kept. Its bytes cannot tell such a cut from whole data:
+      libjpeg's encoder leaves out the zero bytes that end a scan's data, which its decoder
+      supplies, so whole data can end early too, before MCUs that code as zero bits.
+    - Arithmetic-coded data that ends at a restart marker, or is empty, is told apart by its
+      restart markers: an encoder writes one after each interval but the last, even one that
+      codes no byte. With fewer, a second probe inserts the first interval right after the
+      marker, and empty data is refused. With all of them, the interval after the marker is the
+      last, and may code no byte, so the probe fills it from zero bytes first: data cut just
+      before it is kept, and so is empty data of a scan without restart intervals or with one
+      interval. A corrupted restart marker counts as missing, so whole data whose last interval
+      codes no byte and starts in the first band is refused. So is data cut before an interval
+      that codes no byte and starts in the first band, even when it reaches past it.
     """
     if img.format not in _TOLERATED_FORMATS:
         return False
@@ -584,28 +624,48 @@ def _scan_data_ends_in_first_band(raw: bytes, img: ImageFile.ImageFile) -> bool:
         # data, the first would be a data byte, which changes the MCUs that its arithmetic
         # decoder finishes from the bytes after the data, the zero bytes its encoder left out.
         data_end = len(raw[:data_end].rstrip(b"\xff"))
+    # Data that ends at a restart marker, or is empty, was cut, unless it is arithmetic-coded and
+    # holds every restart marker of whole data: its last interval may then code no byte.
+    cut_at_marker = not arithmetic or scan.restarts_missing
     if data_end <= scan.data_start:
         # A Huffman-coded scan codes each of its blocks in one bit at least. Without its final
-        # zero bytes, an arithmetic-coded one can code none, as for one mid-grey block.
-        return not arithmetic
-    stored_height = int.from_bytes(raw[scan.frame + 5 : scan.frame + 7], "big")
-    scale = -(-stored_height // height)
-    probe_height = min(stored_height, 4 * _FILL_PERIOD * scale)
-    inserted = _PROBE_ZEROS
+        # zero bytes, an arithmetic-coded one can code none, as for one mid-grey block, but its
+        # data still holds a restart marker after each interval but the last.
+        return cut_at_marker
+    insertions = [_PROBE_ZEROS]
     if scan.first_interval_end is not None:
         replay = raw[scan.data_start : scan.first_interval_end]
+        next_restart = bytes((0xFF, _RESTART_MARKERS[scan.next_restart]))
+        insertions = [_PROBE_ZEROS + next_restart + replay]
         if (
-            not arithmetic
+            cut_at_marker
             and data_end - scan.data_start >= 2
             and raw[data_end - 2] == 0xFF
             and raw[data_end - 1] in _RESTART_MARKERS
         ):
             # libjpeg has read the restart marker the data ends with: the replay is the next
-            # interval, which zero bytes would otherwise fill with the tables' first codes. An
-            # arithmetic-coded interval may code no byte, so its zero bytes come first.
-            inserted = replay
-        else:
-            inserted += bytes((0xFF, _RESTART_MARKERS[scan.next_restart])) + replay
+            # interval, which zero bytes would otherwise fill with the tables' first codes.
+            # Arithmetic-coded data keeps its probe of zero bytes first: the replay may show in
+            # too little of the picture to change a row, as when the interval after the marker
+            # is one MCU at its right edge, mostly past it, and a progressive picture's smoothing
+            # blends what each replay changes.
+            insertions = [replay, *insertions] if arithmetic else [replay]
+    return any(_probe_changes_first_band(raw, img, scan, data_end, data) for data in insertions)
+
+
+def _probe_changes_first_band(
+    raw: bytes, img: ImageFile.ImageFile, scan: _Scan, data_end: int, inserted: bytes
+) -> bool:
+    """Whether a probe of ``_scan_data_ends_in_first_band`` changes the picture's first band.
+
+    The probe is ``raw`` with its frame cut to four bands, ``inserted`` where its scan's data
+    ends at ``data_end``, then an end-of-image marker; ``img`` is the picture decoded from
+    ``raw``. Its first band and the row below are compared.
+    """
+    width, height = img.size
+    stored_height = int.from_bytes(raw[scan.frame + 5 : scan.frame + 7], "big")
+    scale = -(-stored_height // height)
+    probe_height = min(stored_height, 4 * _FILL_PERIOD * scale)
     probe = b"".join(
         (
             raw[: scan.frame + 5],
@@ -640,22 +700,34 @@ def _find_only_scan(raw: bytes) -> _Scan | None:
     """Locate a JPEG's first frame header and its scan, when it has a single one.
 
     Reads the markers as ``_markers`` walks them. None when no frame header and scan come before
-    a marker that ends libjpeg's decode, or when a second scan does.
+    a marker that ends libjpeg's decode, or when a second scan does. ``restarts_missing`` is
+    False when ``_scan_layout`` reads no layout from the headers.
     """
-    frame: int | None = None
+    frame: _Marker | None = None
     scan: _Scan | None = None
     for marker in _markers(raw):
         if marker.ends_decode:
             return scan
         if marker.code in _FRAME_MARKERS and frame is None:
-            frame = marker.start
+            frame = marker
         if marker.code == 0xDA and marker.data is not None:
             if scan is not None:
                 return None
             if frame is not None:
                 data = marker.data
+                layout = _scan_layout(raw[frame.start : frame.end], raw[marker.start : marker.end])
+                restarts_missing = (
+                    data.restart_interval > 0
+                    and layout is not None
+                    and data.restarts < -(-layout.mcus // data.restart_interval) - 1
+                )
                 scan = _Scan(
-                    frame, marker.end, data.end, data.first_interval_end, data.next_restart
+                    frame.start,
+                    marker.end,
+                    data.end,
+                    data.first_interval_end,
+                    data.next_restart,
+                    restarts_missing,
                 )
     return None
 
@@ -676,7 +748,7 @@ def _start_of_cut_segment(raw: bytes) -> int | None:
 
 
 class _ScanData(NamedTuple):
-    """Where a scan's entropy-coded data ends, and what it expects next."""
+    """Where a scan's entropy-coded data ends, what it expects next, and its restart markers."""
 
     #: Offset of the marker that ends the data.
     end: int
@@ -684,6 +756,10 @@ class _ScanData(NamedTuple):
     first_interval_end: int | None
     #: Number of the restart marker the data expects next, 0 to 7.
     next_restart: int
+    #: MCUs in each of the scan's restart intervals, from the DRI segment in effect, or 0.
+    restart_interval: int
+    #: Restart markers the data holds.
+    restarts: int
 
 
 class _Marker(NamedTuple):
@@ -746,7 +822,7 @@ def _markers(raw: bytes) -> Iterator[_Marker]:
             yield _Marker(code, pos, end)
             pos = end
             continue
-        data = _scan_data_extent(raw, end, resyncs=restart_interval > 0)
+        data = _scan_data_extent(raw, end, restart_interval=restart_interval)
         yield _Marker(code, pos, end, data=data)
         if data is None:
             return
@@ -756,16 +832,19 @@ def _markers(raw: bytes) -> Iterator[_Marker]:
         yield _Marker(_EOI[1], len(raw), len(raw), ends_decode=True)
 
 
-def _scan_data_extent(raw: bytes, start: int, *, resyncs: bool) -> _ScanData | None:
+def _scan_data_extent(raw: bytes, start: int, *, restart_interval: int) -> _ScanData | None:
     """Where a scan's entropy-coded data starting at ``start`` ends, and its restart markers.
 
     The data ends at the first marker that is neither a stuffed ``FF 00`` byte nor a restart
-    marker. When the scan ``resyncs``, having restart intervals, its first interval ends at its
-    first restart marker, or the end of the data, and a marker below ``_FIRST_RESYNC_STOP`` is
-    read as data too, as libjpeg resumes after it. None when no marker ends the data.
+    marker. When the scan has restart intervals, a ``restart_interval`` of MCUs each, its first
+    interval ends at its first restart marker, or the end of the data, and a marker below
+    ``_FIRST_RESYNC_STOP`` is read as data too, as libjpeg resumes after it. None when no marker
+    ends the data.
     """
+    resyncs = restart_interval > 0
     first_restart: int | None = None
     next_restart = 0
+    restarts = 0
     pos = start
     while (pos := raw.find(b"\xff", pos)) >= 0 and pos + 1 < len(raw):
         marker = raw[pos + 1]
@@ -775,9 +854,16 @@ def _scan_data_extent(raw: bytes, start: int, *, resyncs: bool) -> _ScanData | N
         if marker in _RESTART_MARKERS:
             if first_restart is None:
                 first_restart = pos
+            restarts += 1
             next_restart = (marker - _RESTART_MARKERS[0] + 1) % len(_RESTART_MARKERS)
         elif marker != 0x00 and not (resyncs and marker < _FIRST_RESYNC_STOP):
             first_interval_end = pos if first_restart is None else first_restart
-            return _ScanData(pos, first_interval_end if resyncs else None, next_restart)
+            return _ScanData(
+                pos,
+                first_interval_end if resyncs else None,
+                next_restart,
+                restart_interval,
+                restarts,
+            )
         pos += 2
     return None

@@ -352,6 +352,67 @@ _ARITHMETIC_GRADIENT_WITH_RESTARTS = bytes.fromhex(
 )
 
 
+#: A 100x300 grey JPEG with 4x1 luma sampling, sequential and arithmetic-coded with a restart
+#: interval per MCU, from ``cjpeg -sample 4x1,1x1,1x1`` and ``jpegtran -arithmetic -restart 1B``.
+#: Each row of 8 pixel rows ends with an MCU at the picture's right edge, 4 of whose 32 columns
+#: lie in the picture.
+_ARITHMETIC_GREY_WITH_EDGE_INTERVALS = bytes.fromhex(
+    "ffd8ffe000104a46494600010100000100010000ffdb00430003020203020203030303040303040508050504"
+    "04050a070706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f1718161418121415"
+    "14ffdb00430103040405040509050509140d0b0d141414141414141414141414141414141414141414141414"
+    "1414141414141414141414141414141414141414141414141414ffc9001108012c0064030141000211010311"
+    "01ffcc000a0010100501101105ffdd00040001ffda000c03010002110311003f0020ffd020ffd120ffd220ff"
+    "d320ffd420ffd520ffd620ffd720ffd020ffd120ffd220ffd320ffd420ffd520ffd620ffd720ffd020ffd120"
+    "ffd220ffd320ffd420ffd520ffd620ffd720ffd020ffd120ffd220ffd320ffd420ffd520ffd620ffd720ffd0"
+    "20ffd120ffd220ffd320ffd420ffd520ffd620ffd720ffd020ffd120ffd220ffd320ffd420ffd520ffd620ff"
+    "d720ffd020ffd120ffd220ffd320ffd420ffd520ffd620ffd720ffd020ffd120ffd220ffd320ffd420ffd520"
+    "ffd620ffd720ffd020ffd120ffd220ffd320ffd420ffd520ffd620ffd720ffd020ffd120ffd220ffd320ffd4"
+    "20ffd520ffd620ffd720ffd020ffd120ffd220ffd320ffd420ffd520ffd620ffd720ffd020ffd120ffd220ff"
+    "d320ffd420ffd520ffd620ffd720ffd020ffd120ffd220ffd320ffd420ffd520ffd620ffd720ffd020ffd120"
+    "ffd220ffd320ffd420ffd520ffd620ffd720ffd020ffd120ffd220ffd320ffd420ffd520ffd620ffd720ffd0"
+    "20ffd120ffd220ffd320ffd420ffd520ffd620ffd720ffd020ffd120ffd220ffd320ffd420ffd520ffd620ff"
+    "d720ffd020ffd120ffd220ffd320ffd420ffd520ffd620ffd720ffd020ffd120ffd220ffd320ffd420ffd520"
+    "ffd620ffd9"
+)
+
+
+#: The DC scan of a 9x200 grey noise picture, progressive and arithmetic-coded with a restart
+#: interval per block, from ``cjpeg -grayscale`` and ``jpegtran -arithmetic -progressive
+#: -restart 1B``, with an end-of-image marker in place of its later scans.
+_ARITHMETIC_PROGRESSIVE_DC_SCAN = bytes.fromhex(
+    "ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707070909080a0c140d0c0b"
+    "0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e3334"
+    "32ffca000b0800c8000901011100ffcc00040010ffdd00040001ffda0008010100000001f6ffd0ceffd1fb80"
+    "ffd2c0ffd3f6ffd4f6ffd5f8ffd6c0ffd7f0ffd0c0ffd1fcffd2d080ffd3ccffd4ffd5ffd6ce80ffd7f0ffd0"
+    "d0ffd1ffd2c8ffd3e0ffd4d0ffd5fbffd6d0a0ffd7b0ffd0e0ffd1e0ffd2d0b0ffd3e0ffd4fcffd5e0ffd6f0"
+    "ffd7c8ffd0fbffd1c8ffd2c0ffd3ffd4ffd5c0ffd6fdc0ffd7fb80ffd0f0ffd1b0ffd2d0ffd3f6ffd4d170ff"
+    "d5e0ffd6ceffd7f6ffd0f6ffcc00041005ffd9"
+)
+
+
+def _arithmetic_dc_scan_ending_after_rows_and_restart_marker(rows: int) -> bytes:
+    """The progressive DC scan with data for its first ``rows`` rows and a restart marker, then EOI.
+
+    libjpeg smooths the blocks of its first rows with those below them, which the cut leaves out.
+    """
+    raw = _ARITHMETIC_PROGRESSIVE_DC_SCAN
+    start = _scan_data_start(raw)
+    restarts = [start + m.start() for m in re.finditer(rb"\xff[\xd0-\xd7]", raw[start:])]
+    blocks_per_row = 2
+    return raw[: restarts[rows // 8 * blocks_per_row - 1] + 2] + b"\xff\xd9"
+
+
+def _arithmetic_grey_ending_before_an_edge_interval() -> bytes:
+    """The grey picture with edge intervals, with data for its first three MCUs, then EOI.
+
+    Its data ends with the restart marker before the MCU at the right edge of its first rows.
+    """
+    raw = _ARITHMETIC_GREY_WITH_EDGE_INTERVALS
+    start = _scan_data_start(raw)
+    restarts = [start + m.start() for m in re.finditer(rb"\xff[\xd0-\xd7]", raw[start:])]
+    return raw[: restarts[2] + 2] + b"\xff\xd9"
+
+
 def _arithmetic_gradient_ending_after_rows(
     rows: int, *, into_restart: int = 0
 ) -> Callable[[], bytes]:
@@ -373,6 +434,25 @@ def _arithmetic_gradient_ending_after_rows(
         return raw[:cut] + b"\xff\xd9"
 
     return make
+
+
+def _arithmetic_gradient_without_scan_data() -> bytes:
+    """The sequential arithmetic-coded gradient with restart intervals, cut where its data starts.
+
+    Its scan codes six intervals, so its whole data holds five restart markers.
+    """
+    raw = _ARITHMETIC_GRADIENT_WITH_RESTARTS
+    return raw[: _scan_data_start(raw)] + b"\xff\xd9"
+
+
+def _arithmetic_grey_block_with_restart_interval() -> bytes:
+    """The mid-grey block with a restart interval of one MCU: its scan is a single interval.
+
+    Its whole data holds no restart marker, and still codes no byte.
+    """
+    raw = _ARITHMETIC_GREY_BLOCK
+    scan = raw.index(b"\xff\xda")
+    return raw[:scan] + b"\xff\xdd\x00\x04\x00\x01" + raw[scan:]
 
 
 def _arithmetic_gradient_cut_in_its_second_conditioning_table() -> bytes:
@@ -577,6 +657,16 @@ ENDING_IN_FIRST_BAND: dict[str, Callable[[], bytes]] = {
         16, into_restart=2
     ),
     "arithmetic_32_rows_and_fill_byte": _arithmetic_gradient_ending_after_rows(32, into_restart=1),
+    # The interval after the marker reaches past row 32; the missing restart markers show it cut.
+    "arithmetic_32_rows_and_restart_marker": _arithmetic_gradient_ending_after_rows(
+        32, into_restart=2
+    ),
+    "arithmetic_no_scan_data": _arithmetic_gradient_without_scan_data,
+    # The interval after the marker shows too little of a replay to change a row.
+    "arithmetic_grey_before_an_edge_interval": _arithmetic_grey_ending_before_an_edge_interval,
+    "arithmetic_progressive_48_rows_and_restart_marker": lambda: (
+        _arithmetic_dc_scan_ending_after_rows_and_restart_marker(48)
+    ),
     "arithmetic_32_rows_over_a_read_block": lambda: _over_a_read_block(
         _arithmetic_gradient_ending_after_rows(32)()
     ),
@@ -696,6 +786,7 @@ ENDING_PAST_FIRST_BAND: dict[str, Callable[[], bytes]] = {
     "arithmetic_intact": lambda: _ARITHMETIC_GRADIENT_WITH_RESTARTS,
     "arithmetic_intact_without_restarts": lambda: _ARITHMETIC_BASELINE_GRADIENT,
     "arithmetic_intact_with_empty_last_interval": lambda: _ARITHMETIC_EMPTY_LAST_INTERVAL,
+    "arithmetic_intact_with_edge_intervals": lambda: _ARITHMETIC_GREY_WITH_EDGE_INTERVALS,
 }
 #: The picture with a zero hole past its first band, and the download cut where the hole starts:
 #: the real tail, which libjpeg decodes as the MCUs after the hole, is left out.
@@ -836,6 +927,7 @@ FILL_COLOURED: dict[str, Callable[[], bytes]] = {
     ),
     # Its scan codes no byte at all.
     "arithmetic_grey_block": lambda: _ARITHMETIC_GREY_BLOCK,
+    "arithmetic_grey_block_with_restart_interval": _arithmetic_grey_block_with_restart_interval,
 }
 
 
