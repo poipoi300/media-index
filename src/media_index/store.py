@@ -190,6 +190,16 @@ def _build_root_filter_sql(roots: Sequence[str]) -> tuple[str, list[object]]:
     return "(" + " OR ".join(checks) + ")", params
 
 
+def _parse_box_json(raw: str | None) -> tuple[float, float, float, float] | None:
+    """A unit's stored box, or ``None`` when it has none or it is not a 4-element list."""
+    if not raw:
+        return None
+    parsed = json.loads(raw)
+    if isinstance(parsed, list) and len(parsed) == 4:
+        return (float(parsed[0]), float(parsed[1]), float(parsed[2]), float(parsed[3]))
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class IndexedFileMeta:
     """Per-layout metadata needed for incremental skip checks."""
@@ -321,6 +331,25 @@ class UnitVectorRow:
     layout_space_id: str
     model_id: str
     representation: str
+    dim: int
+    vector: np.ndarray | None
+    multi_vector_blob: bytes | None
+
+
+@dataclass(frozen=True, slots=True)
+class UnitScoringRow:
+    """One stored unit with what ranking it needs: its vectors and location.
+
+    Its text is left out, as a search reads that only for the hits it returns.
+    """
+
+    unit_id: str
+    path: str
+    kind: str
+    page: int | None
+    box: tuple[float, float, float, float] | None
+    start_sec: float | None
+    end_sec: float | None
     dim: int
     vector: np.ndarray | None
     multi_vector_blob: bytes | None
@@ -2702,14 +2731,11 @@ class MediaIndexStore:
             results[path] = (score, str(row["filename"]))
         return results
 
-    def load_unit_vectors(
-        self,
-        *,
-        layout_space_id: str,
-        roots: Sequence[str] | None = None,
-        kinds: Sequence[str] | None = None,
-    ) -> list[UnitVectorRow]:
-        """Load per-unit location metadata and single/multi-vector retrieval representations."""
+    @staticmethod
+    def _unit_vector_filters(
+        layout_space_id: str, roots: Sequence[str] | None, kinds: Sequence[str] | None
+    ) -> tuple[list[str], list[object]]:
+        """Conditions on ``units u``, ``files f`` and ``unit_vectors uv``, with parameters."""
         clauses = ["uv.layout_space_id = ?"]
         params: list[object] = [layout_space_id]
         if roots:
@@ -2720,7 +2746,20 @@ class MediaIndexStore:
             placeholders = ",".join("?" for _ in kinds)
             clauses.append(f"u.kind IN ({placeholders})")
             params.extend(kinds)
+        return clauses, params
 
+    def load_unit_vectors(
+        self,
+        *,
+        layout_space_id: str,
+        roots: Sequence[str] | None = None,
+        kinds: Sequence[str] | None = None,
+    ) -> list[UnitVectorRow]:
+        """Load per-unit location metadata and single/multi-vector retrieval representations.
+
+        Every column is read, text included; ranking reads :meth:`load_unit_scoring_rows`.
+        """
+        clauses, params = self._unit_vector_filters(layout_space_id, roots, kinds)
         sql = f"""
             SELECT
                 u.unit_id, u.path, u.root_path, u.kind,
@@ -2737,17 +2776,7 @@ class MediaIndexStore:
         rows = self._conn.execute(sql, params).fetchall()
         out: list[UnitVectorRow] = []
         for row in rows:
-            raw_box = row["box_json"]
-            box: tuple[float, float, float, float] | None = None
-            if raw_box:
-                parsed = json.loads(raw_box)
-                if isinstance(parsed, list) and len(parsed) == 4:
-                    box = (
-                        float(parsed[0]),
-                        float(parsed[1]),
-                        float(parsed[2]),
-                        float(parsed[3]),
-                    )
+            box = _parse_box_json(row["box_json"])
             vec_blob = row["vector_blob"]
             vec = np.frombuffer(vec_blob, dtype=np.float32).copy() if vec_blob is not None else None
             mv_blob = (
@@ -2775,6 +2804,73 @@ class MediaIndexStore:
                 )
             )
         return out
+
+    def load_unit_scoring_rows(
+        self,
+        *,
+        layout_space_id: str,
+        roots: Sequence[str] | None = None,
+        kinds: Sequence[str] | None = None,
+    ) -> list[UnitScoringRow]:
+        """Load the units :meth:`load_unit_vectors` would, in its order, without their text.
+
+        Units of one path that share a ``unit_index``, which indexing never writes, come in
+        ``unit_id`` order here and in no set order there.
+
+        The units' columns read here come before their text in the row, so a unit's long
+        text is not read. Rows are sorted here rather than in SQL: a sort in SQL copies every
+        selected multi-vector blob into a temporary B-tree, and took most of the time (#92).
+        Python orders ``str`` by code point, as SQLite's BINARY collation orders UTF-8.
+        """
+        clauses, params = self._unit_vector_filters(layout_space_id, roots, kinds)
+        rows = self._conn.execute(
+            f"""
+            SELECT
+                u.unit_id, u.path, u.kind, u.unit_index,
+                u.page, u.box_json, u.start_sec, u.end_sec,
+                uv.dim, uv.vector_blob, uv.multi_vector_blob
+            FROM units u
+            JOIN files f ON f.path = u.path
+            JOIN unit_vectors uv ON uv.unit_id = u.unit_id
+            WHERE {" AND ".join(clauses)}
+            """,
+            params,
+        ).fetchall()
+        rows.sort(key=lambda row: (str(row["path"]), int(row["unit_index"]), str(row["unit_id"])))
+        return [
+            UnitScoringRow(
+                unit_id=str(row["unit_id"]),
+                path=str(row["path"]),
+                kind=str(row["kind"]),
+                page=int(row["page"]) if row["page"] is not None else None,
+                box=_parse_box_json(row["box_json"]),
+                start_sec=float(row["start_sec"]) if row["start_sec"] is not None else None,
+                end_sec=float(row["end_sec"]) if row["end_sec"] is not None else None,
+                dim=int(row["dim"]),
+                vector=(
+                    np.frombuffer(row["vector_blob"], dtype=np.float32).copy()
+                    if row["vector_blob"] is not None
+                    else None
+                ),
+                multi_vector_blob=(
+                    bytes(row["multi_vector_blob"])
+                    if row["multi_vector_blob"] is not None
+                    else None
+                ),
+            )
+            for row in rows
+        ]
+
+    def unit_texts(self, unit_ids: Iterable[str]) -> dict[str, str]:
+        """The text of each unit in ``unit_ids`` that still exists."""
+        ids = list(unit_ids)
+        if not ids:
+            return {}
+        rows = self._conn.execute(
+            "SELECT unit_id, text FROM units WHERE unit_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids),),
+        )
+        return {str(row["unit_id"]): str(row["text"]) for row in rows}
 
     def list_indexed_files_by_kind(
         self,
@@ -2849,17 +2945,7 @@ class MediaIndexStore:
         ).fetchall()
         out: list[UnitRecord] = []
         for row in rows:
-            raw_box = row["box_json"]
-            box: tuple[float, float, float, float] | None = None
-            if raw_box:
-                parsed = json.loads(raw_box)
-                if isinstance(parsed, list) and len(parsed) == 4:
-                    box = (
-                        float(parsed[0]),
-                        float(parsed[1]),
-                        float(parsed[2]),
-                        float(parsed[3]),
-                    )
+            box = _parse_box_json(row["box_json"])
             vec_blob = row["vector_blob"]
             vec = np.frombuffer(vec_blob, dtype=np.float32).copy() if vec_blob is not None else None
             mv_blob = row["multi_vector_blob"]
@@ -3028,17 +3114,7 @@ class MediaIndexStore:
                 if path in exact_paths or (path, uid) in seen_keys:
                     continue
                 seen_keys.add((path, uid))
-                raw_box = row["box_json"]
-                box: tuple[float, float, float, float] | None = None
-                if raw_box:
-                    parsed = json.loads(raw_box)
-                    if isinstance(parsed, list) and len(parsed) == 4:
-                        box = (
-                            float(parsed[0]),
-                            float(parsed[1]),
-                            float(parsed[2]),
-                            float(parsed[3]),
-                        )
+                box = _parse_box_json(row["box_json"])
                 time_range: tuple[float, float] | None = None
                 if row["start_sec"] is not None and row["end_sec"] is not None:
                     time_range = (float(row["start_sec"]), float(row["end_sec"]))
@@ -3290,17 +3366,7 @@ class MediaIndexStore:
             return None
         out: list[UnitVectorRow] = []
         for row in rows:
-            raw_box = row["box_json"]
-            box: tuple[float, float, float, float] | None = None
-            if raw_box:
-                parsed = json.loads(raw_box)
-                if isinstance(parsed, list) and len(parsed) == 4:
-                    box = (
-                        float(parsed[0]),
-                        float(parsed[1]),
-                        float(parsed[2]),
-                        float(parsed[3]),
-                    )
+            box = _parse_box_json(row["box_json"])
             vec_blob = row["vector_blob"]
             vec = np.frombuffer(vec_blob, dtype=np.float32).copy() if vec_blob is not None else None
             mv_blob = (

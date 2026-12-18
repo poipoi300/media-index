@@ -198,6 +198,21 @@ def _gated_axis_scores(
     return scores, errors
 
 
+def _hit_order(hit: SearchHit) -> tuple[float, str, int, float]:
+    """Search hits rank by score, then path, page and start time."""
+    return (
+        -hit.score,
+        hit.path,
+        hit.page if hit.page is not None else -1,
+        hit.time_range[0] if hit.time_range is not None else -1.0,
+    )
+
+
+def _unit_snippet(text: str) -> str | None:
+    """A semantic unit hit's snippet: the start of its unit's text, if it has any."""
+    return text[:220].strip() if text else None
+
+
 def _decode_rgb(raw: bytes) -> Image.Image | None:
     """Decode image bytes for multi-vector encoding; ``None`` if PIL cannot read them.
 
@@ -5802,12 +5817,13 @@ class MediaIndexer:
         """
         use_pool = pool or self.default_pool
         layout_id = self.backend.layout_space_id(use_pool)
-        rows = self.store.load_vectors(layout_space_id=layout_id, roots=roots)
         if self._maxsim_text_axes():
+            # Neither a file's vector blob nor a unit's text is read (#92): the paths come in
+            # order from their stamps, which go unused.
             units_by_path: dict[str, list[tuple[str, MultiVectorRecord]]] = {
-                row.path: [] for row in rows
+                path: [] for path in self.store.layout_stamps([layout_id], None, roots)
             }
-            for unit in self.store.load_unit_vectors(layout_space_id=layout_id, roots=roots):
+            for unit in self.store.load_unit_scoring_rows(layout_space_id=layout_id, roots=roots):
                 units = units_by_path.get(unit.path)
                 if units is not None and unit.multi_vector_blob is not None:
                     units.append(
@@ -5819,6 +5835,7 @@ class MediaIndexer:
             return await self._maxsim_axis_reply(
                 units_by_path, {}, texts, pool=use_pool, device=device
             )
+        rows = self.store.load_vectors(layout_space_id=layout_id, roots=roots)
         vec_map = {row.path: row.vector for row in rows}
         async with self.gpu.inference_slot(device) as chosen:
             mode, scores = await _run_in_thread_shielded(
@@ -5941,7 +5958,7 @@ class MediaIndexer:
             ranked_fts.sort(key=lambda hit: (-hit.score, hit.path))
             return {"mode": mode, "hits": [hit.to_dict() for hit in ranked_fts[:max_hits]]}
 
-        unit_rows = self.store.load_unit_vectors(
+        unit_rows = self.store.load_unit_scoring_rows(
             layout_space_id=layout_id, roots=roots, kinds=kinds
         )
         file_rows = self.store.load_vectors(layout_space_id=layout_id, roots=roots, kinds=kinds)
@@ -6014,7 +6031,9 @@ class MediaIndexer:
                 cos = float(np.dot(frow.vector, q_vec))
                 sem_file_scores[frow.path] = max(0.0, min(1.0, (cos + 1.0) * 0.5))
 
-        ranked: list[SearchHit] = []
+        # Each hit with the unit id of a purely semantic unit hit, whose snippet is read only
+        # if it is returned (#92).
+        ranked: list[tuple[SearchHit, str | None]] = []
         seen_unit_ids: set[str] = set()
         exact_paths: set[str] = set()
 
@@ -6028,14 +6047,17 @@ class MediaIndexer:
                     exact_paths.add(fts.path)
             fused = 1.0 if fts.score >= 0.999 else min(0.99, 0.65 * fts.score + 0.35 * sem)
             ranked.append(
-                SearchHit(
-                    path=fts.path,
-                    kind=fts.kind,
-                    score=fused,
-                    page=fts.page,
-                    box=fts.box,
-                    time_range=fts.time_range,
-                    snippet=fts.snippet,
+                (
+                    SearchHit(
+                        path=fts.path,
+                        kind=fts.kind,
+                        score=fused,
+                        page=fts.page,
+                        box=fts.box,
+                        time_range=fts.time_range,
+                        snippet=fts.snippet,
+                    ),
+                    None,
                 )
             )
 
@@ -6051,16 +6073,17 @@ class MediaIndexer:
                 if urow.start_sec is not None and urow.end_sec is not None
                 else None
             )
-            excerpt = urow.text[:220].strip() if urow.text else None
             ranked.append(
-                SearchHit(
-                    path=urow.path,
-                    kind=urow.kind,
-                    score=0.85 * sem if mode == "hybrid" else sem,
-                    page=urow.page,
-                    box=urow.box,
-                    time_range=tr,
-                    snippet=excerpt,
+                (
+                    SearchHit(
+                        path=urow.path,
+                        kind=urow.kind,
+                        score=0.85 * sem if mode == "hybrid" else sem,
+                        page=urow.page,
+                        box=urow.box,
+                        time_range=tr,
+                    ),
+                    uid,
                 )
             )
 
@@ -6071,23 +6094,28 @@ class MediaIndexer:
             if path in file_paths_with_units or path in fts_paths:
                 continue
             ranked.append(
-                SearchHit(
-                    path=path,
-                    kind=kind_by_path.get(path, "image"),
-                    score=0.85 * sem if mode == "hybrid" else sem,
-                    snippet=None,
+                (
+                    SearchHit(
+                        path=path,
+                        kind=kind_by_path.get(path, "image"),
+                        score=0.85 * sem if mode == "hybrid" else sem,
+                        snippet=None,
+                    ),
+                    None,
                 )
             )
 
-        ranked.sort(
-            key=lambda hit: (
-                -hit.score,
-                hit.path,
-                hit.page if hit.page is not None else -1,
-                hit.time_range[0] if hit.time_range is not None else -1.0,
-            )
-        )
-        return {"mode": mode, "hits": [hit.to_dict() for hit in ranked[:max_hits]]}
+        ranked.sort(key=lambda item: _hit_order(item[0]))
+        top = ranked[:max_hits]
+        # The snippet is read after the query is encoded, which may wait behind indexing: a unit
+        # deleted meanwhile keeps its hit without a snippet, and one re-extracted shows its
+        # new text until the next search.
+        texts = self.store.unit_texts([uid for _, uid in top if uid is not None])
+        hits = [
+            hit if uid is None else replace(hit, snippet=_unit_snippet(texts.get(uid, "")))
+            for hit, uid in top
+        ]
+        return {"mode": mode, "hits": [hit.to_dict() for hit in hits]}
 
     async def status(self) -> dict[str, Any]:
         """Return combined indexing, GPU lease, and backend status."""

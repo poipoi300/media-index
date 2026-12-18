@@ -3,9 +3,11 @@ MUVERA FDE, same-length bucketing, right-padding verification, hybrid backend, a
 
 from __future__ import annotations
 
+import contextlib
 import json
+import sqlite3
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -1024,3 +1026,90 @@ def test_hybrid_backend_batches_segments_when_its_retrieval_backend_can() -> Non
         retrieval_backend=MultiVectorStubBackend(dim=64), layout_backend=layout
     )
     assert plain.encode_video_segments_multi_vector(segments) == [None, None]
+
+
+def _record_column_reads(store: MediaIndexStore) -> set[tuple[str, str]]:
+    """Collect the (table, column) pairs the store's statements read from now on. The
+    authorizer runs as a statement is prepared, so this sees each new statement once."""
+    reads: set[tuple[str, str]] = set()
+
+    def authorize(action: int, table: str | None, column: str | None, *_: str | None) -> int:
+        if action == sqlite3.SQLITE_READ and table:
+            reads.add((table, column or ""))
+        return sqlite3.SQLITE_OK
+
+    store._conn.set_authorizer(authorize)
+    return reads
+
+
+@pytest.mark.asyncio
+async def test_maxsim_score_texts_reads_no_unit_text_or_file_vector(tmp_path: Path) -> None:
+    """#92: a whole-index text axis reads each unit's multi-vector and the indexed paths, not
+    the units' text or the files' vector blobs, which it never uses."""
+    root = tmp_path / "media"
+    _colour_images(root, ["red", "blue"])
+    stub = _MaxSimAxisStub()
+    store, indexer = _maxsim_indexer(tmp_path, stub)
+    try:
+        assert (await indexer.index_folders([str(root)]))["indexed"] == 2
+        reads = _record_column_reads(store)
+        res = await indexer.score_texts(roots=[str(root)], texts=["red"])
+        assert list(res["scores"]) == [str(root / "blue.png"), str(root / "red.png")]  # in order
+        assert ("unit_vectors", "multi_vector_blob") in reads  # the recorder is wired
+        unused = {("units", c) for c in ("text", "transcript", "caption", "features_json")}
+        assert not reads & (unused | {("file_vectors", "vector_blob")})
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_search_reads_unit_text_only_for_the_hits_it_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#92: ``search`` ranks units without reading their text, then reads the snippets of the
+    hits it returns. A unit deleted between the two keeps its hit, without a snippet."""
+    root = tmp_path / "media"
+    _colour_images(root, ["red", "blue", "green"])
+    stub = _MaxSimAxisStub()
+    store, indexer = _maxsim_indexer(tmp_path, stub)
+    try:
+        assert (await indexer.index_folders([str(root)]))["indexed"] == 3
+        red, blue = str(root / "red.png"), str(root / "blue.png")
+        with store._conn:
+            store._conn.execute(
+                "UPDATE units SET text = ? WHERE path = ?", ("  red " + "r" * 300, red)
+            )
+            store._conn.execute("UPDATE units SET text = 'blue' WHERE path = ?", (blue,))
+        reads = _record_column_reads(store)
+        unit_texts = store.unit_texts
+        asked: list[list[str]] = []
+        read_before_snippets: list[set[tuple[str, str]]] = []
+
+        def texts_of_returned_hits(unit_ids: Iterable[str]) -> dict[str, str]:
+            asked.append(list(unit_ids))
+            read_before_snippets.append(set(reads))
+            return unit_texts(asked[-1])
+
+        monkeypatch.setattr(store, "unit_texts", texts_of_returned_hits)
+        top = (await indexer.search(query="red", mode="semantic", limit=1))["hits"]
+        assert [hit["path"] for hit in top] == [red]
+        assert top[0]["snippet"] == ("  red " + "r" * 300)[:220].strip()
+        assert [len(ids) for ids in asked] == [1]
+        assert ("units", "text") not in read_before_snippets[0]
+        assert ("unit_vectors", "multi_vector_blob") in reads  # the recorder is wired
+
+        encode_texts = stub.encode_texts
+
+        def encode_while_blue_is_dropped(*args: object, **kwargs: object) -> object:
+            with contextlib.closing(sqlite3.connect(tmp_path / "index.db")) as other, other:
+                other.execute("DELETE FROM units WHERE path = ?", (blue,))
+            return encode_texts(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(stub, "encode_texts", encode_while_blue_is_dropped)
+        hits = (await indexer.search(query="red", mode="semantic"))["hits"]
+        by_path = {hit["path"]: hit for hit in hits}
+        assert set(by_path) == {red, blue, str(root / "green.png")}
+        assert by_path[blue]["snippet"] is None
+        assert by_path[red]["snippet"] == top[0]["snippet"]
+    finally:
+        store.close()
