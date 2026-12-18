@@ -1327,6 +1327,37 @@ the model lock is now the largest serial stage beside the forward pass (`media-i
 average (57-134 on 32 cores) and the limiter are in
 [`results/omnievie_ward_overlap_v1.md`](results/omnievie_ward_overlap_v1.md).
 
+## `media-index#66` OmniEVIE-4B Image-Token Cap, 1,024 vs 4,096 (pre-registered 2026-12-17)
+
+[`omnievie_token_cap.py`](omnievie_token_cap.py) compares `OmniEVIE4BBackend(max_image_tokens=...)` at 1,024 tokens (the checkpoint's own processor cap) and 4,096 (the `omnievie 1.0.0` override and current default). The cap only touches still images. Its docstring lists every step's command. Private paths, folder names, axis texts and pictures stay in `--out`; `report` publishes aggregates only.
+
+**Protocol.** It was fixed before any 1,024 result existed, then revised once after a two-seat review, still before any result.
+- **P1:** ViDoRe V3 computer-science and HR page nDCG@10.
+  - Covers all 533 English queries with a relevant page, ranked within the 2,470 pages by OmniEVIE's gated MaxSim.
+  - All pages are re-encoded at both caps through `run_bakeoff.py` (`omnievie-4b` and `omnievie-4b-tok1024`).
+  - Paired bootstrap over queries. Margin 0.02.
+- **P2:** creator-folder precision@10 of `mu_avg` neighbours on the private Netpad catalog (8,665 images).
+  - Bootstrap clustered by leaf directory. Margin 0.01.
+- **Cost:** end-to-end encode time on pre-decoded images.
+  - Covers processor resize, forward, Ward ST-HAC and packing.
+  - 6 ABBA passes per side on 64 catalog images and 24 pages.
+  - Mann–Whitney permutation test at α = 0.05; smallest effect 20%.
+- **Decision rule:**
+  - switch to 1,024 if it is non-inferior on both primaries and clearly cheaper, or if a primary favours it and it is non-inferior;
+  - keep 4,096 if a primary favours 4,096 and 4,096 is non-inferior;
+  - otherwise post the options on the issue and keep the default.
+
+  A primary favours a cap when its CI excludes 0 in that cap's direction.
+- **A gap in the rule:** the pre-registered text did not cover a switch branch and a keep branch both holding, which is what happened. It was settled after the results, as "no single winner": post the options. That follows the coordinating instruction to change the default only when the evidence is one-sided. `report` applies the rule mechanically (`decide`).
+- **Descriptive only:** neighbour change against a rerun noise floor; MaxSim neighbours; overlap with Qwen3-VL; blind-judged top-20 picks on 10 text axes; the 100-query `public-bakeoff-v1` mixed corpus. Page-box localization (`#11`) is excluded.
+
+**Result:** [`results/omnievie_token_cap_v1.md`](results/omnievie_token_cap_v1.md). Neither cap wins outright.
+- 1,024 encodes high-resolution photos 3.8× faster and pages 5.5× faster.
+- It ties on catalog neighbours and text axes.
+- It is 0.010 nDCG@10 worse on pages: measurable, but inside the 0.02 margin.
+
+Two branches of the rule hold, so the default stays at 4,096 until the user chooses on `#66`.
+
 ## Extending for `media-index#2` (Full 4-Modality Bakeoff)
 
 `#2` plugs multi-vector and 4-modality encoders (`tencent/OmniEVIE-4B` in 64D
