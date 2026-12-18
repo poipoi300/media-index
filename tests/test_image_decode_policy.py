@@ -566,6 +566,14 @@ CUT_OFF_IN_FIRST_BAND: dict[str, Callable[[], bytes]] = {
     "8_scan_bytes_zero_hole_standard_tables_left_out": lambda: _without_huffman_tables(
         _picture_ending_after_scan_bytes(8, zero_hole=True)()
     ),
+    # The zeros decode as the DC coefficients of the progressive first scan's every MCU; libjpeg
+    # skips the rest up to the tail's next marker, which ends the last scan's data.
+    "progressive_8_scan_bytes_zero_hole": _picture_ending_after_scan_bytes(
+        8, progressive=True, zero_hole=True
+    ),
+    "progressive_200_scan_bytes_444_zero_hole": _picture_ending_after_scan_bytes(
+        200, progressive=True, subsampling=0, zero_hole=True
+    ),
 }
 #: The picture whose data stops past its first band: the rows it holds are worth embedding.
 ENDING_PAST_FIRST_BAND: dict[str, Callable[[], bytes]] = {
@@ -604,6 +612,11 @@ WITH_ZERO_HOLE: dict[str, tuple[Callable[[], bytes], Callable[[], bytes]]] = {
         _picture_ending_after_rows(48, restart_intervals=False, end_marker=False),
         _picture_ending_after_rows(48, restart_intervals=False, zero_hole=True),
     ),
+    # Of the 2795 bytes of the progressive picture's first scan, which codes its DC coefficients.
+    "progressive_2000_scan_bytes": (
+        _picture_ending_after_scan_bytes(2000, progressive=True, end_marker=False),
+        _picture_ending_after_scan_bytes(2000, progressive=True, zero_hole=True),
+    ),
 }
 #: Intact JPEGs whose scan data holds long runs of zero bytes: optimized tables code a uniform
 #: area with their first codes, all zero bits.
@@ -629,6 +642,13 @@ WITH_LONG_ZERO_RUNS: dict[str, Callable[[], bytes]] = {
     "large_white_optimized_tables_with_restarts_and_repeated_id": lambda: _with_cr_named_as_luma(
         _optimized_jpeg(np.full((2048, 2048, 3), 255, np.uint8), restart_marker_blocks=1000)
     ),
+    # A progressive first scan codes each block's DC coefficient alone: one zero bit when white.
+    "large_white_progressive": lambda: _optimized_jpeg(
+        np.full((2048, 2048, 3), 255, np.uint8), progressive=True
+    ),
+    "large_white_grey_progressive": lambda: _optimized_jpeg(
+        np.full((2048, 2048), 255, np.uint8), progressive=True
+    ),
 }
 
 
@@ -652,7 +672,9 @@ def _with_cr_named_as_luma(raw: bytes) -> bytes:
     )
 
 
-def _optimized_jpeg(pixels: np.ndarray, *, restart_marker_blocks: int = 0) -> bytes:
+def _optimized_jpeg(
+    pixels: np.ndarray, *, restart_marker_blocks: int = 0, progressive: bool = False
+) -> bytes:
     """JPEG bytes with Huffman tables optimized for ``pixels``."""
     buf = io.BytesIO()
     Image.fromarray(pixels).save(
@@ -661,6 +683,7 @@ def _optimized_jpeg(pixels: np.ndarray, *, restart_marker_blocks: int = 0) -> by
         quality=95,
         optimize=True,
         restart_marker_blocks=restart_marker_blocks,
+        progressive=progressive,
     )
     return buf.getvalue()
 
@@ -934,8 +957,9 @@ def test_blocks_decoded_from_zero_bits(
     [
         _picture_ending_after_scan_bytes(8, zero_hole=True),
         _picture_ending_after_scan_bytes(8, subsampling=0, restart_marker_rows=1, zero_hole=True),
+        _picture_ending_after_scan_bytes(8, progressive=True, zero_hole=True),
     ],
-    ids=["4:2:0", "4:4:4_with_restarts"],
+    ids=["4:2:0", "4:4:4_with_restarts", "progressive"],
 )
 def test_zero_hole_search_reads_any_header_without_raising(make: Callable[[], bytes]) -> None:
     raw = make()
@@ -951,6 +975,23 @@ def test_zero_hole_search_skips_a_scan_whose_table_is_redefined_empty() -> None:
     sos = raw.index(b"\xff\xda")
     empty = b"\xff\xc4\x00\x13\x10" + bytes(16)
     assert imaging._zero_coded_scan(raw[:sos] + empty + raw[sos:]) is None
+
+
+@pytest.mark.parametrize(
+    ("spectral_start", "spectral_end", "refinement"),
+    [(1, 63, 0), (0, 5, 0), (0, 0, 1)],
+    ids=["ac_first_scan", "dc_with_ac_coefficients", "dc_refinement"],
+)
+def test_zero_hole_search_reads_only_a_progressive_dc_first_scan(
+    spectral_start: int, spectral_end: int, refinement: int
+) -> None:
+    raw = _picture_ending_after_scan_bytes(8, progressive=True, zero_hole=True)()
+    assert imaging._zero_hole(raw) is not None
+    # The first scan header's Ss, Se and Ah, which end it with Al.
+    at = _scan_data_start(raw) - 3
+    point_transform = raw[at + 2] & 15
+    header_end = bytes((spectral_start, spectral_end, refinement << 4 | point_transform))
+    assert imaging._zero_hole(raw[:at] + header_end + raw[at + 3 :]) is None
 
 
 def test_zero_hole_search_stays_within_the_scan_data_for_any_declared_size() -> None:

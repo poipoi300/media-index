@@ -51,8 +51,12 @@ _RESTART_MARKERS = range(0xD0, 0xD8)
 _FIRST_RESYNC_STOP = 0xC0
 #: Start-of-frame markers: every 0xCn but DHT (C4), JPG (C8) and DAC (CC).
 _FRAME_MARKERS = frozenset(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
-#: Frame markers of the sequential Huffman-coded JPEGs whose zero holes ``_zero_hole`` finds.
-_HUFFMAN_SEQUENTIAL_FRAMES = frozenset({0xC0, 0xC1})
+#: Frame marker of a progressive Huffman-coded JPEG.
+_PROGRESSIVE_HUFFMAN_FRAME = 0xC2
+#: Frame markers of the Huffman-coded JPEGs whose zero holes ``_zero_hole`` finds: sequential
+#: ones, and progressive ones whose first scan codes DC coefficients alone, as encoders' default
+#: scan scripts make it.
+_ZERO_HOLE_FRAMES = frozenset({0xC0, 0xC1, _PROGRESSIVE_HUFFMAN_FRAME})
 #: Most components a scan codes, and of a frame's components the most a scan can name.
 _MAX_COMPONENTS_IN_SCAN = 4
 #: Fewest zero bytes in a row read as a hole in scan data: holes left by downloads span whole
@@ -63,6 +67,9 @@ _MIN_ZERO_HOLE = 1024
 _ZERO_RUN_SLACK_BITS = 64
 #: How much longer than coded data can hold a zero run must be to be read as a hole.
 _ZERO_RUN_MARGIN = 1.25
+#: The AC code of a block in a progressive DC scan: an end of block of no bits, as such a scan
+#: codes no AC coefficients, whatever AC table its header names.
+_DC_SCAN_AC_CODE = (0, 0x00)
 #: First codes, as ``_first_codes`` gives them, of the standard tables libjpeg decodes with
 #: when a file defines none, as Motion-JPEG frames do: DC and AC, luminance and chrominance.
 _STANDARD_FIRST_CODES: dict[int, tuple[int, int] | None] = {
@@ -195,8 +202,9 @@ def _zero_hole(raw: bytes) -> int | None:
     restart interval, as restart markers are not zero. Other tables give it detail, such as
     libjpeg's standard tables, which make all 63 AC coefficients of its luminance blocks -1.
     A run longer than those MCUs, by ``_ZERO_RUN_MARGIN``, and than ``_MIN_ZERO_HOLE``, is a
-    hole. Only a sequential Huffman-coded JPEG is read. None when it has no hole, or its header
-    is inconsistent.
+    hole. Only a sequential Huffman-coded JPEG is read, or a progressive one whose first scan
+    codes DC coefficients alone, whose MCUs are always uniform. None when it has no hole, or
+    its header is inconsistent.
 
     Limits:
     - That coded data holds less than one detailed MCU of zero bytes in a row is measured, not
@@ -207,8 +215,13 @@ def _zero_hole(raw: bytes) -> int | None:
     - A hole is missed when it is shorter than the zero bytes coded data could hold: with
       uniform MCUs, that grows with the picture, to megabytes in the largest.
     - Zero bytes of the file's own read as a hole would cut it there: one whose hole starts past
-      its first band of rows is embedded as the rows before it, without an error.
-    - A hole in a progressive or multi-scan file's later scans is not looked for.
+      its first band of rows is embedded as the rows before it, without an error. In a
+      progressive file, those rows have only the first scan's DC coefficients, and zero bytes
+      between that scan and the next one's header leave the picture at that quality.
+    - A hole is not looked for in a progressive or multi-scan file's later scans, in a
+      progressive file whose first scan codes AC coefficients, or in an arithmetic-coded file.
+      In a progressive file's later scans, the earlier ones hold every row, so the file is
+      embedded either way; the zero bytes and the tail after them only change its pixels.
     """
     # Most files hold no run this long anywhere; the walk of their markers is skipped.
     if raw.find(bytes(_MIN_ZERO_HOLE)) < 0:
@@ -245,7 +258,7 @@ class _ZeroCodedBlock(NamedTuple):
 
 
 class _ZeroCodedScan(NamedTuple):
-    """A sequential Huffman-coded scan's data, and how it decodes zero bits."""
+    """A Huffman-coded first scan's data, and how it decodes zero bits."""
 
     #: Offset of the scan's first byte of entropy-coded data.
     data_start: int
@@ -255,10 +268,12 @@ class _ZeroCodedScan(NamedTuple):
 
 
 def _zero_coded_scan(raw: bytes) -> _ZeroCodedScan | None:
-    """A sequential Huffman-coded JPEG's first scan, read with the tables in effect at it.
+    """A Huffman-coded JPEG's first scan, read with the tables in effect at it.
 
     Reads the markers as ``_markers`` walks them. None when the frame is of another kind, or no
-    scan, or no frame or table it uses, comes before the walk ends.
+    scan, or no frame or table it uses, comes before the walk ends. libjpeg's standard tables
+    stand for those a file does not define, as libjpeg decodes a sequential file; it refuses a
+    progressive file without them either way.
     """
     first_codes = dict(_STANDARD_FIRST_CODES)
     restart_interval = 0
@@ -267,7 +282,7 @@ def _zero_coded_scan(raw: bytes) -> _ZeroCodedScan | None:
         if marker.ends_decode or marker.cut:
             return None
         if marker.code in _FRAME_MARKERS and frame is None:
-            if marker.code not in _HUFFMAN_SEQUENTIAL_FRAMES:
+            if marker.code not in _ZERO_HOLE_FRAMES:
                 return None
             frame = raw[marker.start : marker.end]
         elif marker.code == 0xC4:
@@ -295,13 +310,18 @@ def _zero_coded_mcu(
     """The MCU a scan's data decodes from zero bits.
 
     ``frame`` and ``scan`` are the frame and scan headers' segments, from their markers, and
-    ``first_codes`` holds the ``_first_codes`` of the tables in effect. None when a component or
-    table the scan uses is missing, or the frame declares no size or sampling factors libjpeg
-    refuses.
+    ``first_codes`` holds the ``_first_codes`` of the tables in effect. In a progressive frame,
+    only a DC first scan is read. None when a component or table the scan uses is missing, the
+    frame declares no size or sampling factors libjpeg refuses, or a progressive scan codes
+    other coefficients or refines earlier ones.
     """
     if len(frame) < 10 or len(frame) < 10 + 3 * frame[9]:
         return None
-    if len(scan) < 5 or len(scan) < 5 + 2 * scan[4]:
+    if len(scan) < 5 or len(scan) < 8 + 2 * scan[4]:
+        return None
+    progressive = frame[1] == _PROGRESSIVE_HUFFMAN_FRAME
+    spectral_start, spectral_end, successive_approximation = scan[5 + 2 * scan[4] : 8 + 2 * scan[4]]
+    if progressive and (spectral_start, spectral_end, successive_approximation >> 4) != (0, 0, 0):
         return None
     height = int.from_bytes(frame[5:7], "big")
     width = int.from_bytes(frame[7:9], "big")
@@ -318,7 +338,7 @@ def _zero_coded_mcu(
     uniform = True
     for component, selector in zip(components, selectors, strict=True):
         dc = first_codes.get(selector >> 4)
-        ac = first_codes.get(0x10 | selector & 15)
+        ac = _DC_SCAN_AC_CODE if progressive else first_codes.get(0x10 | selector & 15)
         block = None if dc is None or ac is None else _zero_coded_block(dc, ac)
         if block is None:
             return None
@@ -380,7 +400,8 @@ def _zero_coded_block(dc: tuple[int, int], ac: tuple[int, int]) -> _ZeroCodedBlo
     As libjpeg decodes sequential data: the DC code and its category's bits, then AC codes until
     the block's 63 coefficients are passed. A symbol with no size ends the block, but a run of
     15 (ZRL) passes 16 coefficients; any other codes a coefficient of -(2**size - 1) after
-    a run of zeros. None for a DC category past 15, which libjpeg refuses.
+    a run of zeros. A progressive DC scan's block is read with ``_DC_SCAN_AC_CODE``, an end of
+    block of no bits. None for a DC category past 15, which libjpeg refuses.
     """
     (dc_length, category), (ac_length, symbol) = dc, ac
     run, size = divmod(symbol, 16)
