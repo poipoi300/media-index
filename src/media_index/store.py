@@ -2605,7 +2605,13 @@ class MediaIndexStore:
         since_updated_at: float | None = None,
         strict_embedding: bool = False,
     ) -> list[VectorRow]:
-        """Load indexed layout vectors filtered by optional roots, kinds, and update cursor."""
+        """Load indexed layout vectors filtered by optional roots, kinds, and update cursor.
+
+        Rows come in (path, space) order, sorted here rather than in SQL: a sort in SQL copies
+        every selected vector blob into a temporary B-tree (#97), as for
+        :meth:`load_unit_scoring_rows`. Rows then stream from SQLite as they are fetched, which
+        is safe because the store's connection is only used from one thread at a time.
+        """
         clauses, params = self._layout_filters(layout_space_id, paths, roots)
         if strict_embedding:
             clauses.append("v.decode_fallback = 0")
@@ -2623,9 +2629,9 @@ class MediaIndexStore:
             FROM files f
             JOIN file_vectors v ON v.path = f.path
             WHERE {" AND ".join(clauses)}
-            ORDER BY f.path,v.layout_space_id
         """
         rows = self._conn.execute(sql, params).fetchall()
+        rows.sort(key=lambda row: (str(row["path"]), str(row["layout_space_id"])))
         out: list[VectorRow] = []
         for row in rows:
             vec = np.frombuffer(row["vector_blob"], dtype=np.float32).copy()
