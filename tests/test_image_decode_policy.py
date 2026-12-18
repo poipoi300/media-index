@@ -419,6 +419,15 @@ def _stray_segment_after_rows(marker: int, rows: int) -> Callable[[], bytes]:
     return make
 
 
+def _picture_ending_after_rows_then(rows: int, segment: bytes) -> Callable[[], bytes]:
+    """The picture with scan data for its first ``rows`` rows, then a whole ``segment`` and nothing.
+
+    libjpeg stops the scan at the segment's marker and reads the segment; the file ends right
+    after it, so the decode ends there with no end-of-image marker.
+    """
+    return lambda: _picture_ending_after_rows(rows, end_marker=False)() + segment
+
+
 ENDING_IN_FIRST_BAND: dict[str, Callable[[], bytes]] = {
     "32_rows": _picture_ending_after_rows(32),
     "32_rows_444": _picture_ending_after_rows(32, subsampling=0),
@@ -431,6 +440,13 @@ ENDING_IN_FIRST_BAND: dict[str, Callable[[], bytes]] = {
     "progressive_no_scan_data": _picture_ending_after_scan_bytes(0, progressive=True),
     "stray_comment_after_32_rows": _stray_segment_after_rows(0xFE, 32),
     "stray_app_segment_after_32_rows": _stray_segment_after_rows(0xE1, 32),
+    "32_rows_then_whole_comment": _picture_ending_after_rows_then(32, b"\xff\xfe\x00\x02"),
+    # An end-of-image marker appended to these bytes would complete this comment; libjpeg waits
+    # for the rest of it.
+    "32_rows_then_comment_cut_short": _picture_ending_after_rows_then(32, b"\xff\xfe\x00\x04\x41"),
+    "32_rows_then_restart_interval": _picture_ending_after_rows_then(
+        32, b"\xff\xdd\x00\x04\x00\x01"
+    ),
     # A small picture's scan data in a huge frame, decoded at half scale.
     "huge": lambda: _jpeg_declaring(_HUGE_SIZE),
 }
@@ -521,6 +537,7 @@ ENDING_PAST_FIRST_BAND: dict[str, Callable[[], bytes]] = {
     "48_rows_444_cut_off": _picture_ending_after_rows(48, subsampling=0, end_marker=False),
     "stray_comment_after_48_rows": _stray_segment_after_rows(0xFE, 48),
     "stray_huffman_table_after_48_rows": _stray_segment_after_rows(0xC4, 48),
+    "48_rows_then_whole_comment": _picture_ending_after_rows_then(48, b"\xff\xfe\x00\x02"),
     "corrupt_byte_in_first_band": lambda: _corrupt_byte_in_first_band(cut_off=False),
     "corrupt_byte_in_first_band_cut_off": lambda: _corrupt_byte_in_first_band(cut_off=True),
     "360_rows_444_no_restarts_zero_padded": _picture_ending_after_rows(
@@ -624,6 +641,10 @@ FILL_COLOURED: dict[str, Callable[[], bytes]] = {
     "first_band_over_grey": _fill_below_first_band,
     "first_band_over_grey_then_trailing_data": lambda: _fill_below_first_band() + bytes(4096),
     "first_band_over_grey_with_fill_byte": _fill_byte_before_restart,
+    "first_band_over_grey_without_end_marker": lambda: _fill_below_first_band()[:-2],
+    "first_band_over_grey_then_comment_without_end_marker": lambda: (
+        _fill_below_first_band()[:-2] + b"\xff\xfe\x00\x02"
+    ),
 }
 
 

@@ -121,10 +121,11 @@ def open_image_for_embedding(raw: bytes) -> ImageFile.ImageFile:
     it has one scan whose data held no more than that band. A JPEG cut inside a marker segment
     after a scan, such as the tables or header of a progressive file's next scan, is judged on
     the bytes before that segment, which hold all libjpeg can use of it.
-    A JPEG whose scan data stops early but still ends with an end-of-image marker, or with a
-    segment that runs past the end of the file, decodes without an error, libjpeg only warning;
-    it is refused with ``SCAN_DATA_ENDS_EARLY`` when it has one scan whose data held no more
-    than the first band of rows. Damaged files in other formats are refused, as before.
+    A JPEG whose scan data stops early at a marker, after which libjpeg's decode ends at an
+    end-of-image marker, at a segment that runs past the end of the file, or where the file
+    ends, decodes without an error, libjpeg only warning; it is refused with
+    ``SCAN_DATA_ENDS_EARLY`` when it has one scan whose data held no more than the first band
+    of rows. Damaged files in other formats are refused, as before.
 
     A JPEG that ends in zero bytes, or whose scan data holds a hole of them, is judged as cut
     off where they start, as ``_before_zero_fill`` explains.
@@ -587,7 +588,11 @@ class _ScanData(NamedTuple):
 
 
 class _Marker(NamedTuple):
-    """A marker in a JPEG as libjpeg reads it, with its segment and, for a scan, its data."""
+    """A marker in a JPEG as libjpeg reads it, with its segment and, for a scan, its data.
+
+    The end-of-image marker that ends a walk whose bytes run out after a scan is not in them:
+    its ``start`` and ``end`` are both the end of the bytes.
+    """
 
     #: The marker's code, the byte after its ``FF``.
     code: int
@@ -611,8 +616,11 @@ def _markers(raw: bytes) -> Iterator[_Marker]:
     delimits it. The walk ends where libjpeg's decode does, with a marker that ``ends_decode``:
     the first end-of-image marker, a marker after a scan's data that cannot follow a scan, such
     as a stray one inside the data, or one after a scan whose segment the bytes stop inside.
-    Data past it, such as an MPO's further pictures, is never read. The walk ends too after a
-    segment the bytes stop inside before any scan, or a scan whose data no marker ends.
+    Data past it, such as an MPO's further pictures, is never read. When the bytes run out
+    after a scan's data and whole segments, the walk ends with an end-of-image marker at their
+    end: libjpeg has decoded all it can of the scan, and waits for more bytes, or reads the
+    end-of-image marker Pillow appends to a file that ran out. The walk ends too after a segment
+    the bytes stop inside before any scan, or a scan whose data no marker ends.
     """
     scanned = False
     restart_interval = 0
@@ -645,6 +653,8 @@ def _markers(raw: bytes) -> Iterator[_Marker]:
             return
         scanned = True
         pos = data.end
+    if scanned:
+        yield _Marker(_EOI[1], len(raw), len(raw), ends_decode=True)
 
 
 def _scan_data_extent(raw: bytes, start: int, *, resyncs: bool) -> _ScanData | None:
