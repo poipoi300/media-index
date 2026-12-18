@@ -59,6 +59,8 @@ _PROGRESSIVE_HUFFMAN_FRAME = 0xC2
 _ZERO_HOLE_FRAMES = frozenset({0xC0, 0xC1, _PROGRESSIVE_HUFFMAN_FRAME})
 #: Most components a scan codes, and of a frame's components the most a scan can name.
 _MAX_COMPONENTS_IN_SCAN = 4
+#: Start-of-frame markers of arithmetic-coded JPEGs: SOF9 to SOF15, but DAC (CC).
+_ARITHMETIC_FRAME_MARKERS = frozenset(range(0xC9, 0xD0)) - {0xCC}
 #: Fewest zero bytes in a row read as a hole in scan data: holes left by downloads span whole
 #: parts of a file, and shorter runs are left to the decode.
 _MIN_ZERO_HOLE = 1024
@@ -528,19 +530,24 @@ def _scan_data_ends_in_first_band(raw: bytes, img: ImageFile.ImageFile) -> bool:
 
     When a scan's data stops at a marker before its last MCU, libjpeg only warns: it decodes the
     MCU it is in from zero bits, and gives every later block zero coefficients, one colour that
-    is mid-grey in colour and grey JPEGs. So a picture whose last row is one colour is decoded
-    again from a probe: the file with its frame cut to four bands, which keeps that decode small,
-    and with data inserted where its scan's data ends, then an end-of-image marker in place
-    of what followed, which may be the damage that stopped the data. The inserted data is zero
-    bytes, which libjpeg decodes as MCUs of its tables' first codes; in a scan with restart
+    is mid-grey in colour and grey JPEGs. Its arithmetic decoder instead decodes the rest of the
+    scan from zero bytes: a pattern of many colours, which each restart interval repeats. So a
+    picture whose last row is one colour, or that is arithmetic-coded, is decoded again from a
+    probe: the file with its frame cut to four bands, which keeps that decode small, and with
+    data inserted where its scan's data ends, before any fill bytes if arithmetic-coded, then an
+    end-of-image marker in place of what followed, which may be the damage that stopped the
+    data. The inserted data is zero bytes, which libjpeg decodes as MCUs of its Huffman tables'
+    first codes, or as its arithmetic decoder's own zero bytes; in a scan with restart
     intervals, it is followed by the next restart marker and the scan's first interval, which
-    libjpeg decodes as the picture's first MCUs. When the data ends with a restart marker, the
-    first interval alone is inserted.
+    libjpeg decodes as the picture's first MCUs. When Huffman-coded data ends with a restart
+    marker, the first interval alone is inserted.
 
-    A scan that reached its last MCU never reads the inserted data, so the probe's rows match the
-    picture's. One that stopped early decodes it as further MCUs, which change the picture from
-    the row where its data stopped, or the row above, which chroma upsampling blends. The data
-    ends in the first band when the probe changes any of its rows or the row below it.
+    A scan that reached its last MCU decodes no MCU from the inserted data, so the probe's rows
+    match the picture's: an arithmetic-coded one may read its zero bytes, which its decoder
+    supplies anyway. One that stopped early decodes the inserted data as further MCUs, which
+    change the picture from the row where its data stopped, or the row above, which chroma
+    upsampling blends. The data ends in the first band when the probe changes any of its rows or
+    the row below it.
 
     Limits:
     - A JPEG with more than one scan is not judged: every scan covers all of the picture's rows,
@@ -553,17 +560,34 @@ def _scan_data_ends_in_first_band(raw: bytes, img: ImageFile.ImageFile) -> bool:
       them, is refused.
     - Without restart intervals, the probe's zero bytes decode as the fill when the last block
       the picture holds is exactly mid-grey and its tables' first codes mean "no change".
+    - An arithmetic-coded scan is refused only when the probe's replay of its first restart
+      interval changes rows: its zero bytes decode as the decoder's own, and fill the interval
+      the data stops in, or that a restart marker ending the data starts, which may code no
+      byte. So one without restart intervals, or whose data stops in, or at the start of, an
+      interval that reaches past the row below the first band, or whose data or first interval
+      codes no byte, is kept. Its bytes cannot tell such a cut from whole data: libjpeg's
+      encoder leaves out the zero bytes that end a scan's data, which its decoder supplies, so
+      whole data can end early too, before MCUs that code as zero bits.
     """
     if img.format not in _TOLERATED_FORMATS:
         return False
     width, height = img.size
-    if img.crop((0, height - 1, width, height)).getcolors(1) is None:
+    arithmetic = _arithmetic_coded(raw)
+    if img.crop((0, height - 1, width, height)).getcolors(1) is None and not arithmetic:
         return False
     scan = _find_only_scan(raw)
     if scan is None:
         return False
-    if scan.data_start == scan.data_end:
-        return True  # A scan codes each of its blocks in one bit at least.
+    data_end = scan.data_end
+    if arithmetic:
+        # libjpeg skips fill bytes before the marker that ends the data. Followed by inserted
+        # data, the first would be a data byte, which changes the MCUs that its arithmetic
+        # decoder finishes from the bytes after the data, the zero bytes its encoder left out.
+        data_end = len(raw[:data_end].rstrip(b"\xff"))
+    if data_end <= scan.data_start:
+        # A Huffman-coded scan codes each of its blocks in one bit at least. Without its final
+        # zero bytes, an arithmetic-coded one can code none, as for one mid-grey block.
+        return not arithmetic
     stored_height = int.from_bytes(raw[scan.frame + 5 : scan.frame + 7], "big")
     scale = -(-stored_height // height)
     probe_height = min(stored_height, 4 * _FILL_PERIOD * scale)
@@ -571,12 +595,14 @@ def _scan_data_ends_in_first_band(raw: bytes, img: ImageFile.ImageFile) -> bool:
     if scan.first_interval_end is not None:
         replay = raw[scan.data_start : scan.first_interval_end]
         if (
-            scan.data_end - scan.data_start >= 2
-            and raw[scan.data_end - 2] == 0xFF
-            and raw[scan.data_end - 1] in _RESTART_MARKERS
+            not arithmetic
+            and data_end - scan.data_start >= 2
+            and raw[data_end - 2] == 0xFF
+            and raw[data_end - 1] in _RESTART_MARKERS
         ):
             # libjpeg has read the restart marker the data ends with: the replay is the next
-            # interval, which zero bytes would otherwise fill with the tables' first codes.
+            # interval, which zero bytes would otherwise fill with the tables' first codes. An
+            # arithmetic-coded interval may code no byte, so its zero bytes come first.
             inserted = replay
         else:
             inserted += bytes((0xFF, _RESTART_MARKERS[scan.next_restart])) + replay
@@ -584,20 +610,30 @@ def _scan_data_ends_in_first_band(raw: bytes, img: ImageFile.ImageFile) -> bool:
         (
             raw[: scan.frame + 5],
             probe_height.to_bytes(2, "big"),
-            raw[scan.frame + 7 : scan.data_end],
+            raw[scan.frame + 7 : data_end],
             inserted,
             _EOI,
         )
     )
     top = (0, 0, width, _FILL_PERIOD + 1)
     try:
-        with Image.open(io.BytesIO(probe), formats=("JPEG",)) as probe_img:
+        with _fed_whole(Image.open(io.BytesIO(probe), formats=("JPEG",)), probe) as probe_img:
             if scale > 1:
                 probe_img.draft(None, (probe_img.width // scale, probe_img.height // scale))
             return probe_img.crop(top).tobytes() != img.crop(top).tobytes()
     except OSError:
         # The probe is not the user's file, which decoded: its failure says nothing of the data.
         return False
+
+
+def _arithmetic_coded(raw: bytes) -> bool:
+    """Whether a JPEG's frame header, read as ``_markers`` walks to it, is arithmetic-coded."""
+    for marker in _markers(raw):
+        if marker.ends_decode:
+            return False
+        if marker.code in _FRAME_MARKERS:
+            return marker.code in _ARITHMETIC_FRAME_MARKERS
+    return False
 
 
 def _find_only_scan(raw: bytes) -> _Scan | None:

@@ -310,6 +310,71 @@ _ARITHMETIC_GRADIENT = bytes.fromhex(
 )
 
 
+#: One mid-grey 8x8 block as a sequential arithmetic-coded JPEG, from ``jpegtran -arithmetic``:
+#: its scan codes no byte, as libjpeg's encoder leaves out the zero bytes that end its data.
+_ARITHMETIC_GREY_BLOCK = bytes.fromhex(
+    "ffd8ffe000104a46494600010100000100010000ffdb00430002010101010102010101020202020204030202"
+    "02020504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a"
+    "0affc9000b080008000801011100ffcc000600101005ffda0008010100003f00ffd9"
+)
+#: A 16x16 grey JPEG whose last block is mid-grey, sequential and arithmetic-coded with a restart
+#: interval per block, from ``jpegtran -arithmetic -restart 1B``: its data ends with the restart
+#: marker before that block, whose interval codes no byte.
+_ARITHMETIC_EMPTY_LAST_INTERVAL = bytes.fromhex(
+    "ffd8ffe000104a46494600010100000100010000ffdb00430002010101010102010101020202020204030202"
+    "02020504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a"
+    "0affc9000b080010001001011100ffcc000600101005ffdd00040001ffda0008010100003f00ff00de1acaf3"
+    "2d4c10ceb1ebd055ffd0d2cb036b6cdf0862b508c8fa8ff12ad1273924d3511ff3f43e8b9f7b4e669ea6f77a"
+    "22411708b8418b052ec3127ac2976a9734973f9823cc01dc48cf97ffd1d2a4908d896a6086758f5e82a8ffd2"
+    "ffd9"
+)
+#: The gradient as a sequential arithmetic-coded JPEG with a restart interval per MCU row of 16
+#: pixel rows, from ``jpegtran -arithmetic -restart 1``.
+_ARITHMETIC_GRADIENT_WITH_RESTARTS = bytes.fromhex(
+    "ffd8ffe000104a46494600010100000100010000ffdb00430002010101010102010101020202020204030202"
+    "02020504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a"
+    "0affdb004301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+    "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc900110800600040030122000211010311"
+    "01ffcc000a0010100501101105ffdd00040004ffda000c03010002110311003f00ff00f340affdd69bbf4594"
+    "aa15ed9f21b09f44cd6de9acb74fb9c66de35b5a835d02ed67047733a7b96870ae77a2fa5235adc402f79281"
+    "70cd07fc1ed38b9ab6f1d59bdb1c10f412a97057606a8f42e887030a2681801e08399f80ffd0ff00f3d132df"
+    "b21ed26f84da5d841bc457594a41c400d6d933f0a631e64a9b78d6dd995fa6426dae77a7b61dc815f6c31bd2"
+    "73417178042c06c9d74893fc83907d5e93ca90ae2487087eee23ede4afc07d769136713323bf3163acc0ffd1"
+    "ff00ed2dc19ee43da51cd8ed4a23bc42a98ea91bbec36840c4c9aa618958d74dbc6b6e2a4d7b805eceb4dfcf"
+    "055344fda92086d6f01ba031ddf3870f16a7d68972522b720824dbb2b3f09326b7923a3443de6dd81eeee449"
+    "ac28b0ffd2ff00e56aea5b90f4fce1288ef00983e3e179cd97cef267922828e8c8c6de35b713bbbe73633088"
+    "ad80caf574c45b12b021bbe23af36b72ca625f8b4baa5eae15f7c091e39660107a96865b3f8f3f182202f654"
+    "52277d6997dfc8ffd3ff00db2f61f75a769bfc73b52953b3a55edc1ab123223a996c17fcc83fd1ecf26de35b"
+    "713cb571ded5901ad5b651b543d922e7682815fdb21d7f238e30a35af117e45bd0cd02e0fa80f3401de157d5"
+    "7a568a2d49e93e9d6bf32e49fcffd4ff008dc9fbad377e607f74b728a5a1412fb5bfed257752ef980b50d2b0"
+    "36f1adb22baa0b9ac981b782452889c0f740b29711d7f67c6eca7ccf5abe06bef3f3526f81739f40b0faa1bb"
+    "783156ee5039933a43265417743fffd9"
+)
+
+
+def _arithmetic_gradient_ending_after_rows(
+    rows: int, *, into_restart: int = 0
+) -> Callable[[], bytes]:
+    """The sequential arithmetic-coded gradient with data for its first ``rows`` rows, then EOI.
+
+    The cut falls ``into_restart`` bytes into the restart marker after those rows: before it
+    (0), after its ``FF`` (1), which libjpeg skips as a fill byte, or after it (2). libjpeg's
+    arithmetic decoder decodes the rest from zero bytes, each interval from its initial
+    statistics: a pattern of many colours, which repeats every interval.
+    """
+    mcu_height = 16
+    assert rows % mcu_height == 0
+
+    def make() -> bytes:
+        raw = _ARITHMETIC_GRADIENT_WITH_RESTARTS
+        start = _scan_data_start(raw)
+        restarts = [start + m.start() for m in re.finditer(rb"\xff[\xd0-\xd7]", raw[start:])]
+        cut = restarts[rows // mcu_height - 1] + into_restart
+        return raw[:cut] + b"\xff\xd9"
+
+    return make
+
+
 def _arithmetic_gradient_cut_in_its_second_conditioning_table() -> bytes:
     """The arithmetic-coded gradient cut inside the DAC segment before its second scan.
 
@@ -466,6 +531,25 @@ def _picture_ending_after_rows_then(rows: int, segment: bytes) -> Callable[[], b
     return lambda: _picture_ending_after_rows(rows, end_marker=False)() + segment
 
 
+def _grey_cut_after_its_first_data_ff() -> bytes:
+    """A mid-grey 128x96 JPEG with noisy blocks in its top row, cut after its first ``FF`` data
+    byte, then an end-of-image marker.
+
+    libjpeg reads that ``FF`` as a fill byte before the marker. The probe keeps it as the data
+    byte ``FF 00`` with its zero bytes, which changes the rows; without it, the zero bytes would
+    decode as the mid-grey fill.
+    """
+    rng = np.random.default_rng(41)
+    pixels = np.full((96, 128), 128, dtype=np.uint8)
+    for left in range(0, 128, 8):
+        if rng.random() < 0.3:
+            pixels[:8, left : left + 8] = rng.integers(0, 256, (8, 8))
+    buf = io.BytesIO()
+    Image.fromarray(pixels).save(buf, format="JPEG", quality=90, optimize=True)
+    raw = buf.getvalue()
+    return raw[: raw.index(b"\xff\x00", _scan_data_start(raw)) + 1] + b"\xff\xd9"
+
+
 ENDING_IN_FIRST_BAND: dict[str, Callable[[], bytes]] = {
     "32_rows": _picture_ending_after_rows(32),
     "32_rows_444": _picture_ending_after_rows(32, subsampling=0),
@@ -487,6 +571,15 @@ ENDING_IN_FIRST_BAND: dict[str, Callable[[], bytes]] = {
     ),
     # A small picture's scan data in a huge frame, decoded at half scale.
     "huge": lambda: _jpeg_declaring(_HUGE_SIZE),
+    "grey_after_its_first_data_ff": _grey_cut_after_its_first_data_ff,
+    "arithmetic_32_rows": _arithmetic_gradient_ending_after_rows(32),
+    "arithmetic_16_rows_and_restart_marker": _arithmetic_gradient_ending_after_rows(
+        16, into_restart=2
+    ),
+    "arithmetic_32_rows_and_fill_byte": _arithmetic_gradient_ending_after_rows(32, into_restart=1),
+    "arithmetic_32_rows_over_a_read_block": lambda: _over_a_read_block(
+        _arithmetic_gradient_ending_after_rows(32)()
+    ),
 }
 
 
@@ -575,7 +668,8 @@ CUT_OFF_IN_FIRST_BAND: dict[str, Callable[[], bytes]] = {
         200, progressive=True, subsampling=0, zero_hole=True
     ),
 }
-#: The picture whose data stops past its first band: the rows it holds are worth embedding.
+#: The picture whose data stops past its first band, or arithmetic-coded files whose data stops
+#: there or is whole: the rows they hold are worth embedding.
 ENDING_PAST_FIRST_BAND: dict[str, Callable[[], bytes]] = {
     "360_rows_444": _picture_ending_after_rows(360, subsampling=0),
     "48_rows": _picture_ending_after_rows(48),
@@ -592,6 +686,16 @@ ENDING_PAST_FIRST_BAND: dict[str, Callable[[], bytes]] = {
     "48_rows_no_restarts_zero_padded": _picture_ending_after_rows(
         48, restart_intervals=False, zero_padded=True
     ),
+    "arithmetic_48_rows": _arithmetic_gradient_ending_after_rows(48),
+    "arithmetic_48_rows_and_restart_marker": _arithmetic_gradient_ending_after_rows(
+        48, into_restart=2
+    ),
+    # Read as a data byte, the fill byte would change the last MCUs of rows 32 to 47, which
+    # libjpeg's arithmetic decoder finishes from the bytes after the data, and so row 32.
+    "arithmetic_48_rows_and_fill_byte": _arithmetic_gradient_ending_after_rows(48, into_restart=1),
+    "arithmetic_intact": lambda: _ARITHMETIC_GRADIENT_WITH_RESTARTS,
+    "arithmetic_intact_without_restarts": lambda: _ARITHMETIC_BASELINE_GRADIENT,
+    "arithmetic_intact_with_empty_last_interval": lambda: _ARITHMETIC_EMPTY_LAST_INTERVAL,
 }
 #: The picture with a zero hole past its first band, and the download cut where the hole starts:
 #: the real tail, which libjpeg decodes as the MCUs after the hole, is left out.
@@ -730,6 +834,8 @@ FILL_COLOURED: dict[str, Callable[[], bytes]] = {
     "first_band_over_grey_then_comment_without_end_marker": lambda: (
         _fill_below_first_band()[:-2] + b"\xff\xfe\x00\x02"
     ),
+    # Its scan codes no byte at all.
+    "arithmetic_grey_block": lambda: _ARITHMETIC_GREY_BLOCK,
 }
 
 
