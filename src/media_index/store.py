@@ -864,8 +864,9 @@ class MediaIndexStore:
             "ON file_vectors(layout_space_id, model_id)"
         )
 
-    def _decide_model_id_spaces(self) -> None:
-        """Record the spaces whose unit records agree on one model their id starts with.
+    def _decide_model_id_spaces(self) -> bool:
+        """Record the spaces whose unit records agree on one model their id starts with, and
+        return whether any space is queued for the fill, by this opener or another.
 
         The read scans every unit record, so it runs outside any transaction: in WAL mode a
         reader holds no lock a writer waits on. The write that follows builds the (space,
@@ -893,6 +894,11 @@ class MediaIndexStore:
                     "INSERT INTO store_meta(key, value) VALUES (?, ?)",
                     (_MODEL_ID_BACKFILL_KEY, json.dumps(pending, sort_keys=True)),
                 )
+            return bool(
+                self._conn.execute(
+                    "SELECT 1 FROM store_meta WHERE key = ?", (_MODEL_ID_BACKFILL_KEY,)
+                ).fetchone()
+            )
 
     def _finish_backfills(self) -> None:
         """Run the fills init left, one chunk per write transaction, before the store is used.
@@ -959,8 +965,7 @@ class MediaIndexStore:
         if self._conn.execute(
             "SELECT 1 FROM store_meta WHERE key = ?", (_MODEL_ID_DECIDE_KEY,)
         ).fetchone():
-            self._decide_model_id_spaces()
-            return True
+            return self._decide_model_id_spaces()
         with self._write_transaction():
             row = self._conn.execute(
                 "SELECT value FROM store_meta WHERE key = ?", (_MODEL_ID_BACKFILL_KEY,)

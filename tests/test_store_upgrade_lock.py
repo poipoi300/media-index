@@ -1564,3 +1564,29 @@ def test_image_cache_eviction_resumes_after_a_kill(pre_alpha_cache_db: Path) -> 
 
     MediaIndexStore(db).close()
     _assert_image_caches_evicted(db)
+
+
+def test_a_decision_that_queues_no_space_ends_the_fill(
+    legacy_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When no space's unit records name a model its id starts with, deciding is the fill's
+    only write transaction."""
+    with contextlib.closing(sqlite3.connect(legacy_db)) as conn, conn:
+        conn.execute("UPDATE unit_vectors SET model_id = 'elsewhere'")
+    committed = 0
+    write_transaction = MediaIndexStore._write_transaction
+
+    @contextlib.contextmanager
+    def counting(self: MediaIndexStore) -> Iterator[float]:
+        nonlocal committed
+        with write_transaction(self) as now:
+            yield now
+        committed += 1
+
+    monkeypatch.setattr(MediaIndexStore, "_write_transaction", counting)
+    MediaIndexStore(legacy_db).close()
+    assert committed == 1
+    assert _models(legacy_db) == {None: ROWS + 1}
+    assert not {"file_vectors_model_id_decide", "file_vectors_model_id_backfill"} & set(
+        _meta(legacy_db)
+    )
