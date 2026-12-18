@@ -36,6 +36,8 @@ else:
 
 VideoFrames = list[Image.Image]
 
+OMNIEVIE_TOK1024 = "omnievie-4b-tok1024"  # media-index#66 token-cap comparison
+
 
 def load_video_frames(path: str) -> tuple[VideoFrames, float, list[float]]:
     """Frames shared by every model: OmniEVIE's keyframe sampler (16 per minute)."""
@@ -155,14 +157,21 @@ class OmniEVIEEncoder(LiveEncoder):
     representation = "multi_vector_int8"
     chunk_size = 16
 
-    def __init__(self, head_dim: int = 64) -> None:
+    def __init__(
+        self, head_dim: int = 64, *, max_image_tokens: int = 4096, name: str = "omnievie-4b"
+    ) -> None:
         self.head_dim = head_dim
+        self.max_image_tokens = max_image_tokens
+        # run_bakeoff adds the general-query and localization fields only for "omnievie-4b".
+        self.name = name
         self.backend: Any = None
 
     def load(self) -> None:
         from media_index.omnievie_backend import OmniEVIE4BBackend
 
-        self.backend = OmniEVIE4BBackend(head_dim=self.head_dim, max_batch_size=8)
+        self.backend = OmniEVIE4BBackend(
+            head_dim=self.head_dim, max_batch_size=8, max_image_tokens=self.max_image_tokens
+        )
         self.backend._ensure_loaded("gpu")
 
     def unload(self) -> None:
@@ -481,6 +490,9 @@ class OmniEVIEMeanHighD(LiveEncoder):
 def make_encoder(name: str) -> LiveEncoder:
     if name == "omnievie-4b":
         return OmniEVIEEncoder()
+    if name == OMNIEVIE_TOK1024:
+        # media-index#66: the checkpoint's own processor cap (~1,024 visual tokens per image).
+        return OmniEVIEEncoder(max_image_tokens=1024, name=OMNIEVIE_TOK1024)
     if name == "wemm-4b":
         return SentenceTransformerEncoder("wemm-4b", "tencent/WeMM-Embedding-4B")
     if name == "qwen3-vl-2b":
