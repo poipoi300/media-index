@@ -1358,6 +1358,28 @@ average (57-134 on 32 cores) and the limiter are in
 
 Two branches of the rule hold, so the default stays at 4,096 until the user chooses on `#66`.
 
+## `media-index#77` OmniEVIE-4B Preprocessing and Decode Beside GPU Encoding
+
+After #65 the thread driving the GPU still preprocessed each batch under the model lock, and
+every image of a window decoded before the first forward pass. Now the processor has its own
+lock, and one thread preprocesses batch N+1 while the GPU runs batch N. A batch goes out once
+its images are decoded and it is full, so each batch keeps the images it held before.
+[`omnievie_preprocess_overlap.py`](omnievie_preprocess_overlap.py) times
+`encode_image_bytes_with_records` on the #65 set in two forms on one loaded model. The `before`
+side is the #65 path at `1a56bec` (exact-size groups), loaded from git. In ABBA blocks, each
+block ends with a forward-only ceiling pass under that block's load. The script compares every
+record byte for byte with the #65 serial path.
+
+### Result (2026-12-18)
+
+On the 24 private photos of #65, throughput went from **1.85 to 2.26 images/s**, a 1.22x
+median speedup (`p = 0.00009`, labels permuted within blocks). The median run reached **90%**
+of its block's forward-only ceiling, up from 73%. Records matched the serial path byte for
+byte in all 31 runs. What remains is mostly the forward passes slowing beside the CPU
+threads through the GIL (`media-index#83`). Details, the load (76-168 on 32 cores) and the
+probes behind that limiter are in
+[`results/omnievie_preprocess_overlap_v1.md`](results/omnievie_preprocess_overlap_v1.md).
+
 ## Extending for `media-index#2` (Full 4-Modality Bakeoff)
 
 `#2` plugs multi-vector and 4-modality encoders (`tencent/OmniEVIE-4B` in 64D

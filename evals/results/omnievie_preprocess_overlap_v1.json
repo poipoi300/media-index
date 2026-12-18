@@ -1,0 +1,661 @@
+{
+ "issue": "media-index#77",
+ "images": 24,
+ "selection_seed": 65,
+ "selection_sha256": "c5af8ff239efcf11f9d5cc625515d10e4082ae214f2e0b0b9f1052940190cf8d",
+ "megabytes_read": 173.0,
+ "before_ref": "1a56becc7ddd96f657d186aadef526da8cc32d30",
+ "runs_per_side": 12,
+ "warmup_per_side": 2,
+ "min_effect": 0.1,
+ "pool_workers": 4,
+ "gdn_kernel": "torch",
+ "nproc": 32,
+ "torch_threads": 16,
+ "load_average_start": [
+  139.29443359375,
+  103.375,
+  87.83984375
+ ],
+ "manifest": {
+  "git_head": "f9404088e95b62d6a6822e4dce83a7945ed509ea",
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "torch": "2.10.0+cu130",
+  "scipy": "1.18.1",
+  "scikit-learn": "1.9.1",
+  "omnievie": "1.0.0",
+  "transformers": "5.17.0"
+ },
+ "runs": [
+  {
+   "side": "reference",
+   "warmup": false,
+   "block": null,
+   "seconds": 60.36092080800154,
+   "forward_seconds": 17.70997583596909,
+   "errors": 0,
+   "process_cpu_per_wall": 1.4609107259727303,
+   "load_1min": [
+    139.29443359375,
+    161.677734375
+   ],
+   "gpu_util_mean": 22.5531914893617,
+   "foreign_vram_mib_max": 6715,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": true,
+   "block": null,
+   "seconds": 22.974450517998775,
+   "forward_seconds": 15.463985442998819,
+   "errors": 0,
+   "process_cpu_per_wall": 0.8341217925097633,
+   "load_1min": [
+    161.677734375,
+    152.9384765625
+   ],
+   "gpu_util_mean": 45.473684210526315,
+   "foreign_vram_mib_max": 5239,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": true,
+   "block": null,
+   "seconds": 11.106663577986183,
+   "forward_seconds": 10.861385611948208,
+   "errors": 0,
+   "process_cpu_per_wall": 1.9563754477147655,
+   "load_1min": [
+    152.9384765625,
+    142.3310546875
+   ],
+   "gpu_util_mean": 82.05,
+   "foreign_vram_mib_max": 1247,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": true,
+   "block": null,
+   "seconds": 12.062995568994666,
+   "forward_seconds": 9.58997779301717,
+   "errors": 0,
+   "process_cpu_per_wall": 1.674128276636933,
+   "load_1min": [
+    142.3310546875,
+    129.91259765625
+   ],
+   "gpu_util_mean": 78.0,
+   "foreign_vram_mib_max": 1191,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": true,
+   "block": null,
+   "seconds": 12.231372167996597,
+   "forward_seconds": 11.780748522971408,
+   "errors": 0,
+   "process_cpu_per_wall": 1.7713146433961087,
+   "load_1min": [
+    129.91259765625,
+    124.5126953125
+   ],
+   "gpu_util_mean": 84.23809523809524,
+   "foreign_vram_mib_max": 1191,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 0,
+   "seconds": 12.737334973004181,
+   "forward_seconds": 9.867496783990646,
+   "errors": 0,
+   "process_cpu_per_wall": 1.6238433718542382,
+   "load_1min": [
+    124.5126953125,
+    163.74609375
+   ],
+   "gpu_util_mean": 72.0,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 0,
+   "seconds": 10.441905388011946,
+   "forward_seconds": 10.262118923972594,
+   "errors": 0,
+   "process_cpu_per_wall": 1.9344925077745654,
+   "load_1min": [
+    163.74609375,
+    168.37109375
+   ],
+   "gpu_util_mean": 85.94736842105263,
+   "foreign_vram_mib_max": 1191,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 0,
+   "seconds": 10.642860020991066,
+   "forward_seconds": 10.380599315016298,
+   "errors": 0,
+   "process_cpu_per_wall": 1.9297083946883986,
+   "load_1min": [
+    168.37109375,
+    166.65478515625
+   ],
+   "gpu_util_mean": 84.47368421052632,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 0,
+   "seconds": 11.85017608400085,
+   "forward_seconds": 9.553786371063325,
+   "errors": 0,
+   "process_cpu_per_wall": 1.6413341580856309,
+   "load_1min": [
+    166.65478515625,
+    144.1279296875
+   ],
+   "gpu_util_mean": 73.80952380952381,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 1,
+   "seconds": 12.416850467008771,
+   "forward_seconds": 9.706796104976092,
+   "errors": 0,
+   "process_cpu_per_wall": 1.6802707698247799,
+   "load_1min": [
+    141.21875,
+    127.04638671875
+   ],
+   "gpu_util_mean": 72.27272727272727,
+   "foreign_vram_mib_max": 1233,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 1,
+   "seconds": 10.423887219993048,
+   "forward_seconds": 10.215778040976147,
+   "errors": 0,
+   "process_cpu_per_wall": 1.9697297601818946,
+   "load_1min": [
+    127.04638671875,
+    118.1025390625
+   ],
+   "gpu_util_mean": 87.21052631578948,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 1,
+   "seconds": 10.355845900005079,
+   "forward_seconds": 10.151145316995098,
+   "errors": 0,
+   "process_cpu_per_wall": 1.9765149225511314,
+   "load_1min": [
+    118.1025390625,
+    109.9189453125
+   ],
+   "gpu_util_mean": 89.84210526315789,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 1,
+   "seconds": 14.916158677006024,
+   "forward_seconds": 11.07246887400106,
+   "errors": 0,
+   "process_cpu_per_wall": 1.4978674643252423,
+   "load_1min": [
+    109.9189453125,
+    101.04833984375
+   ],
+   "gpu_util_mean": 69.0,
+   "foreign_vram_mib_max": 1851,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 2,
+   "seconds": 13.090882121003233,
+   "forward_seconds": 9.925648099990212,
+   "errors": 0,
+   "process_cpu_per_wall": 1.68337992071929,
+   "load_1min": [
+    99.28125,
+    92.87060546875
+   ],
+   "gpu_util_mean": 69.5,
+   "foreign_vram_mib_max": 2033,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 2,
+   "seconds": 10.711732059004134,
+   "forward_seconds": 10.244981535972329,
+   "errors": 0,
+   "process_cpu_per_wall": 1.9670839375867462,
+   "load_1min": [
+    92.87060546875,
+    89.392578125
+   ],
+   "gpu_util_mean": 90.78947368421052,
+   "foreign_vram_mib_max": 1194,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 2,
+   "seconds": 10.839698247000342,
+   "forward_seconds": 10.611279516015202,
+   "errors": 0,
+   "process_cpu_per_wall": 1.9197741413843,
+   "load_1min": [
+    89.392578125,
+    86.36572265625
+   ],
+   "gpu_util_mean": 84.42105263157895,
+   "foreign_vram_mib_max": 1325,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 2,
+   "seconds": 13.337000190003891,
+   "forward_seconds": 10.04609836396412,
+   "errors": 0,
+   "process_cpu_per_wall": 1.5021013232807154,
+   "load_1min": [
+    86.36572265625,
+    87.1103515625
+   ],
+   "gpu_util_mean": 63.47826086956522,
+   "foreign_vram_mib_max": 1256,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 3,
+   "seconds": 16.266745759989135,
+   "forward_seconds": 11.739604661997873,
+   "errors": 0,
+   "process_cpu_per_wall": 1.2380989175190407,
+   "load_1min": [
+    83.46044921875,
+    83.73974609375
+   ],
+   "gpu_util_mean": 55.08,
+   "foreign_vram_mib_max": 1217,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 3,
+   "seconds": 12.991745506995358,
+   "forward_seconds": 12.616899647022365,
+   "errors": 0,
+   "process_cpu_per_wall": 1.5119961331926495,
+   "load_1min": [
+    83.73974609375,
+    82.6455078125
+   ],
+   "gpu_util_mean": 66.47619047619048,
+   "foreign_vram_mib_max": 1404,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 3,
+   "seconds": 12.420772748009767,
+   "forward_seconds": 12.098012572023435,
+   "errors": 0,
+   "process_cpu_per_wall": 1.667851959558591,
+   "load_1min": [
+    82.6455078125,
+    86.5400390625
+   ],
+   "gpu_util_mean": 71.1,
+   "foreign_vram_mib_max": 2383,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 3,
+   "seconds": 12.824922917992808,
+   "forward_seconds": 9.978072496014647,
+   "errors": 0,
+   "process_cpu_per_wall": 1.6479673246494488,
+   "load_1min": [
+    86.5400390625,
+    84.59228515625
+   ],
+   "gpu_util_mean": 70.52173913043478,
+   "foreign_vram_mib_max": 4055,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 4,
+   "seconds": 14.08874384900264,
+   "forward_seconds": 10.159950745961396,
+   "errors": 0,
+   "process_cpu_per_wall": 1.58678858559719,
+   "load_1min": [
+    76.474609375,
+    96.5615234375
+   ],
+   "gpu_util_mean": 68.66666666666667,
+   "foreign_vram_mib_max": 4477,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 4,
+   "seconds": 10.618241784002748,
+   "forward_seconds": 10.386235945989029,
+   "errors": 0,
+   "process_cpu_per_wall": 1.992305936833292,
+   "load_1min": [
+    96.5615234375,
+    107.6943359375
+   ],
+   "gpu_util_mean": 85.6842105263158,
+   "foreign_vram_mib_max": 5173,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 4,
+   "seconds": 10.844114245002856,
+   "forward_seconds": 10.533090281998739,
+   "errors": 0,
+   "process_cpu_per_wall": 1.949791866564242,
+   "load_1min": [
+    107.6943359375,
+    120.986328125
+   ],
+   "gpu_util_mean": 87.2,
+   "foreign_vram_mib_max": 5949,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 4,
+   "seconds": 12.684678500998416,
+   "forward_seconds": 9.91235108197725,
+   "errors": 0,
+   "process_cpu_per_wall": 1.6736184722639216,
+   "load_1min": [
+    120.986328125,
+    121.73193359375
+   ],
+   "gpu_util_mean": 78.21739130434783,
+   "foreign_vram_mib_max": 6781,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 5,
+   "seconds": 12.762524014004157,
+   "forward_seconds": 9.847582859001704,
+   "errors": 0,
+   "process_cpu_per_wall": 1.5886347991002818,
+   "load_1min": [
+    128.49658203125,
+    156.5546875
+   ],
+   "gpu_util_mean": 72.82608695652173,
+   "foreign_vram_mib_max": 1215,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 5,
+   "seconds": 10.62573642800271,
+   "forward_seconds": 10.39814649305481,
+   "errors": 0,
+   "process_cpu_per_wall": 1.9675077396898677,
+   "load_1min": [
+    156.5546875,
+    154.1787109375
+   ],
+   "gpu_util_mean": 92.63157894736842,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 5,
+   "seconds": 10.581850892005605,
+   "forward_seconds": 10.357344512027339,
+   "errors": 0,
+   "process_cpu_per_wall": 1.9867023528825585,
+   "load_1min": [
+    154.1787109375,
+    139.42333984375
+   ],
+   "gpu_util_mean": 85.42105263157895,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 5,
+   "seconds": 13.124804563005455,
+   "forward_seconds": 10.192824950936483,
+   "errors": 0,
+   "process_cpu_per_wall": 1.675351777197414,
+   "load_1min": [
+    139.42333984375,
+    125.8662109375
+   ],
+   "gpu_util_mean": 72.8695652173913,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "serial",
+   "warmup": false,
+   "block": null,
+   "seconds": 17.110715396993328,
+   "forward_seconds": 9.498472587030847,
+   "errors": 0,
+   "process_cpu_per_wall": 1.6547049676821342,
+   "load_1min": [
+    117.3408203125,
+    104.6923828125
+   ],
+   "gpu_util_mean": 54.375,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "reference",
+   "warmup": false,
+   "block": null,
+   "seconds": 16.426481264003087,
+   "forward_seconds": 9.50303899096616,
+   "errors": 0,
+   "process_cpu_per_wall": 1.64271418591227,
+   "load_1min": [
+    104.6923828125,
+    101.8955078125
+   ],
+   "gpu_util_mean": 56.56666666666667,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  }
+ ],
+ "ceilings": [
+  {
+   "block": 0,
+   "forward_seconds": 9.656798357973457,
+   "images_per_sec": 2.485295758524729,
+   "load_1min": [
+    144.1279296875,
+    141.21875
+   ],
+   "foreign_vram_mib_max": 2634
+  },
+  {
+   "block": 1,
+   "forward_seconds": 9.861238498997409,
+   "images_per_sec": 2.4337713769360794,
+   "load_1min": [
+    101.04833984375,
+    99.28125
+   ],
+   "foreign_vram_mib_max": 2185
+  },
+  {
+   "block": 2,
+   "forward_seconds": 9.49877420795383,
+   "images_per_sec": 2.526641803939662,
+   "load_1min": [
+    87.1103515625,
+    83.46044921875
+   ],
+   "foreign_vram_mib_max": 1187
+  },
+  {
+   "block": 3,
+   "forward_seconds": 9.540252958002384,
+   "images_per_sec": 2.515656566513653,
+   "load_1min": [
+    84.59228515625,
+    76.474609375
+   ],
+   "foreign_vram_mib_max": 5447
+  },
+  {
+   "block": 4,
+   "forward_seconds": 9.898957521014381,
+   "images_per_sec": 2.4244977260535445,
+   "load_1min": [
+    121.73193359375,
+    128.49658203125
+   ],
+   "foreign_vram_mib_max": 7541
+  },
+  {
+   "block": 5,
+   "forward_seconds": 9.508117996025248,
+   "images_per_sec": 2.5241588303839837,
+   "load_1min": [
+    125.8662109375,
+    117.3408203125
+   ],
+   "foreign_vram_mib_max": 1187
+  }
+ ],
+ "summary": {
+  "images_per_sec_median": {
+   "before": 1.8521516089418568,
+   "after": 2.256848500328328
+  },
+  "images_per_sec_range": {
+   "before": [
+    1.4754026622234508,
+    2.0252863611371024
+   ],
+   "after": [
+    1.8473268266436784,
+    2.3175315886062218
+   ]
+  },
+  "ceiling_images_per_sec_median": 2.500476162519191,
+  "ceiling_images_per_sec_range": [
+   2.4244977260535445,
+   2.526641803939662
+  ],
+  "share_of_block_ceiling_median": {
+   "before": 0.7347430731711027,
+   "after": 0.9029403229996646
+  },
+  "share_of_block_ceiling_range": {
+   "before": [
+    0.5864881088550778,
+    0.814907583610617
+   ],
+   "after": [
+    0.7343318842618546,
+    0.9522388218419291
+   ]
+  },
+  "forward_inflation_median": {
+   "before": 1.0403212635857637,
+   "after": 1.0767553766235909
+  },
+  "seconds_outside_forward_median": {
+   "before": 2.923460383535712,
+   "after": 0.2302122844994301
+  },
+  "median_speedup": 1.218500952855407,
+  "p_value": 8.573388203017832e-05,
+  "verdict": "after faster",
+  "gpu_util_mean": {
+   "before": 69.85349676893155,
+   "after": 84.26643692564747
+  },
+  "errors": 0,
+  "records_differing_from_reference": {
+   "reference": 0,
+   "before": 0,
+   "after": 0,
+   "serial": 0
+  },
+  "process_cpu_per_wall_median": {
+   "before": 1.6325887649699347,
+   "after": 1.958437902075494
+  },
+  "runs_with_foreign_heavy_gpu_use": 8,
+  "load_1min_range": [
+   76.474609375,
+   168.37109375
+  ]
+ },
+ "load_average_end": [
+  101.8955078125,
+  110.46142578125,
+  99.7431640625
+ ],
+ "peak_vram_mib": 9999.5
+}

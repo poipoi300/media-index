@@ -436,7 +436,7 @@ class OmniEVIE4BBackend:
                     out.append((idx, tokens.contiguous(), grid))
                 yield out
         finally:
-            stopped.set()  # a running preprocessing job ends without touching the processor
+            stopped.set()  # a preprocessing job not yet at the processor ends without it
 
     def _image_token_batches(
         self, images: Sequence[Image.Image], *, device: DeviceUsed
