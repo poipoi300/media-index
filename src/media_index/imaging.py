@@ -100,10 +100,10 @@ def open_image_for_embedding(raw: bytes) -> ImageFile.ImageFile:
     tolerance, which keeps the part that survived as image viewers show it, and is refused with
     the original error when nothing past the first band of rows of the picture survived, or when
     it has one scan whose data held no more than that band.
-    A JPEG whose scan data stops early but still ends with an end-of-image marker decodes
-    without an error, libjpeg only warning; it is refused with ``SCAN_DATA_ENDS_EARLY`` when it
-    has one scan whose data held no more than the first band of rows. Damaged files in other
-    formats are refused, as before.
+    A JPEG whose scan data stops early but still ends with an end-of-image marker, or with a
+    segment that runs past the end of the file, decodes without an error, libjpeg only warning;
+    it is refused with ``SCAN_DATA_ENDS_EARLY`` when it has one scan whose data held no more
+    than the first band of rows. Damaged files in other formats are refused, as before.
 
     A JPEG that ends in zero bytes is judged as cut off where they start, as
     ``_without_zero_padding`` explains.
@@ -370,10 +370,10 @@ def _markers(raw: bytes) -> Iterator[_Marker]:
 
     Skips segments by their length and each scan's entropy-coded data as ``_scan_data_extent``
     delimits it. The walk ends where libjpeg's decode does, with a marker that ``ends_decode``:
-    the first end-of-image marker, or a marker after a scan's data that cannot follow a scan,
-    such as a stray one inside the data. Data past it, such as an MPO's further pictures, is
-    never read. The walk ends too after a segment the bytes stop inside, or a scan whose data
-    no marker ends.
+    the first end-of-image marker, a marker after a scan's data that cannot follow a scan, such
+    as a stray one inside the data, or one after a scan whose segment the bytes stop inside.
+    Data past it, such as an MPO's further pictures, is never read. The walk ends too after a
+    segment the bytes stop inside before any scan, or a scan whose data no marker ends.
     """
     scanned = False
     restart_interval = 0
@@ -391,7 +391,8 @@ def _markers(raw: bytes) -> Iterator[_Marker]:
             return
         end = pos + 2 + int.from_bytes(raw[pos + 2 : pos + 4], "big")
         if pos + 4 > len(raw) or end > len(raw):
-            yield _Marker(code, pos, max(end, pos + 4), cut=True)
+            # libjpeg waits for the rest of the segment, which ends its decode after a scan.
+            yield _Marker(code, pos, max(end, pos + 4), cut=True, ends_decode=scanned)
             return
         if code == 0xDD:
             restart_interval = int.from_bytes(raw[pos + 4 : pos + 6], "big")

@@ -280,6 +280,24 @@ def _fill_byte_before_restart() -> bytes:
     return raw[: start + restart.start()] + b"\xff" + raw[start + restart.start() :]
 
 
+def _stray_segment_after_rows(marker: int, rows: int) -> Callable[[], bytes]:
+    """The picture with a stray ``marker`` before the restart marker after its first ``rows``.
+
+    The 4:2:0 picture has one restart interval per 16 rows. libjpeg reads the marker as a
+    segment whose length runs past the file's end: it stops at a bogus Huffman table with an
+    error, and waits for the rest of a comment or APP segment, keeping the rows decoded so far.
+    """
+
+    def make() -> bytes:
+        raw = _picture_jpeg(restart_marker_rows=1)
+        start = _scan_data_start(raw)
+        restarts = [start + m.start() for m in re.finditer(rb"\xff[\xd0-\xd7]", raw[start:])]
+        at = restarts[rows // 16 - 1]
+        return raw[:at] + bytes((0xFF, marker, 0xFF, 0xFF)) + raw[at:]
+
+    return make
+
+
 ENDING_IN_FIRST_BAND: dict[str, Callable[[], bytes]] = {
     "32_rows": _picture_ending_after_rows(32),
     "32_rows_444": _picture_ending_after_rows(32, subsampling=0),
@@ -290,6 +308,8 @@ ENDING_IN_FIRST_BAND: dict[str, Callable[[], bytes]] = {
     "8_scan_bytes": _picture_ending_after_scan_bytes(8),
     "progressive_8_scan_bytes": _picture_ending_after_scan_bytes(8, progressive=True),
     "progressive_no_scan_data": _picture_ending_after_scan_bytes(0, progressive=True),
+    "stray_comment_after_32_rows": _stray_segment_after_rows(0xFE, 32),
+    "stray_app_segment_after_32_rows": _stray_segment_after_rows(0xE1, 32),
     # A small picture's scan data in a huge frame, decoded at half scale.
     "huge": lambda: _jpeg_declaring(_HUGE_SIZE),
 }
@@ -353,6 +373,8 @@ ENDING_PAST_FIRST_BAND: dict[str, Callable[[], bytes]] = {
     "48_rows": _picture_ending_after_rows(48),
     "48_rows_cut_off": _picture_ending_after_rows(48, end_marker=False),
     "48_rows_444_cut_off": _picture_ending_after_rows(48, subsampling=0, end_marker=False),
+    "stray_comment_after_48_rows": _stray_segment_after_rows(0xFE, 48),
+    "stray_huffman_table_after_48_rows": _stray_segment_after_rows(0xC4, 48),
     "corrupt_byte_in_first_band": lambda: _corrupt_byte_in_first_band(cut_off=False),
     "corrupt_byte_in_first_band_cut_off": lambda: _corrupt_byte_in_first_band(cut_off=True),
     "360_rows_444_no_restarts_zero_padded": _picture_ending_after_rows(
@@ -430,6 +452,10 @@ UNRECOVERABLE: dict[str, tuple[Callable[[], bytes], str]] = {
     ),
     "stray_marker_after_first_band": (
         _stray_marker_after_first_band,
+        "broken data stream when reading image file",
+    ),
+    "stray_huffman_table_after_first_band": (
+        _stray_segment_after_rows(0xC4, 32),
         "broken data stream when reading image file",
     ),
     "progressive_bad_scan": (
