@@ -5563,7 +5563,10 @@ class MediaIndexer:
             rows = self.store.load_vectors(layout_space_id=sid, roots=roots, since_updated_at=since)
             if sid == active:
                 return {**self._layout_meta(pool), "generation": generation}, rows
+            model_id = self.store.layout_space_model_id(sid)
         else:
+            # A mix of spaces has no single model, so it reports none.
+            model_id = None
             weights = validate_weights(space_weights)
             components = self.store.load_vectors(layout_space_id=list(weights), roots=roots)
             sid, mixed = mix_space_vectors(_components(components), weights)
@@ -5584,7 +5587,7 @@ class MediaIndexer:
             dim = sum(dims[s] for s in selected) if all(s in dims for s in selected) else 0
         return {
             "layout_space_id": sid,
-            "model_id": sid.split(":")[0],
+            "model_id": model_id,
             "dim": dim,
             "generation": generation,
         }, rows

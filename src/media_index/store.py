@@ -1757,6 +1757,18 @@ class MediaIndexStore:
         )
         return [(str(r[0]), int(r[1]), int(r[2])) for r in rows]
 
+    def layout_space_model_id(self, layout_space_id: str) -> str | None:
+        """Return the model id stored with a space's unit vectors, or None without a record.
+
+        Every unit row of one space comes from the model that keys the space, so one row
+        decides.
+        """
+        row = self._conn.execute(
+            "SELECT model_id FROM unit_vectors WHERE layout_space_id=? AND model_id!='' LIMIT 1",
+            (layout_space_id,),
+        ).fetchone()
+        return None if row is None else str(row[0])
+
     def get_vectors_for_space(
         self,
         layout_space_id: str,

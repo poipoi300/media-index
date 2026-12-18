@@ -3283,8 +3283,12 @@ async def test_catalog_layout_socket(tmp_path: Path) -> None:
         mixed = await client.vectors(space_weights=weights)
         assert mixed["dim"] == 19 and list(mixed["vectors"]) == paths[:3]
         assert mixed["layout_space_id"] == f"mix:0.2500*{active}+0.7500*{other}"
+        # A mix of spaces has no single model, and `other` holds no stored model record.
+        assert mixed["model_id"] is None
+        assert (await client.vectors(layout_space_id=other))["model_id"] is None
         np.testing.assert_allclose(mixed["vectors"][paths[0]][-3:], [np.sqrt(0.75), 0, 0])
         binary = await asyncio.to_thread(sync.vectors_binary, space_weights=weights)
+        assert binary.header["model_id"] is None
         for item in binary.header["items"]:
             vec = binary.vector_for(item)
             assert vec is not None
@@ -3332,6 +3336,38 @@ async def test_catalog_layout_socket(tmp_path: Path) -> None:
         assert stale["items"][0]["status"] == "incompatible_space"
     finally:
         await server.stop()
+        store.close()
+        sock_dir.cleanup()
+
+
+def test_selected_space_reports_its_stored_model_id(tmp_path: Path) -> None:
+    backend = StubImageBackend(dim=16, simulate_gpu=False)
+    store, indexer, _, sock_dir, _ = _make_server(tmp_path, backend)
+    try:
+        image = tmp_path / "catalog" / "a.png"
+        _write_png(image, (40, 80, 120))
+        model_id = "registry:5000/org/model"
+        space = f"{model_id}:single_vector:v1:mean"
+        store.upsert_indexed_file(
+            path=str(image),
+            root_path=str(image.parent),
+            size=image.stat().st_size,
+            mtime_ns=image.stat().st_mtime_ns,
+            digest=hashlib.sha256(image.read_bytes()).hexdigest(),
+            kind="image",
+            width=16,
+            height=16,
+            layout_space_id=space,
+            vector=np.array([1.0, 0.0, 0.0]),
+            units=[UnitRecord(unit_id="a#0", kind="image", unit_index=0)],
+            model_id=model_id,
+            representation="single_vector",
+        )
+        assert indexer.vectors(layout_space_id=space)["model_id"] == model_id
+        assert indexer.vectors(space_weights={space: 1.0})["model_id"] is None
+        active = backend.layout_space_id("mean")
+        assert indexer.vectors(layout_space_id=active)["model_id"] == backend.model_id
+    finally:
         store.close()
         sock_dir.cleanup()
 
