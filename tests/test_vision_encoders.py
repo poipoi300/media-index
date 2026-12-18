@@ -934,18 +934,19 @@ class _CapturingOmniEVIE(OmniEVIE4BBackend):
         super().__init__(allow_gpu=False, pool_workers=0)
         self.seen: list[Image.Image] = []
 
-    def _image_token_stream[T](
+    def _token_stream[T, G](
         self,
         batches: Iterator[list[tuple[int, T]]],
         inputs: Callable[[list[T]], Any],
+        tokens: Callable[[Any, list[int], Any, Any], list[tuple[int, Any, G]]],
         prep: Executor,
         *,
         device: DeviceUsed,
-    ) -> Iterator[list[tuple[int, Any, list[int]]]]:
-        _ = inputs, prep, device
+    ) -> Iterator[list[tuple[int, Any, G]]]:
+        _ = inputs, tokens, prep, device
         for batch in batches:
             self.seen.extend(img.copy() for _, img in batch if isinstance(img, Image.Image))
-            yield [(idx, None, [1, 2, 2]) for idx, _ in batch]
+            yield [(idx, None, [1, 2, 2]) for idx, _ in batch]  # type: ignore[misc]
 
 
 @pytest.fixture

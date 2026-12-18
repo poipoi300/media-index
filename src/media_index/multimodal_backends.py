@@ -176,6 +176,25 @@ class MultimodalRetrievalBackend(EmbeddingBackend, Protocol):
     ) -> np.ndarray: ...
 
 
+def encode_video_segment_records(
+    backend: Any, segments: Sequence[Sequence[Any]], *, device: DeviceUsed
+) -> list[MultiVectorRecord | None]:
+    """Each segment's multi-vector record from ``backend``, in order: one call of its
+    ``encode_video_segments_multi_vector`` when it has one, so it can overlap one segment's
+    work with the next's (``media-index#84``), else one ``encode_video_multi_vector`` call per
+    segment, else ``None`` for each."""
+    batch = getattr(backend, "encode_video_segments_multi_vector", None)
+    if callable(batch):
+        records: list[MultiVectorRecord | None] = list(batch(segments, device=device))
+        if len(records) != len(segments):
+            raise RuntimeError(f"{len(records)} records for {len(segments)} video segments")
+        return records
+    single = getattr(backend, "encode_video_multi_vector", None)
+    if not callable(single):
+        return [None] * len(segments)
+    return [single([frames], device=device) for frames in segments]
+
+
 def check_rtx5090_runtime() -> dict[str, Any]:
     """Inspect local CUDA/PyTorch/Transformers/Flash-Attn/Sentence-Transformers availability."""
     info: dict[str, Any] = {
@@ -578,6 +597,12 @@ class HybridLayoutRetrievalBackend:
             return None
         res: MultiVectorRecord = fn(segments, device=device)
         return res
+
+    def encode_video_segments_multi_vector(
+        self, segments: Sequence[Sequence[Any]], *, device: DeviceUsed = "cpu"
+    ) -> list[MultiVectorRecord | None]:
+        """Each segment's record from the retrieval backend, ``None`` without one."""
+        return encode_video_segment_records(self.retrieval_backend, segments, device=device)
 
     def encode_query_with_weights(
         self, query: str, *, target: QueryTarget = "general", device: DeviceUsed = "cpu"

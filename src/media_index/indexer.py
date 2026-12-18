@@ -66,6 +66,7 @@ from media_index.manifold import (
     projection_params,
     validate_weights,
 )
+from media_index.multimodal_backends import encode_video_segment_records
 from media_index.multivector import (
     MultiVectorRecord,
     ThreeStageMultiVectorIndex,
@@ -209,6 +210,21 @@ def _decode_rgb(raw: bytes) -> Image.Image | None:
         return None
 
 
+def _has_video_records(backend: object) -> bool:
+    """Whether ``backend`` gives video segments multi-vector records."""
+    return any(
+        callable(getattr(backend, name, None))
+        for name in ("encode_video_segments_multi_vector", "encode_video_multi_vector")
+    )
+
+
+def _segment_frames(seg: VideoVisualSegment) -> list[Image.Image]:
+    """A video segment's frames: its decoded ones, else its JPEGs that decode."""
+    if seg.pil_frames:
+        return list(seg.pil_frames)
+    return [img for img in map(_decode_rgb, seg.frame_images) if img is not None]
+
+
 def _probe_image_transparency(
     file_path: Path,
     root_fd: int,
@@ -307,6 +323,12 @@ async def _run_in_thread_shielded[T](fn: Callable[..., T], *args: Any, **kwargs:
 #: Re-hash files up to 16 MiB at commit time; larger files validate via stat signature
 #: ``(dev, ino, size, mtime, ctime)`` so gigabyte videos are not re-read under SQLite lock.
 _REHASH_VALIDATE_MAX_BYTES = 16 * 1024 * 1024
+
+#: Video segments per multi-vector call: the backend overlaps one segment's pooling with the
+#: next one's forward pass within a call (media-index#84), and a cancelled run, which waits
+#: for the call its thread is in, waits for this many segments at most (about 2-3 s of GPU
+#: time at OmniEVIE's 3,600-token cap).
+_VIDEO_SEGMENTS_PER_CALL = 8
 
 _INDEX_IO_POOL_LOCK = threading.Lock()
 _INDEX_IO_POOL: ThreadPoolExecutor | None = None
@@ -1939,14 +1961,10 @@ def _prepare_video_item_cpu(
             include_jpeg=not native_video,
         )
         prepared_segments: list[dict[str, Any] | None] = []
-        keep_raw_frames = callable(getattr(backend, "encode_video_multi_vector", None))
+        keep_raw_frames = _has_video_records(backend)
         if can_prepare_video:
             for seg_i, seg in enumerate(segments):
-                frames = (
-                    list(seg.pil_frames)
-                    if seg.pil_frames
-                    else [img for img in map(_decode_rgb, seg.frame_images) if img is not None]
-                )
+                frames = _segment_frames(seg)
                 if frames:
                     prepared_segments.append(
                         backend.prepare_video_frames(
@@ -3309,7 +3327,7 @@ class MediaIndexer:
 
         if kind == "video":
             native_video = bool(getattr(self.backend, "supports_native_video", False))
-            encode_video_mv_fn = getattr(self.backend, "encode_video_multi_vector", None)
+            video_mv = _has_video_records(self.backend)
             if prepared_video is not None:
                 segments = prepared_video.segments
                 prepared_segments = prepared_video.prepared_segments
@@ -3338,6 +3356,8 @@ class MediaIndexer:
             visual_inputs: list[np.ndarray] = []
             audio_inputs: list[np.ndarray] = []
             next_idx = 0
+            # (position in unit_records, segment) of each segment unit to give a record.
+            mv_pending: list[tuple[int, VideoVisualSegment]] = []
 
             # 1) Native 60 s visual frame segments.
             for seg_i, seg in enumerate(segments):
@@ -3354,13 +3374,7 @@ class MediaIndexer:
                         )
                         prepared_segments[seg_i] = None
                     else:
-                        native_frames = (
-                            list(seg.pil_frames)
-                            if seg.pil_frames
-                            else [
-                                img for img in map(_decode_rgb, seg.frame_images) if img is not None
-                            ]
-                        )
+                        native_frames = _segment_frames(seg)
                         if not native_frames:
                             continue
                         seg_vec = await _run_in_thread_shielded(
@@ -3385,17 +3399,8 @@ class MediaIndexer:
                         continue
                     seg_vec = _pool_vectors(seg_vecs, use_pool)
                 visual_inputs.append(seg_vec)
-                seg_mv: MultiVectorRecord | None = None
-                if callable(encode_video_mv_fn):
-                    frames = (
-                        list(seg.pil_frames)
-                        if seg.pil_frames
-                        else [img for img in map(_decode_rgb, seg.frame_images) if img is not None]
-                    )
-                    if frames:
-                        seg_mv = await _run_in_thread_shielded(
-                            encode_video_mv_fn, [frames], device=device_used
-                        )
+                if video_mv:
+                    mv_pending.append((len(unit_records), seg))
                 unit_records.append(
                     UnitRecord(
                         unit_id=f"{path_str}#vseg={seg.unit_index}",
@@ -3405,10 +3410,27 @@ class MediaIndexer:
                         end_sec=seg.end_sec,
                         text="",
                         vector=seg_vec,
-                        multi_vector=seg_mv,
                     )
                 )
                 next_idx += 1
+
+            # Multi-vector records, several segments per call; frames are decoded per call.
+            for start in range(0, len(mv_pending), _VIDEO_SEGMENTS_PER_CALL):
+                with_frames = [
+                    (pos, frames)
+                    for pos, seg in mv_pending[start : start + _VIDEO_SEGMENTS_PER_CALL]
+                    if (frames := _segment_frames(seg))
+                ]
+                if not with_frames:
+                    continue
+                seg_mvs = await _run_in_thread_shielded(
+                    encode_video_segment_records,
+                    self.backend,
+                    [frames for _, frames in with_frames],
+                    device=device_used,
+                )
+                for (pos, _), seg_mv in zip(with_frames, seg_mvs, strict=True):
+                    unit_records[pos] = replace(unit_records[pos], multi_vector=seg_mv)
 
             # 2) Video soundtrack through the 30 s audio-as-described-text pipeline.
             if audio_units:

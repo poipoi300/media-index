@@ -935,3 +935,116 @@ def test_gated_axis_scores_skip_units_of_another_dimension() -> None:
     )
     assert list(scores) == ["a"] and 0.0 <= scores["a"][0] <= 1.0
     assert list(errors) == ["b"]
+
+
+class _SegmentBatchStub(_VisualStub):
+    """``_VisualStub`` with OmniEVIE's per-segment batch call (media-index#84); it records the
+    number of segments of each call and fails any per-segment call."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.segment_calls: list[int] = []
+
+    def encode_video_segments_multi_vector(
+        self, segments: Sequence[Sequence[object]], *, device: str = "cpu"
+    ) -> list[MultiVectorRecord]:
+        assert all(segments), "a frameless segment reached the backend"
+        self.segment_calls.append(len(segments))
+        return [self._colour_record(frames[0]) for frames in segments]
+
+    def encode_video_multi_vector(
+        self, segments: Sequence[Sequence[object]], *, device: str = "cpu"
+    ) -> MultiVectorRecord:
+        raise AssertionError("segments go to the backend in batches")
+
+
+def _lavfi_clip(path: Path, seconds: int) -> None:
+    import shutil
+    import subprocess
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg required")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=0x00ff00:s=64x48:d={seconds}",
+            "-pix_fmt",
+            "yuv420p",
+            str(path),
+        ],
+        check=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_indexer_encodes_a_videos_segments_in_bounded_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """media-index#84: a video's segments reach the backend together, so it can pool one
+    segment while the next runs on the GPU, in calls of a bounded number of segments, so a
+    cancelled index run waits for one call at most. Each segment unit keeps its own record."""
+    from PIL import Image
+
+    from media_index import indexer as indexer_module
+
+    monkeypatch.setattr(indexer_module, "_VIDEO_SEGMENTS_PER_CALL", 2)
+    root = tmp_path / "media"
+    root.mkdir()
+    clip = root / "green.mp4"
+    _lavfi_clip(clip, 150)  # three 60 s segments
+    store = MediaIndexStore(tmp_path / "index.db")
+    stub = _SegmentBatchStub()
+    gpu = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=stub.unload_gpu,
+        is_gpu_resident=lambda: False,
+        supports_gpu=False,
+    )
+    indexer = MediaIndexer(store=store, backend=stub, gpu=gpu)
+    try:
+        res = await indexer.index_folders([str(root)])
+        assert res["indexed"] == 1, res
+        rows = store.load_unit_vectors(layout_space_id=stub.layout_space_id("mean"))
+        vseg = sorted((r for r in rows if "#vseg=" in r.unit_id), key=lambda r: r.unit_id)
+        assert [r.unit_id.rsplit("=", 1)[1] for r in vseg] == ["0", "1", "2"]
+        green = stub._colour_record(Image.new("RGB", (64, 48), (0, 255, 0))).to_bytes()
+        assert all(r.multi_vector_blob == green for r in vseg)
+        assert stub.segment_calls == [2, 1]
+        assert stub.video_calls == 0
+    finally:
+        store.close()
+
+
+def test_hybrid_backend_batches_segments_when_its_retrieval_backend_can() -> None:
+    """The wrapper passes a video's segments to the retrieval backend in one call when it has
+    the batch call, one call per segment when it has only ``encode_video_multi_vector``, and
+    gives no records when it has neither."""
+    from PIL import Image as PILImage
+
+    segments = [
+        [PILImage.new("RGB", (8, 8), (0, 255, 0))],
+        [PILImage.new("RGB", (8, 8), (255, 0, 0))],
+    ]
+    layout = StubImageBackend(dim=64, model_id="layout-stub")
+    batching = _SegmentBatchStub()
+    hybrid = HybridLayoutRetrievalBackend(retrieval_backend=batching, layout_backend=layout)
+
+    def blobs(records: list[MultiVectorRecord | None]) -> list[bytes | None]:
+        return [None if r is None else r.to_bytes() for r in records]
+
+    records = blobs(hybrid.encode_video_segments_multi_vector(segments))
+    assert batching.segment_calls == [2]
+    assert None not in records and records[0] != records[1]
+    single = _VisualStub()
+    per_segment = HybridLayoutRetrievalBackend(retrieval_backend=single, layout_backend=layout)
+    assert blobs(per_segment.encode_video_segments_multi_vector(segments)) == records
+    assert single.video_calls == 2
+    plain = HybridLayoutRetrievalBackend(
+        retrieval_backend=MultiVectorStubBackend(dim=64), layout_backend=layout
+    )
+    assert plain.encode_video_segments_multi_vector(segments) == [None, None]

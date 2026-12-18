@@ -318,6 +318,57 @@ def test_pipelined_ward_pooling_gives_the_serial_records() -> None:
     assert runs["threaded_images"] == runs["serial_a"]
 
 
+@pytest.mark.skipif(not IMAGENETTE.is_dir(), reason="imagenette2-320 not cached")
+def test_pipelined_video_segments_give_the_official_records() -> None:
+    """media-index#84: video segments preprocessed on a thread during the previous forward
+    pass and pooled on threads during the next ones give the bytes of the official path,
+    ``OmniEVIE.video_tokens`` then ``pooling.video_segment`` on one thread, per segment and
+    merged, on the serial path too. Each segment covers one ``prepare_frames`` case."""
+    from omnievie import pooling
+
+    paths = sorted(p for d in sorted(IMAGENETTE.iterdir()) if d.is_dir() for p in d.glob("*.JPEG"))
+    sizes = [
+        [(1920, 1080)] * 4,  # over the 3,600-token cap: scaled down
+        [(640, 480)] * 4,
+        [(320, 240)] * 2,  # a short clip under 336 px: scaled up, one temporal group
+        [(1280, 720)] * 3,  # odd: the last frame repeats
+        [(960, 720), (640, 480), (1600, 1200), (960, 720)],  # resized to the first frame's
+    ]
+    images = iter(paths)
+    segments = [
+        [Image.open(next(images)).convert("RGB").resize(size) for size in spec] for spec in sizes
+    ]
+    serial = OmniEVIE4BBackend(model_id=MODEL_ID, pool_workers=0)
+    pipelined = OmniEVIE4BBackend(model_id=MODEL_ID, pool_workers=4)
+    try:
+        model = serial._ensure_loaded("gpu")
+        pipelined._model, pipelined._gate, pipelined._device_loaded = model, serial._gate, "gpu"
+        parts, token_counts = [], []
+        for frames in segments:
+            tokens, grids = model.video_tokens([f.convert("RGB") for f in frames])
+            token_counts.append(int(tokens.shape[0]))
+            parts.append(pooling.video_segment(tokens, grids))
+        official = [record_from_unit_vectors(pooling.merge([p]).numpy()).to_bytes() for p in parts]
+        official_video = record_from_unit_vectors(pooling.merge(parts).numpy()).to_bytes()
+        runs: dict[str, Any] = {}
+        for name, backend in (("serial", serial), ("pipelined", pipelined)):
+            records = backend.encode_video_segments_multi_vector(segments)
+            runs[name] = [r.to_bytes() for r in records]
+            runs[f"{name}_video"] = backend.encode_video_multi_vector(segments).to_bytes()
+        runs["pipelined_alone"] = [
+            pipelined.encode_video_multi_vector([frames]).to_bytes() for frames in segments
+        ]
+    finally:
+        pipelined.unload_gpu()
+        serial.unload_gpu()
+    assert max(token_counts) > 3000 and min(token_counts) > 128, token_counts  # Ward runs
+    assert runs["serial"] == official
+    assert runs["pipelined"] == official
+    assert runs["pipelined_alone"] == official
+    assert runs["serial_video"] == official_video
+    assert runs["pipelined_video"] == official_video
+
+
 def test_worker_inputs_equal_the_processor_on_the_whole_batch() -> None:
     """media-index#83: the worker processes preprocess each image on its own and the calling
     process concatenates them. For same-size images that equals the official processor on the

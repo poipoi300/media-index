@@ -33,10 +33,16 @@ Image work around the GPU stays off the thread driving it:
   ``_processor_lock`` rather than the model's ``_lock``, and pooled on worker threads
   (``media-index#65``).
 
+Video segments run one per forward pass, as the official ``video_tokens`` runs them
+(``media-index#84``). One thread preprocesses the next segment under ``_processor_lock`` while
+the GPU runs the current one under ``_lock``, and worker threads pool each segment while the
+next one runs. At most ``pool_workers`` segments wait for or run their pooling, so the forward
+passes run ahead of slow pooling by that many segments and no further.
+
 Every batch holds the images the serial path gives it, and each step is a pure function of
 its batch, so the records match a serial run's byte for byte
-(``evals/results/omnievie_ward_overlap_v1.md``, ``omnievie_preprocess_overlap_v1.md`` and
-``omnievie_preprocess_overlap_v2.md``).
+(``evals/results/omnievie_ward_overlap_v1.md``, ``omnievie_preprocess_overlap_v1.md``,
+``omnievie_preprocess_overlap_v2.md`` and ``omnievie_video_overlap_v1.md``).
 """
 
 from __future__ import annotations
@@ -50,6 +56,7 @@ import threading
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import (
+    FIRST_COMPLETED,
     CancelledError,
     Executor,
     Future,
@@ -425,8 +432,9 @@ class OmniEVIE4BBackend:
         Text batches in :meth:`text_token_vectors` continue using ``max_batch_tokens`` directly.
         ``local_files_only`` loads a Hub ID from the local cache and fails if it is not there.
         ``pool_workers`` worker processes decode, preprocess and pool raw images beside the
-        GPU's forward passes (decoded images get as many pooling threads per call), and one
-        thread per call readies the next batch; ``0`` does all of it on the calling thread.
+        GPU's forward passes (decoded images and video segments get as many pooling threads
+        per call), and one thread per call readies the next batch; ``0`` does all of it on the
+        calling thread.
         """
         self._model_id = model_id
         self._head_dim = int(head_dim)
@@ -753,17 +761,19 @@ class OmniEVIE4BBackend:
 
         return preprocess
 
-    def _image_token_stream[T](
+    def _token_stream[T, G](
         self,
         batches: Iterator[list[tuple[int, T]]],
         inputs: Callable[[list[T]], Any],
+        tokens: Callable[[Any, list[int], Any, Any], list[tuple[int, Any, G]]],
         prep: Executor,
         *,
         device: DeviceUsed,
-    ) -> Iterator[list[tuple[int, Any, list[int]]]]:
+    ) -> Iterator[list[tuple[int, Any, G]]]:
         """Run each batch, yielding its ``(index, visual tokens, grid)`` as soon as its forward
-        pass ends. ``prep`` builds the next batch's model ``inputs`` meanwhile; it alone
-        advances ``batches``, one job at a time."""
+        pass ends, as ``tokens(model, indices, inputs, output)`` picks them out. ``prep`` builds
+        the next batch's model ``inputs`` meanwhile; it alone advances ``batches``, one job at a
+        time."""
         model = self._ensure_loaded(device)
         stopped = threading.Event()
 
@@ -780,19 +790,41 @@ class OmniEVIE4BBackend:
                 indices, enc = ready
                 with self._lock:
                     emb = model._run(enc)
-                image_token = model.processor.image_token_id
-                out: list[tuple[int, Any, list[int]]] = []
-                for row, idx in enumerate(indices):
-                    keep = enc["attention_mask"][row].bool()
-                    ids = enc["input_ids"][row][keep]
-                    tokens = emb[row][keep][ids == image_token]
-                    grid = [int(v) for v in enc["image_grid_thw"][row].tolist()]
-                    if tokens.shape[0] != (grid[1] // 2) * (grid[2] // 2):
-                        raise RuntimeError(f"visual token count does not match grid {grid}")
-                    out.append((idx, tokens.contiguous(), grid))
-                yield out
+                yield tokens(model, indices, enc, emb)
         finally:
             stopped.set()  # a preprocessing job not yet at the processor ends without it
+
+    @staticmethod
+    def _image_tokens(
+        model: Any, indices: list[int], enc: Any, emb: Any
+    ) -> list[tuple[int, Any, list[int]]]:
+        """Each image's visual tokens and grid, as ``OmniEVIE.image_tokens`` picks them out."""
+        image_token = model.processor.image_token_id
+        out: list[tuple[int, Any, list[int]]] = []
+        for row, idx in enumerate(indices):
+            keep = enc["attention_mask"][row].bool()
+            ids = enc["input_ids"][row][keep]
+            tokens = emb[row][keep][ids == image_token]
+            grid = [int(v) for v in enc["image_grid_thw"][row].tolist()]
+            if tokens.shape[0] != (grid[1] // 2) * (grid[2] // 2):
+                raise RuntimeError(f"visual token count does not match grid {grid}")
+            out.append((idx, tokens.contiguous(), grid))
+        return out
+
+    @staticmethod
+    def _video_tokens(
+        model: Any, indices: list[int], enc: Any, emb: Any
+    ) -> list[tuple[int, Any, list[list[int]]]]:
+        """One segment's video tokens and its ``[1, h, w]`` grid per temporal group, as
+        ``OmniEVIE.video_tokens`` picks them out. That takes the whole row, which holds no
+        padding only while each forward pass runs a single segment."""
+        if len(indices) != 1:
+            raise RuntimeError(f"{len(indices)} video segments in one forward pass")
+        tokens = emb[0][enc["input_ids"][0] == model.processor.video_token_id]
+        t, h, w = (int(v) for v in enc["video_grid_thw"][0].tolist())
+        if tokens.shape[0] != t * (h // 2) * (w // 2):
+            raise RuntimeError(f"video token count does not match grid {[t, h, w]}")
+        return [(indices[0], tokens.contiguous(), [[1, h, w]] * t)]
 
     def _image_token_batches(
         self, images: Sequence[Image.Image], *, device: DeviceUsed
@@ -801,8 +833,12 @@ class OmniEVIE4BBackend:
         tokens; encoding goes through :meth:`_pooled_image_records`)."""
         results: list[tuple[Any, list[int]] | None] = [None] * len(images)
         batches = self._image_batches(_done(images), {})
-        stream = self._image_token_stream(
-            batches, self._document_images(device), _CallingThread(), device=device
+        stream = self._token_stream(
+            batches,
+            self._document_images(device),
+            self._image_tokens,
+            _CallingThread(),
+            device=device,
         )
         for batch in stream:
             for idx, tokens, grid in batch:
@@ -811,11 +847,11 @@ class OmniEVIE4BBackend:
 
     @contextmanager
     def _cpu_jobs(self) -> Iterator[tuple[Executor, Executor]]:
-        """Threads for one encode call: workers for decode and pooling, and one for
-        preprocessing. On the way out, queued jobs are cancelled and running ones finish, so
-        no job outlives the call (an error surfaces only after that). The workers stop first:
-        a preprocessing job waiting on a cancelled decode then ends at once. Raw images use
-        worker processes instead (:meth:`_worker_jobs`)."""
+        """Threads for one encode call: workers for decode and pooling (of decoded images and
+        video segments), and one for preprocessing. On the way out, queued jobs are cancelled
+        and running ones finish, so no job outlives the call (an error surfaces only after
+        that). The workers stop first: a preprocessing job waiting on a cancelled decode then
+        ends at once. Raw images use worker processes instead (:meth:`_worker_jobs`)."""
         if self._pool_workers == 0:
             yield _CallingThread(), _CallingThread()
             return
@@ -844,7 +880,7 @@ class OmniEVIE4BBackend:
         errors: dict[int, str] = {}
         pending: dict[int, Future[MultiVectorRecord]] = {}
         batches = self._image_batches(decoded, errors)
-        for batch in self._image_token_stream(batches, inputs, prep, device=device):
+        for batch in self._token_stream(batches, inputs, self._image_tokens, prep, device=device):
             for idx, tokens, grid in batch:
                 pending[idx] = pool(tokens, grid)
         records = {idx: pending[idx].result() for idx in sorted(pending)}
@@ -914,20 +950,71 @@ class OmniEVIE4BBackend:
     def encode_video_multi_vector(
         self, segments: Sequence[Sequence[Image.Image]], *, device: DeviceUsed = "gpu"
     ) -> MultiVectorRecord:
-        """Frames of each <= 60 s segment of one video -> one merged ST-HAC record."""
-        model = self._ensure_loaded(device)
+        """Frames of each <= 60 s segment of one video -> one merged ST-HAC record. Segments
+        without frames are left out."""
         from omnievie import pooling
 
-        parts = []
-        for frames in segments:
-            if not frames:
-                continue
-            with self._processor_and_model():
-                tokens, grids = model.video_tokens([f.convert("RGB") for f in frames])
-            parts.append(pooling.video_segment(tokens, grids))
+        parts = self._video_segment_parts([s for s in segments if s], device=device)
         if not parts:
             raise ValueError("video has no decodable frames")
         return record_from_unit_vectors(pooling.merge(parts).numpy())
+
+    def encode_video_segments_multi_vector(
+        self, segments: Sequence[Sequence[Image.Image]], *, device: DeviceUsed = "gpu"
+    ) -> list[MultiVectorRecord]:
+        """The ST-HAC record of each segment, each equal byte for byte to
+        ``encode_video_multi_vector([segment])``. Every segment needs frames."""
+        from omnievie import pooling
+
+        for idx, frames in enumerate(segments):
+            if not frames:
+                raise ValueError(f"video segment {idx} has no frames")
+        return [
+            record_from_unit_vectors(pooling.merge([part]).numpy())
+            for part in self._video_segment_parts(segments, device=device)
+        ]
+
+    def _video_segment_parts(
+        self, segments: Sequence[Sequence[Image.Image]], *, device: DeviceUsed
+    ) -> list[Any]:
+        """Each segment's pooled ST-HAC vectors, in order. The prep thread preprocesses the
+        next segment during each forward pass, and a pooling thread pools each segment
+        during the next ones. Before it hands a segment to the pooling threads, the calling
+        thread waits until fewer than ``pool_workers`` segments' pooling jobs are unfinished,
+        so on a long video the queued jobs (each holding its segment's tokens, about 0.9 MB at
+        the 3,600-token cap) cannot pile up behind slow pooling. A failed job ends the call."""
+        if not segments:
+            return []
+        from omnievie import media, pooling
+
+        model = self._ensure_loaded(device)
+
+        def inputs(batch: list[Sequence[Image.Image]]) -> Any:
+            [frames] = batch
+            clip = media.prepare_frames([f.convert("RGB") for f in frames], media.VIDEO_TOKEN_CAP)
+            with self._processor_lock:
+                return model.processor.video([clip])
+
+        limit = max(1, self._pool_workers)
+        parts: list[Future[Any]] = []
+        unfinished: set[Future[Any]] = set()
+        with self._cpu_jobs() as (jobs, prep):
+            batches = ([(idx, frames)] for idx, frames in enumerate(segments))
+            for batch in self._token_stream(
+                batches, inputs, self._video_tokens, prep, device=device
+            ):
+                [(_, tokens, grids)] = batch
+                while len(unfinished) >= limit:
+                    done, unfinished = wait(unfinished, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        future.result()  # a failed job raises here, not after the video
+                job = jobs.submit(pooling.video_segment, tokens, grids)
+                parts.append(job)
+                if job.done():
+                    job.result()
+                else:
+                    unfinished.add(job)
+            return [part.result() for part in parts]
 
     # ------------------------------------------------------------------ queries
 
