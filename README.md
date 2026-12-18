@@ -30,7 +30,10 @@ them needs to run anything in the background.
   the CPU (indexing holds under a yield lease; short VRAM gives the retryable
   `insufficient_vram`), layout fits still may, and it needs the `omnievie` extra with a
   flash-attn wheel matching your torch build (see [evals/README.md](evals/README.md) "GPU
-  environment").
+  environment"). Image indexing decodes, preprocesses and pools photos in 4 worker processes,
+  so the thread driving the GPU does not share Python's interpreter lock with that work. The
+  workers add about 3.5–5.6 s to the first window after each model load and stay up until the
+  model unloads. Each holds about 0.9 GiB of RAM, and images pass through `/dev/shm`.
 - Vision-only layout encoders, also via `--model`: `facebook/dinov2-with-registers-large`
   (`2304 MiB`) and the gated DINOv3 checkpoints (`facebook/dinov3-vitb16-pretrain-lvd1689m`,
   `facebook/dinov3-vitl16-pretrain-lvd1689m`, `facebook/dinov3-vith16plus-pretrain-lvd1689m`,

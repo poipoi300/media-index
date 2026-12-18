@@ -6,10 +6,17 @@ The real-weight GPU checks live in ``tests/test_omnievie_gpu.py``.
 from __future__ import annotations
 
 import io
+import itertools
+import multiprocessing
+import os
+import re
+import signal
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from multiprocessing.synchronize import Event as SpawnEvent
 from types import SimpleNamespace
 from typing import Any
 
@@ -33,6 +40,17 @@ from media_index.omnievie_backend import (
     _length_sorted_batches,
     image_batch_token_budget,
 )
+from omnievie_fakes import (
+    CRASH,
+    IMAGE_TOKEN_ID,
+    FakeArray,
+    FakeWorkerKit,
+    fake_inputs,
+    tag_record,
+    tag_rows,
+)
+
+SPAWN = multiprocessing.get_context("spawn")
 
 
 def _unit(rng: np.random.Generator, n: int, d: int = 64) -> np.ndarray:
@@ -244,39 +262,7 @@ def test_image_batch_limit_respects_lower_max_batch_tokens_and_clamps_inputs() -
     assert clamped._image_batch_limit(1700, 2200) == 1
 
 
-class _FakeArray:
-    """Minimal torch-like NumPy wrapper so CPU tests need neither torch nor omnievie."""
-
-    def __init__(self, data: np.ndarray) -> None:
-        self._arr = np.asarray(data)
-
-    @property
-    def shape(self) -> tuple[int, ...]:
-        return self._arr.shape
-
-    def bool(self) -> _FakeArray:
-        return _FakeArray(self._arr.astype(bool))
-
-    def contiguous(self) -> _FakeArray:
-        return _FakeArray(np.ascontiguousarray(self._arr))
-
-    def tolist(self) -> Any:
-        return self._arr.tolist()
-
-    def numpy(self) -> np.ndarray:
-        return self._arr
-
-    def __getitem__(self, item: Any) -> _FakeArray:
-        if isinstance(item, _FakeArray):
-            item = item._arr
-        return _FakeArray(self._arr[item])
-
-    def __eq__(self, other: object) -> _FakeArray:  # type: ignore[override]
-        val = other._arr if isinstance(other, _FakeArray) else other
-        return _FakeArray(self._arr == val)
-
-
-IMAGE_TOKEN_ID = 99
+_FakeArray = FakeArray
 
 
 class _FakeImageModel:
@@ -309,18 +295,7 @@ class _FakeImageModel:
         batch = len(self.batches)
         self.batches.append((images[0].size, len(images)))
         self.batch_tags.append(tags)
-        # A small synthetic grid (4x4 -> 4 visual tokens) while preserving im.size.
-        n = len(images)
-        ids = np.full((n, 6), IMAGE_TOKEN_ID, dtype=np.int64)
-        ids[:, 0] = 1
-        ids[:, -1] = 2
-        return {
-            "input_ids": _FakeArray(ids),
-            "attention_mask": _FakeArray(np.ones((n, 6), dtype=np.int64)),
-            "image_grid_thw": _FakeArray(np.tile(np.array([[1, 4, 4]], dtype=np.int64), (n, 1))),
-            "_tags": np.array(tags, dtype=np.float32),
-            "_batch": batch,
-        }
+        return fake_inputs(tags, batch)
 
     def _run(self, enc: dict[str, Any]) -> _FakeArray:
         # The batch travels in ``enc``: the next batch may already be preprocessed.
@@ -408,10 +383,7 @@ def _tag_of(tokens: _FakeArray) -> int:
 def _tag_pool(tokens: _FakeArray, grid: list[int]) -> _FakeArray:
     """Deterministic stand-in for ST-HAC pooling: unit rows that depend on the image's tag."""
     assert grid == [1, 4, 4]
-    rows = np.zeros((3, 64), dtype=np.float32)
-    rows[:, 0] = 1.0
-    rows[np.arange(3), 1 + (_tag_of(tokens) + np.arange(3)) % 63] = 1.0
-    return _FakeArray(l2_normalize_rows(rows))
+    return _FakeArray(tag_rows(_tag_of(tokens)))
 
 
 def _tagged_images(specs: list[tuple[int, int, int]]) -> list[Image.Image]:
@@ -535,10 +507,8 @@ def _png(tag: int, size: tuple[int, int]) -> bytes:
     return buf.getvalue()
 
 
-@pytest.mark.parametrize("workers", [0, 4])
-def test_image_bytes_keep_per_file_errors_and_order(
-    monkeypatch: pytest.MonkeyPatch, workers: int
-) -> None:
+def test_image_bytes_keep_per_file_errors_and_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The serial path decodes on the calling thread; worker processes are tested below."""
     _fake_pooling(monkeypatch, _tag_pool)
     from media_index import omnievie_backend
 
@@ -557,9 +527,7 @@ def test_image_bytes_keep_per_file_errors_and_order(
         ("c", _png(30, (640, 480))),
     ]
     model = _FakeImageModel()
-    records, errors = _fake_backend(model, pool_workers=workers).encode_image_bytes_with_records(
-        items
-    )
+    records, errors = _fake_backend(model, pool_workers=0).encode_image_bytes_with_records(items)
     assert list(records) == ["a", "b", "c"]
     assert list(errors) == ["broken"]
     expected = {
@@ -569,12 +537,10 @@ def test_image_bytes_keep_per_file_errors_and_order(
         for key, tag in (("a", 10), ("b", 20), ("c", 30))
     }
     assert {key: rec.to_bytes() for key, rec in records.items()} == expected
-    caller = threading.current_thread().name
-    assert decode_threads
-    assert decode_threads == {caller} if workers == 0 else caller not in decode_threads
+    assert decode_threads == {threading.current_thread().name}
 
 
-def _wait(event: threading.Event, what: str) -> None:
+def _wait(event: threading.Event | SpawnEvent, what: str) -> None:
     assert event.wait(timeout=5.0), what
 
 
@@ -619,38 +585,7 @@ def test_next_batch_preprocesses_while_the_gpu_runs_the_current_one(
     assert threading.current_thread().name not in prep_threads
 
 
-def test_first_forward_starts_before_later_images_finish_decoding(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """media-index#77: an image that runs alone in its forward pass goes to the GPU as soon as
-    it is decoded; the last image's decode waits for the first forward to start."""
-    _fake_pooling(monkeypatch, _tag_pool)
-    from media_index import omnievie_backend
-    from media_index.transformers_backend import decode_upright_rgb as real_decode
-
-    first_forward = threading.Event()
-
-    def decode(raw: bytes) -> Image.Image:
-        image = real_decode(raw)
-        if int(np.asarray(image)[0, 0, 0]) == 40:
-            _wait(first_forward, "every decode had to finish before the first forward")
-        return image
-
-    def before_run(batch: int) -> None:
-        if batch == 0:
-            first_forward.set()
-
-    monkeypatch.setattr(omnievie_backend, "decode_upright_rgb", decode)
-    # 1700x2200 pages exceed half the default token budget: one per forward pass.
-    items = [(str(tag), _png(tag, (1700, 2200))) for tag in (10, 20, 30, 40)]
-    model = _FakeImageModel(before_run)
-    records, errors = _fake_backend(model).encode_image_bytes_with_records(items)
-    assert not errors
-    assert list(records) == ["10", "20", "30", "40"]
-    assert model.batch_tags == [[10], [20], [30], [40]]
-
-
-@pytest.mark.parametrize("workers", [0, 4])
+@pytest.mark.parametrize("workers", [0, 2])
 def test_forward_batches_match_the_size_buckets_whatever_decodes_fail(
     monkeypatch: pytest.MonkeyPatch, workers: int
 ) -> None:
@@ -665,12 +600,16 @@ def test_forward_batches_match_the_size_buckets_whatever_decodes_fail(
         for i, size in enumerate(sizes)
     ]
     model = _FakeImageModel()
-    records, errors = _fake_backend(model, pool_workers=workers).encode_image_bytes_with_records(
-        items
-    )
+    backend = _fake_backend(model, pool_workers=workers)
+    kit = FakeWorkerKit(SPAWN)
+    backend._worker_kit = kit
+    try:
+        records, errors = backend.encode_image_bytes_with_records(items)
+    finally:
+        backend._stop_workers()
     assert list(errors) == ["4", "12"]
     assert list(records) == [str(i) for i, size in enumerate(sizes) if size is not None]
-    assert sorted(model.batch_tags) == sorted(
+    assert sorted(model.batch_tags if workers == 0 else kit.batch_tags) == sorted(
         [
             [100, 102, 103, 105, 108, 109, 110, 111],  # first eight 500x375, failures left out
             [113, 114],
@@ -679,6 +618,300 @@ def test_forward_batches_match_the_size_buckets_whatever_decodes_fail(
             [107, 115],
         ]
     )
+
+
+@contextmanager
+def _worker_backend(
+    model: _FakeImageModel, kit: FakeWorkerKit, workers: int = 2
+) -> Iterator[OmniEVIE4BBackend]:
+    """A fake backend whose raw images go to ``workers`` spawned processes running ``kit``."""
+    backend = _fake_backend(model, pool_workers=workers)
+    backend._worker_kit = kit
+    try:
+        yield backend
+    finally:
+        backend._stop_workers()
+
+
+def _worker_pids() -> set[int]:
+    return {p.pid for p in multiprocessing.active_children() if p.pid is not None}
+
+
+# Mixed sizes, failed decodes, partial and full batches: 500x375 runs 8 per forward pass and
+# 1700x2200 alone, at the default budget.
+WORKER_SIZES: list[tuple[int, int] | None] = [
+    (500, 375),
+    (1700, 2200),
+    (500, 375),
+    None,
+    (640, 480),
+    *[(500, 375)] * 7,
+    (1700, 2200),
+    None,
+    (640, 480),
+]
+
+
+def _worker_items(order: list[int] | None = None) -> list[tuple[str, bytes]]:
+    items = [
+        (str(i), b"not an image" if size is None else _png(100 + i, size))
+        for i, size in enumerate(WORKER_SIZES)
+    ]
+    return [items[i] for i in order] if order is not None else items
+
+
+def _without_addresses(errors: dict[str, str]) -> dict[str, str]:
+    """Pillow names the buffer it read in its message, by memory address."""
+    return {k: re.sub(r"0x[0-9a-f]+", "0x?", message) for k, message in errors.items()}
+
+
+def test_raw_images_decode_preprocess_and_pool_in_worker_processes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """media-index#83: decode, preprocessing and Ward pooling of raw images run in worker
+    processes with no GPU, not on threads that share the GPU thread's GIL; only the first
+    image of a call is prepared on the calling thread, before any forward pass. The records,
+    errors and forward batches equal the serial path's, also with the input reordered."""
+    _fake_pooling(monkeypatch, _tag_pool)
+    reorder = [14, 1, 0, 5, 3, 2, 4, *range(6, 14)]
+    serial = {}
+    for name, order in (("given", None), ("reordered", reorder)):
+        model = _FakeImageModel()
+        records, errors = _fake_backend(model, pool_workers=0).encode_image_bytes_with_records(
+            _worker_items(order)
+        )
+        serial[name] = (
+            {k: r.to_bytes() for k, r in records.items()},
+            _without_addresses(errors),
+            sorted(model.batch_tags),
+        )
+    kit = FakeWorkerKit(SPAWN)
+    with _worker_backend(_FakeImageModel(), kit) as backend:
+        for name, order in (("given", None), ("reordered", reorder)):
+            before = len(kit.batch_tags)
+            records, errors = backend.encode_image_bytes_with_records(_worker_items(order))
+            assert list(records) == sorted(records, key=[k for k, _ in _worker_items(order)].index)
+            got = ({k: r.to_bytes() for k, r in records.items()}, _without_addresses(errors))
+            assert got == serial[name][:2], name
+            assert sorted(kit.batch_tags[before:]) == serial[name][2], name
+    assert set(serial["given"][1]) == {"3", "13"}
+    assert serial["given"][0] == {
+        str(i): tag_record(100 + i) for i, size in enumerate(WORKER_SIZES) if size is not None
+    }
+    events = kit.events()
+    workers = {pid for e, pid, _ in events if e == "start"}
+    assert os.getpid() not in workers and len(workers) <= 2
+    assert {detail for event, _, detail in events if event == "start"} == {""}  # no GPU
+    prepared = [(d, pid) for e, pid, d in events if e == "prepare"]
+    tags = {100 + i for i, size in enumerate(WORKER_SIZES) if size is not None}
+    assert {d for d, _ in prepared} == tags
+    # Each call's first image is prepared on the calling thread, while the GPU is idle.
+    firsts = {100 + int(_worker_items(order)[0][0]) for order in (None, reorder)}
+    assert {d for d, pid in prepared if pid == os.getpid()} == firsts
+    assert {pid for _, pid in prepared if pid != os.getpid()} <= workers
+    assert len(prepared) == 2 * len(tags)
+    pooled = [(d, pid) for e, pid, d in events if e == "pool"]
+    assert {d for d, _ in pooled} == tags and {pid for _, pid in pooled} <= workers
+
+
+def _pages(tags: list[int]) -> list[tuple[str, bytes]]:
+    # 1700x2200 pages exceed half the default token budget: one per forward pass.
+    return [(str(tag), _png(tag, (1700, 2200))) for tag in tags]
+
+
+def test_first_forward_starts_before_later_images_are_prepared() -> None:
+    """media-index#77, #83: an image that runs alone in its forward pass goes to the GPU as
+    soon as a worker has prepared it; the last image waits for the first forward to start."""
+    first_forward = SPAWN.Event()
+
+    def before_run(batch: int) -> None:
+        if batch == 0:
+            first_forward.set()
+
+    model = _FakeImageModel(before_run)
+    kit = FakeWorkerKit(SPAWN, wait_at={"prepare:40": first_forward})
+    with _worker_backend(model, kit) as backend:
+        records, errors = backend.encode_image_bytes_with_records(_pages([10, 20, 30, 40]))
+    assert not errors
+    assert list(records) == ["10", "20", "30", "40"]
+    assert kit.batch_tags == [[10], [20], [30], [40]]
+
+
+def test_worker_pooling_runs_beside_the_next_forward_pass() -> None:
+    """media-index#65, #83: batch N's pooling, in a worker, runs while batch N+1 is on the
+    GPU. Forward N+1 waits for pooling N to start, and pooling N waits for forward N+1 to
+    start, so the test fails unless they overlap."""
+    tags = [10, 20, 30, 40]
+    pool_started = {tag: SPAWN.Event() for tag in tags}
+    forward_started = {tag: SPAWN.Event() for tag in tags}
+
+    def before_run(batch: int) -> None:
+        forward_started[tags[batch]].set()
+        if batch > 0:
+            _wait(pool_started[tags[batch - 1]], f"forward {batch} ran before pooling")
+
+    kit = FakeWorkerKit(
+        SPAWN,
+        set_at={f"pool:{tag}": pool_started[tag] for tag in tags},
+        wait_at={f"pool:{a}": forward_started[b] for a, b in itertools.pairwise(tags)},
+    )
+    with _worker_backend(_FakeImageModel(before_run), kit) as backend:
+        records, errors = backend.encode_image_bytes_with_records(_pages(tags))
+    assert not errors
+    assert {k: r.to_bytes() for k, r in records.items()} == {str(t): tag_record(t) for t in tags}
+
+
+def test_workers_prepare_a_bounded_number_of_images_ahead() -> None:
+    """Prepared images wait in memory, so a call keeps at most two per worker submitted beyond
+    the one its batch planner waits on. Forward 0 runs while the planner holds image 1 for the
+    next batch: images 0 and 1 and 2 x 2 workers beyond, so image 5 is the last one prepared
+    until forward 0 ends."""
+    tags = list(range(10, 26))
+    last_allowed = SPAWN.Event()
+    seen: list[int] = []
+
+    def before_run(batch: int) -> None:
+        if batch == 0:
+            _wait(last_allowed, "the workers never ran ahead")
+            time.sleep(0.5)  # room for a prepare past the bound to show up
+            seen.extend(d for e, _, d in kit.events(timeout=0.5) if e == "prepare")
+
+    kit = FakeWorkerKit(SPAWN, set_at={f"prepare:{tags[5]}": last_allowed})
+    with _worker_backend(_FakeImageModel(before_run), kit, workers=2) as backend:
+        records, _ = backend.encode_image_bytes_with_records(_pages(tags))
+    assert len(records) == len(tags)
+    assert sorted(seen) == tags[:6]
+
+
+def test_a_finished_call_job_does_not_keep_its_prepared_image() -> None:
+    """A prepared image is freed once its batch is built: the call tracks only unfinished
+    jobs, so a long window holds no more prepared images than the lookahead allows."""
+    held: list[int] = []
+
+    def before_run(batch: int) -> None:
+        jobs = calls[0]
+        held.append(len(jobs._running))
+
+    calls: list[Any] = []
+    kit = FakeWorkerKit(SPAWN)
+    with _worker_backend(_FakeImageModel(before_run), kit, workers=2) as backend:
+        original = backend._worker_jobs
+
+        @contextmanager
+        def spy(device: Any) -> Iterator[Any]:
+            with original(device) as (jobs, prep):
+                calls.append(jobs)
+                yield jobs, prep
+
+        backend._worker_jobs = spy  # type: ignore[method-assign]
+        records, _ = backend.encode_image_bytes_with_records(_pages(list(range(10, 40))))
+    assert len(records) == 30
+    assert max(held) <= 2 * 2 + 2 + 2, held  # lookahead, the held image, pooling in flight
+
+
+def test_a_dead_worker_fails_the_call_and_the_next_call_gets_new_workers() -> None:
+    """A worker that dies (a native decoder crash, the OOM killer) fails the call, not the
+    other files one by one, and the next call runs on new workers; so does a call after a
+    worker died between calls."""
+    from concurrent.futures.process import BrokenProcessPool
+
+    kit = FakeWorkerKit(SPAWN)
+    with _worker_backend(_FakeImageModel(), kit) as backend:
+        items = _pages([10, 20])
+        with pytest.raises(BrokenProcessPool):
+            backend.encode_image_bytes_with_records([items[0], ("dies", CRASH), items[1]])
+        first = {pid for e, pid, _ in kit.events() if e == "start"}
+        records, errors = backend.encode_image_bytes_with_records(items)
+        assert list(records) == ["10", "20"] and not errors
+        second = {pid for e, pid, _ in kit.events() if e == "start"}
+        assert second and not second & first
+        # A worker killed between calls: the next call notices and starts new workers.
+        os.kill(next(iter(second)), signal.SIGKILL)
+        pool = backend._workers
+        assert pool is not None
+        deadline = time.monotonic() + 10.0
+        while not pool.executor._broken and time.monotonic() < deadline:
+            time.sleep(0.05)
+        records, errors = backend.encode_image_bytes_with_records(items)
+        assert list(records) == ["10", "20"] and not errors
+        assert backend._workers is not pool
+
+
+def test_unloading_idle_workers_waits_until_they_have_exited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The next model can load once ``unload_gpu`` returns: no worker is left running."""
+    monkeypatch.setitem(
+        sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(empty_cache=lambda: None))
+    )
+    kit = FakeWorkerKit(SPAWN)
+    backend = _fake_backend(_FakeImageModel(), pool_workers=2)
+    backend._worker_kit = kit
+    try:
+        backend.encode_image_bytes_with_records(_pages([10, 20, 30]))
+        workers = {pid for e, pid, _ in kit.events(timeout=0.5) if e == "start"}
+        assert workers and workers <= _worker_pids()
+        backend.unload_gpu()
+        assert not workers & _worker_pids(), "unload_gpu returned before the workers exited"
+    finally:
+        backend._stop_workers()
+
+
+def test_unloading_during_a_call_lets_it_finish_then_stops_the_workers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The workers stop with the model, but a call still running keeps them until it ends."""
+    monkeypatch.setitem(
+        sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(empty_cache=lambda: None))
+    )
+    reached, unloaded = SPAWN.Event(), SPAWN.Event()
+    kit = FakeWorkerKit(SPAWN, set_at={"prepare:40": reached}, wait_at={"prepare:40": unloaded})
+    backend = _fake_backend(_FakeImageModel(), pool_workers=2)
+    backend._worker_kit = kit
+    outcome: list[Any] = []
+    tags = [10, 20, 30, 40]
+    call = threading.Thread(
+        target=lambda: outcome.append(backend.encode_image_bytes_with_records(_pages(tags)))
+    )
+    call.start()
+    try:
+        _wait(reached, "the call never reached its last image")
+        workers = {pid for e, pid, _ in kit.events(timeout=0.5) if e == "start"}
+        assert workers and workers <= _worker_pids()
+        backend.unload_gpu()
+        assert workers <= _worker_pids(), "unload stopped the workers under a running call"
+        unloaded.set()
+        call.join(timeout=20.0)
+    finally:
+        unloaded.set()
+        backend._stop_workers()
+    assert not call.is_alive()
+    records, errors = outcome[0]
+    assert {k: r.to_bytes() for k, r in records.items()} == {str(t): tag_record(t) for t in tags}
+    assert not errors
+    assert not workers & _worker_pids(), "the workers outlived the model"
+    assert backend._workers is None
+
+
+def test_a_failed_worker_job_surfaces_after_every_job_has_stopped() -> None:
+    """A failed pooling job or forward pass raises only once none of the call's jobs is still
+    running in a worker."""
+    tags = [10, 20, 30, 40, 50, 60]
+    kit = FakeWorkerKit(SPAWN, fail_pool_tag=30, pool_seconds=0.1)
+    with _worker_backend(_FakeImageModel(), kit, workers=3) as backend:
+        with pytest.raises(ValueError, match="ward failed"):
+            backend.encode_image_bytes_with_records(_pages(tags))
+        assert kit.active.value == 0
+
+    def fail_third_forward(batch: int) -> None:
+        if batch == 2:
+            raise RuntimeError("forward failed")
+
+    kit = FakeWorkerKit(SPAWN, pool_seconds=0.1)
+    with _worker_backend(_FakeImageModel(fail_third_forward), kit, workers=3) as backend:
+        with pytest.raises(RuntimeError, match="forward failed"):
+            backend.encode_image_bytes_with_records(_pages(tags))
+        assert kit.active.value == 0
 
 
 class _ExclusiveProcessorModel(_FakeImageModel):

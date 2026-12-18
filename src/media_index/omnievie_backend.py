@@ -12,34 +12,56 @@ prompts, ST-HAC pooling and query gate, but batches forward passes:
 - Images and video segments are bucketed by identical input geometry, so every batch has
   one token length and needs no padding at all.
 
-Image work around the GPU runs on other threads, so the thread driving the GPU only runs
-forward passes:
+Image work around the GPU stays off the thread driving it:
 
-- Raw image bytes decode on worker threads. A batch goes to preprocessing as soon as its
-  images are decoded and it is full, so the GPU starts before the last decode ends
-  (``media-index#77``).
-- One preprocessing thread builds the next batch's inputs while the GPU runs the current one.
-  It shares the processor and tokenizer with the text path under ``_processor_lock``, not the
-  model's ``_lock`` (``media-index#77``).
-- Each batch's ST-HAC pooling (sklearn Ward, about 0.2 s on 4,096 tokens) runs on the worker
-  threads while the GPU encodes the next batch (``media-index#65``). Nearly all of Ward's time
-  is in scipy's pdist and linkage code, which leaves the GIL free.
+- For raw image bytes, worker processes decode each image and preprocess it on its own, and
+  run each image's ST-HAC pooling (sklearn Ward). In threads both held the GIL often enough to
+  slow the GPU thread's kernel dispatch (``media-index#83``). A batch's inputs are its images'
+  one-image inputs stacked, which equal the processor's output for the whole batch. The
+  workers get the raw bytes as tmpfs files and return pixel values in shared memory, so the
+  GPU's process never copies either while holding the GIL, so both need room in
+  ``/dev/shm`` (a call stages at most ``PREPARE_AHEAD_PER_WORKER`` raw images per worker, plus
+  one). Only a call's first image is prepared, and decoded, in the calling thread, while
+  nothing runs on the GPU yet; a decoder crash on any other image fails only the call.
+- A batch goes to the GPU as soon as its images are prepared and it is full, so the GPU starts
+  before the last decode ends, and one thread stacks the next batch's inputs while the GPU
+  runs the current one (``media-index#77``).
+- Each worker imports torch, transformers and the official package and holds a processor,
+  about 0.9 GiB of proportional set size, from the first raw-image call until the model
+  unloads (``evals/results/omnievie_preprocess_overlap_v2.md``).
+- Decoded images (``encode_images_multi_vector``) are preprocessed on that thread, under
+  ``_processor_lock`` rather than the model's ``_lock``, and pooled on worker threads
+  (``media-index#65``).
 
 Every batch holds the images the serial path gives it, and each step is a pure function of
 its batch, so the records match a serial run's byte for byte
-(``evals/results/omnievie_ward_overlap_v1.md`` and ``omnievie_preprocess_overlap_v1.md``).
+(``evals/results/omnievie_ward_overlap_v1.md``, ``omnievie_preprocess_overlap_v1.md`` and
+``omnievie_preprocess_overlap_v2.md``).
 """
 
 from __future__ import annotations
 
 import itertools
+import multiprocessing
+import os
+import signal
+import tempfile
 import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import (
+    CancelledError,
+    Executor,
+    Future,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    wait,
+)
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple, Protocol
 
 import numpy as np
 from PIL import Image
@@ -57,9 +79,14 @@ DEFAULT_OMNIEVIE_MODEL_ID = "tencent/OmniEVIE-4B"
 TEXT_WINDOW_CHUNKS = 8  # matches omnievie.encoder.TEXT_WINDOW_CHUNKS (about 1K tokens)
 DEFAULT_OMNIEVIE_BATCH_SIZE = 8
 DEFAULT_OMNIEVIE_PEAK_VRAM_MIB = 12288
-# Threads per encode call for image decode and Ward pooling (media-index#65); each call also
-# has one preprocessing thread (media-index#77).
+# Worker processes that decode, preprocess and pool raw images (media-index#83); decoded images
+# get as many pooling threads per call (media-index#65). Each call also has one thread that
+# readies the next batch (media-index#77).
 DEFAULT_OMNIEVIE_POOL_WORKERS = 4
+# Images a call has the workers prepare beyond the one its batch planner waits on, per worker.
+# Images whose same-size batch is not yet full still wait in memory until it is, or until
+# the last image of the call is prepared, as decoded images did before.
+PREPARE_AHEAD_PER_WORKER = 2
 # Empirically measured on RTX 5090 (bf16 weights ~8,765 MiB + active CUDA context ~648 MiB
 # + ~315 MiB driver margin = 9,728 MiB; ~0.305 MiB/token live activations + up to ~0.32 MiB/token
 # mixed-shape PyTorch caching-allocator retention, padded to 0.80 MiB/token for diverse shapes).
@@ -128,9 +155,6 @@ def _length_sorted_batches(
     return batches
 
 
-type _ImageBatch = list[tuple[int, Image.Image]]
-
-
 class _CallingThread(Executor):
     """Runs each job at submit on the calling thread (``pool_workers=0``)."""
 
@@ -151,6 +175,225 @@ def _done[T](values: Sequence[T]) -> list[Future[T]]:
         future.set_result(value)
         futures.append(future)
     return futures
+
+
+@dataclass(frozen=True, slots=True)
+class DecodeFailed:
+    """An image that did not decode. It travels as a value, so only its own file fails: an
+    exception from a job means the job itself broke, and fails the whole call."""
+
+    message: str
+
+
+class PreparedImage(NamedTuple):
+    """One decoded image's processor inputs, made in a worker process, and its upright size."""
+
+    size: tuple[int, int]
+    inputs: dict[str, Any]
+
+
+def _decode_or_failure(raw: bytes) -> Image.Image | DecodeFailed:
+    try:
+        return decode_upright_rgb(raw)
+    except Exception as exc:
+        return DecodeFailed(str(exc))
+
+
+class WorkerKit(Protocol):
+    """What the worker processes run, plus how a batch's prepared images are joined back in
+    the calling process. It is pickled into each worker, which calls :meth:`start` once."""
+
+    def start(self) -> None: ...
+
+    def prepare(
+        self, raw: bytes, preprocess: Callable[[list[Image.Image]], Any] | None = None
+    ) -> PreparedImage | DecodeFailed:
+        """Decode one image and build its one-image processor inputs: in a worker, with the
+        processor :meth:`start` made, or in the calling process with ``preprocess``."""
+        ...
+
+    def pool(self, tokens: np.ndarray, grid: list[int]) -> MultiVectorRecord:
+        """One image's ST-HAC record from its visual tokens (in a worker)."""
+        ...
+
+    def merge(self, inputs: Sequence[dict[str, Any]]) -> Any:
+        """A batch's model inputs from its images' prepared inputs (in the calling process)."""
+        ...
+
+
+@dataclass(slots=True)
+class OmniEVIEWorkerKit:
+    """The official processor and pooling, in a worker process.
+
+    A batch's inputs are its images' one-image inputs concatenated along the batch axis. For
+    same-size images they equal ``document_images`` on the whole batch, key by key, dtype and
+    bytes (checked on the #65 photos and in ``tests/test_omnievie_gpu.py``), and preprocessing
+    gives the same bytes at any torch thread count, so a worker uses one thread. Pixel values
+    come back in shared memory, so the calling process never copies them while holding the
+    GIL; the small tensors come back as arrays.
+    """
+
+    checkpoint: str
+    max_image_tokens: int
+    _processor: Any = field(default=None, repr=False)
+
+    def start(self) -> None:
+        import torch  # type: ignore[import-not-found]
+        import torch.multiprocessing  # type: ignore[import-not-found]  # shared-memory tensors
+        from omnievie.processing import OmniEVIEProcessor  # type: ignore[import-not-found]
+
+        torch.set_num_threads(1)
+        self._processor = OmniEVIEProcessor(self.checkpoint, max_image_tokens=self.max_image_tokens)
+
+    def prepare(
+        self, raw: bytes, preprocess: Callable[[list[Image.Image]], Any] | None = None
+    ) -> PreparedImage | DecodeFailed:
+        image = _decode_or_failure(raw)
+        if isinstance(image, DecodeFailed):
+            return image
+        enc = (preprocess or self._processor.document_images)([image])
+        return PreparedImage(
+            image.size,
+            {k: v if k == "pixel_values" else v.numpy() for k, v in enc.items()},
+        )
+
+    def pool(self, tokens: np.ndarray, grid: list[int]) -> MultiVectorRecord:
+        import torch
+        from omnievie import pooling  # type: ignore[import-not-found]
+
+        return record_from_unit_vectors(pooling.image(torch.from_numpy(tokens), grid).numpy())
+
+    def merge(self, inputs: Sequence[dict[str, Any]]) -> Any:
+        import torch
+
+        return {k: torch.cat([torch.as_tensor(enc[k]) for enc in inputs]) for k in inputs[0]}
+
+
+# The kit of this worker process, set by ``_worker_start``.
+_worker_kit: WorkerKit | None = None
+
+
+def _worker_start(kit: WorkerKit) -> None:
+    """Worker process initializer. The workers never touch the GPU, and Ctrl-C goes to the
+    parent, which stops them."""
+    global _worker_kit
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    kit.start()
+    _worker_kit = kit
+
+
+def _worker_prepare(staged: str) -> PreparedImage | DecodeFailed:
+    """Prepare the image staged at ``staged``, which this job then removes."""
+    assert _worker_kit is not None
+    path = Path(staged)
+    raw = path.read_bytes()
+    path.unlink()
+    return _worker_kit.prepare(raw)
+
+
+# Raw images reach the workers as files here (RAM-backed where it exists) rather than through
+# the job pipe: pickling several megabytes holds the GIL, and it lands right between two
+# forward passes, while ``os.write`` copies them with the GIL released.
+_STAGING_ROOT = "/dev/shm" if os.path.isdir("/dev/shm") else None
+
+
+def _stage(directory: str, index: int, raw: bytes) -> str:
+    path = os.path.join(directory, f"{index}.raw")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        view = memoryview(raw)
+        while view:
+            view = view[os.write(fd, view) :]
+    finally:
+        os.close(fd)
+    return path
+
+
+def _worker_pool(tokens: np.ndarray, grid: list[int]) -> MultiVectorRecord:
+    assert _worker_kit is not None
+    return _worker_kit.pool(tokens, grid)
+
+
+@dataclass(slots=True)
+class _WorkerPool:
+    """The backend's worker processes and the encode calls using them. A retired pool shuts
+    down once its last call ends."""
+
+    executor: ProcessPoolExecutor
+    calls: int = 0
+    retired: bool = False
+
+
+class _CallJobs:
+    """One encode call's jobs on the worker processes. :meth:`cancel` cancels those not yet
+    started and refuses new ones; :meth:`wait` then waits for the rest, so no job outlives
+    the call. Only unfinished jobs are tracked: a finished one's result belongs to whoever
+    took it, so a prepared image is freed once its batch is built."""
+
+    def __init__(self, executor: Executor, ahead: int) -> None:
+        self._executor = executor
+        self._ahead = max(1, ahead)
+        self._running: set[Future[Any]] = set()
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._staging: tempfile.TemporaryDirectory[str] | None = None
+
+    def staged(self, raws: Iterable[bytes]) -> Iterator[str]:
+        """Each raw image written to a file of this call's staging directory, as it is
+        needed; a job that reads one removes it, :meth:`cleanup` the rest."""
+        if self._staging is None:
+            self._staging = tempfile.TemporaryDirectory(prefix="omnievie-", dir=_STAGING_ROOT)
+        for index, raw in enumerate(raws):
+            yield _stage(self._staging.name, index, raw)
+
+    def cleanup(self) -> None:
+        if self._staging is not None:
+            self._staging.cleanup()
+
+    def submit[T](self, fn: Callable[..., T], /, *args: Any) -> Future[T]:
+        with self._lock:
+            if self._cancelled:
+                raise CancelledError("the encode call is ending")
+            future = self._executor.submit(fn, *args)
+            self._running.add(future)
+        future.add_done_callback(self._finished)
+        return future
+
+    def _finished(self, future: Future[Any]) -> None:
+        with self._lock:
+            self._running.discard(future)
+
+    def ahead[A, T](self, fn: Callable[[A], T], inputs: Iterable[A]) -> Iterator[Future[T]]:
+        """``fn`` of each input, in order, keeping at most ``ahead`` inputs submitted beyond
+        the one the consumer holds, so prepared images do not pile up in memory. The first
+        ones are submitted at once, not when the consumer first asks."""
+        pending: deque[Future[T]] = deque()
+        source = iter(inputs)
+
+        def fill() -> None:
+            for arg in itertools.islice(source, self._ahead + 1 - len(pending)):
+                pending.append(self.submit(fn, arg))
+
+        def drain() -> Iterator[Future[T]]:
+            while pending:
+                yield pending.popleft()
+                fill()
+
+        fill()
+        return drain()
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            futures = list(self._running)
+        for future in futures:
+            future.cancel()
+
+    def wait(self) -> None:
+        with self._lock:
+            futures = list(self._running)
+        wait(futures)
 
 
 class OmniEVIE4BBackend:
@@ -181,9 +424,9 @@ class OmniEVIE4BBackend:
         :func:`image_batch_token_budget` (with ``max_batch_tokens`` as the upper ceiling).
         Text batches in :meth:`text_token_vectors` continue using ``max_batch_tokens`` directly.
         ``local_files_only`` loads a Hub ID from the local cache and fails if it is not there.
-        ``pool_workers`` threads per image encode call decode raw bytes and run each batch's
-        ST-HAC pooling, beside the GPU's forward passes, and one more thread preprocesses the
-        next batch; ``0`` does all of it on the calling thread.
+        ``pool_workers`` worker processes decode, preprocess and pool raw images beside the
+        GPU's forward passes (decoded images get as many pooling threads per call), and one
+        thread per call readies the next batch; ``0`` does all of it on the calling thread.
         """
         self._model_id = model_id
         self._head_dim = int(head_dim)
@@ -203,6 +446,12 @@ class OmniEVIE4BBackend:
         # Backends that share one loaded model (the evals) must run one call at a time.
         self._lock = threading.RLock()
         self._processor_lock = threading.Lock()
+        # Worker processes start with the first raw-image call and stop when the model
+        # unloads; ``_workers_lock`` is taken after ``_lock`` when both are held. Tests swap
+        # in a fake kit.
+        self._worker_kit: WorkerKit | None = None
+        self._workers: _WorkerPool | None = None
+        self._workers_lock = threading.Lock()
 
     # ------------------------------------------------------------------ contract properties
 
@@ -282,7 +531,7 @@ class OmniEVIE4BBackend:
                 raise RuntimeError(
                     f"CUDA unavailable for OmniEVIE-4B (cuda_error={runtime['cuda_error']!r})"
                 )
-            from omnievie import OmniEVIE, QueryGate  # type: ignore[import-not-found]
+            from omnievie import OmniEVIE, QueryGate
 
             source = self._checkpoint_source()
             self._model = OmniEVIE.from_pretrained(
@@ -317,14 +566,101 @@ class OmniEVIE4BBackend:
         with self._processor_lock, self._lock:
             yield
 
+    # ------------------------------------------------------------------ worker processes
+
+    def _kit(self) -> WorkerKit:
+        if self._worker_kit is None:
+            source = self._checkpoint_source()
+            if not Path(source).is_dir():
+                # The model is loaded, so its files are cached: every worker reads the
+                # snapshot the model came from.
+                from huggingface_hub import hf_hub_download
+
+                source = str(
+                    Path(hf_hub_download(source, "config.json", local_files_only=True)).parent
+                )
+            self._worker_kit = OmniEVIEWorkerKit(source, self._max_image_tokens)
+        return self._worker_kit
+
+    def _lease_workers(self) -> _WorkerPool:
+        """The running worker pool, started if there is none, counted as used by one more
+        encode call in the same step, so it cannot shut down in between. Workers
+        spawn as jobs arrive, up to ``pool_workers``, and live until the model unloads, so
+        only the first image call after a load waits for them; text-only use starts none."""
+        broken = None
+        with self._workers_lock:
+            if self._workers is not None and self._workers.executor._broken:
+                # A worker died between calls (the OOM killer, a kill): start afresh.
+                broken = self._workers if self._retire_locked(self._workers) else None
+            if self._workers is None:
+                executor = ProcessPoolExecutor(
+                    self._pool_workers,
+                    mp_context=multiprocessing.get_context("spawn"),
+                    initializer=_worker_start,
+                    initargs=(self._kit(),),
+                )
+                self._workers = _WorkerPool(executor)
+            self._workers.calls += 1
+            pool = self._workers
+        if broken is not None:
+            broken.executor.shutdown(wait=True, cancel_futures=True)
+        return pool
+
+    def _retire_locked(self, pool: _WorkerPool) -> bool:
+        """Take ``pool`` out of use (``_workers_lock`` held). True when no call uses it, so
+        the caller shuts it down once the lock is released; otherwise its last call does."""
+        pool.retired = True
+        if self._workers is pool:
+            self._workers = None
+        return pool.calls == 0
+
+    def _stop_workers(self) -> None:
+        """Retire the workers and, unless a call still uses them, wait until they exit."""
+        with self._workers_lock:
+            pool = self._workers
+            idle = pool is not None and self._retire_locked(pool)
+        if pool is not None and idle:
+            pool.executor.shutdown(wait=True, cancel_futures=True)
+
+    @contextmanager
+    def _worker_jobs(self, device: DeviceUsed) -> Iterator[tuple[_CallJobs, Executor]]:
+        """Worker-process jobs for one encode call, and its thread that readies the next
+        batch. A pool whose worker died is retired; the next call starts a new one. The model
+        loads first, so the workers read the snapshot it loaded from."""
+        self._ensure_loaded(device)
+        pool = self._lease_workers()
+        jobs = _CallJobs(pool.executor, PREPARE_AHEAD_PER_WORKER * self._pool_workers)
+        prep = ThreadPoolExecutor(1, thread_name_prefix="omnievie-prep")
+        try:
+            try:
+                yield jobs, prep
+            finally:
+                # Cancelled first, so a batch the prep thread still plans ends at its next
+                # image instead of waiting for the window's remaining ones.
+                jobs.cancel()
+                prep.shutdown(wait=True, cancel_futures=True)
+                jobs.wait()
+                jobs.cleanup()
+        except BrokenProcessPool:
+            with self._workers_lock:
+                self._retire_locked(pool)  # still in use by this call: shuts down below
+            raise
+        finally:
+            with self._workers_lock:
+                pool.calls -= 1
+                last = pool.retired and pool.calls == 0
+            if last:
+                pool.executor.shutdown(wait=True, cancel_futures=True)
+
     def unload_gpu(self) -> None:
         with self._lock:
+            self._stop_workers()
             if self._model is None:
                 return
             self._model = None
             self._gate = None
             self._device_loaded = None
-            import torch  # type: ignore[import-not-found]
+            import torch
 
             torch.cuda.empty_cache()
 
@@ -381,23 +717,22 @@ class OmniEVIE4BBackend:
         )
         return max(1, min(self._max_batch_size, budget // max(1, tokens)))
 
-    def _image_batches(
-        self, decoded: Sequence[Future[Image.Image]], errors: dict[int, str]
-    ) -> Iterator[_ImageBatch]:
+    def _image_batches[T: (Image.Image, PreparedImage)](
+        self, decoded: Iterable[Future[T | DecodeFailed]], errors: dict[int, str]
+    ) -> Iterator[list[tuple[int, T]]]:
         """Forward batches of ``(index, image)``, each yielded once its images are decoded.
 
         Same-size images share a batch (identical token counts, no padding), up to the size's
         :meth:`_image_batch_limit`, in input order. A batch is yielded as soon as it is full,
         and the partial ones after the last decode, so a batch holds the same images it would
         if every decode had finished first. Images that fail to decode go to ``errors``, by
-        input index, and are left out.
+        input index, and are left out; a job that raises fails the call.
         """
-        by_size: dict[tuple[int, int], _ImageBatch] = {}
+        by_size: dict[tuple[int, int], list[tuple[int, T]]] = {}
         for idx, future in enumerate(decoded):
-            try:
-                image = future.result()
-            except Exception as exc:
-                errors[idx] = str(exc)
+            image = future.result()
+            if isinstance(image, DecodeFailed):
+                errors[idx] = image.message
                 continue
             group = by_size.setdefault(image.size, [])
             group.append((idx, image))
@@ -408,12 +743,27 @@ class OmniEVIE4BBackend:
             if group:
                 yield group
 
-    def _image_token_stream(
-        self, batches: Iterator[_ImageBatch], prep: Executor, *, device: DeviceUsed
+    def _document_images(self, device: DeviceUsed) -> Callable[[list[Image.Image]], Any]:
+        """The official preprocessing of a batch of decoded images."""
+
+        def preprocess(images: list[Image.Image]) -> Any:
+            model = self._ensure_loaded(device)
+            with self._processor_lock:
+                return model.processor.document_images(images)
+
+        return preprocess
+
+    def _image_token_stream[T](
+        self,
+        batches: Iterator[list[tuple[int, T]]],
+        inputs: Callable[[list[T]], Any],
+        prep: Executor,
+        *,
+        device: DeviceUsed,
     ) -> Iterator[list[tuple[int, Any, list[int]]]]:
         """Run each batch, yielding its ``(index, visual tokens, grid)`` as soon as its forward
-        pass ends. ``prep`` preprocesses the next batch meanwhile; it alone advances
-        ``batches``, one job at a time."""
+        pass ends. ``prep`` builds the next batch's model ``inputs`` meanwhile; it alone
+        advances ``batches``, one job at a time."""
         model = self._ensure_loaded(device)
         stopped = threading.Event()
 
@@ -421,9 +771,7 @@ class OmniEVIE4BBackend:
             batch = None if stopped.is_set() else next(batches, None)
             if batch is None or stopped.is_set():
                 return None
-            with self._processor_lock:
-                enc = model.processor.document_images([img for _, img in batch])
-            return [idx for idx, _ in batch], enc
+            return [idx for idx, _ in batch], inputs([item for _, item in batch])
 
         try:
             upcoming = prep.submit(preprocess)
@@ -453,7 +801,10 @@ class OmniEVIE4BBackend:
         tokens; encoding goes through :meth:`_pooled_image_records`)."""
         results: list[tuple[Any, list[int]] | None] = [None] * len(images)
         batches = self._image_batches(_done(images), {})
-        for batch in self._image_token_stream(batches, _CallingThread(), device=device):
+        stream = self._image_token_stream(
+            batches, self._document_images(device), _CallingThread(), device=device
+        )
+        for batch in stream:
             for idx, tokens, grid in batch:
                 results[idx] = (tokens, grid)
         return [r for r in results if r is not None]
@@ -463,7 +814,8 @@ class OmniEVIE4BBackend:
         """Threads for one encode call: workers for decode and pooling, and one for
         preprocessing. On the way out, queued jobs are cancelled and running ones finish, so
         no job outlives the call (an error surfaces only after that). The workers stop first:
-        a preprocessing job waiting on a cancelled decode then ends at once."""
+        a preprocessing job waiting on a cancelled decode then ends at once. Raw images use
+        worker processes instead (:meth:`_worker_jobs`)."""
         if self._pool_workers == 0:
             yield _CallingThread(), _CallingThread()
             return
@@ -477,29 +829,36 @@ class OmniEVIE4BBackend:
         finally:
             prep.shutdown(wait=True, cancel_futures=True)
 
-    def _pooled_image_records(
+    def _pooled_image_records[T: (Image.Image, PreparedImage)](
         self,
-        decoded: Sequence[Future[Image.Image]],
-        jobs: Executor,
+        decoded: Iterable[Future[T | DecodeFailed]],
+        inputs: Callable[[list[T]], Any],
+        pool: Callable[[Any, list[int]], Future[MultiVectorRecord]],
         prep: Executor,
         *,
         device: DeviceUsed,
     ) -> tuple[dict[int, MultiVectorRecord], dict[int, str]]:
-        """ST-HAC records of decoded RGB images, and decode errors, by input index. Each
-        batch's pooling runs on ``jobs`` while the next batch's forward pass runs."""
+        """ST-HAC records of decoded images, and decode errors, by input index. ``inputs``
+        builds a batch's model inputs on ``prep`` while the previous batch's forward pass
+        runs, and ``pool`` starts each image's pooling while the next one runs."""
+        errors: dict[int, str] = {}
+        pending: dict[int, Future[MultiVectorRecord]] = {}
+        batches = self._image_batches(decoded, errors)
+        for batch in self._image_token_stream(batches, inputs, prep, device=device):
+            for idx, tokens, grid in batch:
+                pending[idx] = pool(tokens, grid)
+        records = {idx: pending[idx].result() for idx in sorted(pending)}
+        return records, errors  # in input order: the batches walk the decodes in it
+
+    @staticmethod
+    def _pool_on(jobs: Executor) -> Callable[[Any, list[int]], Future[MultiVectorRecord]]:
+        """Official ST-HAC pooling of one image's visual tokens, as a job on ``jobs``."""
         from omnievie import pooling
 
         def record(tokens: Any, grid: list[int]) -> MultiVectorRecord:
             return record_from_unit_vectors(pooling.image(tokens, grid).numpy())
 
-        errors: dict[int, str] = {}
-        pending: dict[int, Future[MultiVectorRecord]] = {}
-        batches = self._image_batches(decoded, errors)
-        for batch in self._image_token_stream(batches, prep, device=device):
-            for idx, tokens, grid in batch:
-                pending[idx] = jobs.submit(record, tokens, grid)
-        records = {idx: pending[idx].result() for idx in sorted(pending)}
-        return records, errors  # in input order: the batches walk the decodes in it
+        return lambda tokens, grid: jobs.submit(record, tokens, grid)
 
     # ------------------------------------------------------------------ documents
 
@@ -547,7 +906,9 @@ class OmniEVIE4BBackend:
         """Photos, screenshots or rendered pages -> ST-HAC compressed records."""
         rgb = [composite_to_rgb(img) for img in images]
         with self._cpu_jobs() as (jobs, prep):
-            records, _ = self._pooled_image_records(_done(rgb), jobs, prep, device=device)
+            records, _ = self._pooled_image_records(
+                _done(rgb), self._document_images(device), self._pool_on(jobs), prep, device=device
+            )
         return [records[idx] for idx in range(len(rgb))]
 
     def encode_video_multi_vector(
@@ -626,10 +987,41 @@ class OmniEVIE4BBackend:
     def encode_image_bytes_with_records(
         self, items: Sequence[tuple[str, bytes]], *, device: DeviceUsed = "gpu"
     ) -> tuple[dict[str, MultiVectorRecord], dict[str, str]]:
-        """One pass over raw images: each record, whose ``mean_f32`` is the file vector."""
-        with self._cpu_jobs() as (jobs, prep):
-            decoded = [jobs.submit(decode_upright_rgb, raw) for _, raw in items]
-            records, errors = self._pooled_image_records(decoded, jobs, prep, device=device)
+        """One pass over raw images: each record, whose ``mean_f32`` is the file vector.
+
+        With ``pool_workers``, the worker processes decode, preprocess and pool every image
+        but the first, so the only Python work left beside the forward passes is stacking
+        each batch's inputs; otherwise the calling thread does it all, in the same batches."""
+        raws = [raw for _, raw in items]
+        if not raws:
+            return {}, {}
+        if self._pool_workers == 0:
+            calling = _CallingThread()
+            records, errors = self._pooled_image_records(
+                [calling.submit(_decode_or_failure, raw) for raw in raws],
+                self._document_images(device),
+                self._pool_on(calling),
+                calling,
+                device=device,
+            )
+        else:
+            with self._worker_jobs(device) as (jobs, prep):
+                kit = self._kit()
+
+                def pool(tokens: Any, grid: list[int]) -> Future[MultiVectorRecord]:
+                    return jobs.submit(_worker_pool, tokens.numpy(), grid)
+
+                def inputs(batch: list[PreparedImage]) -> Any:
+                    return kit.merge([image.inputs for image in batch])
+
+                # The workers start on the rest while the calling thread prepares the first
+                # image itself: nothing runs on the GPU yet, so its GIL use costs nothing,
+                # and it gets every torch thread.
+                rest = jobs.ahead(_worker_prepare, jobs.staged(raws[1:]))
+                first = _done([kit.prepare(raws[0], self._document_images(device))])
+                records, errors = self._pooled_image_records(
+                    itertools.chain(first, rest), inputs, pool, prep, device=device
+                )
         return (
             {items[idx][0]: rec for idx, rec in records.items()},
             {items[idx][0]: message for idx, message in errors.items()},

@@ -18,7 +18,7 @@ from media_index.backend import DOCUMENT_TEXT_INSTRUCTION, StubImageBackend
 from media_index.indexer import _image_multi_vectors
 from media_index.multimodal_backends import HybridLayoutRetrievalBackend
 from media_index.multivector import MultiVectorRecord, record_from_unit_vectors
-from media_index.omnievie_backend import OmniEVIE4BBackend, _ImageBatch
+from media_index.omnievie_backend import OmniEVIE4BBackend
 from media_index.protocol import DeviceUsed, ProtocolError
 from media_index.transformers_backend import (
     KNOWN_LAYOUT_MODELS,
@@ -930,19 +930,21 @@ class _CapturingOmniEVIE(OmniEVIE4BBackend):
     """OmniEVIE backend that records the images reaching the model instead of loading it."""
 
     def __init__(self) -> None:
-        super().__init__(allow_gpu=False)
+        # The calling thread decodes raw bytes as the worker processes do (_decode_or_failure).
+        super().__init__(allow_gpu=False, pool_workers=0)
         self.seen: list[Image.Image] = []
 
-    def _image_token_stream(
+    def _image_token_stream[T](
         self,
-        batches: Iterator[_ImageBatch],
+        batches: Iterator[list[tuple[int, T]]],
+        inputs: Callable[[list[T]], Any],
         prep: Executor,
         *,
         device: DeviceUsed,
     ) -> Iterator[list[tuple[int, Any, list[int]]]]:
-        _ = prep, device
+        _ = inputs, prep, device
         for batch in batches:
-            self.seen.extend(img.copy() for _, img in batch)
+            self.seen.extend(img.copy() for _, img in batch if isinstance(img, Image.Image))
             yield [(idx, None, [1, 2, 2]) for idx, _ in batch]
 
 

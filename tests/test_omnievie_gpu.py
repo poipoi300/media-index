@@ -55,12 +55,23 @@ from media_index.multivector import (  # noqa: E402
     record_from_unit_vectors,
 )
 from media_index.omnievie_backend import OmniEVIE4BBackend  # noqa: E402
+from media_index.transformers_backend import decode_upright_rgb  # noqa: E402
 
 if not torch.cuda.is_available():
     pytest.skip("CUDA unavailable", allow_module_level=True)
 
 MODEL_ID = os.environ.get("MEDIA_INDEX_OMNIEVIE_MODEL_PATH", "tencent/OmniEVIE-4B")
 IMAGENETTE = Path.home() / ".cache" / "media-index" / "evals" / "imagenette2-320" / "val"
+
+
+def _snapshot_dir() -> str:
+    if Path(MODEL_ID).is_dir():
+        return MODEL_ID
+    from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+    return str(Path(hf_hub_download(MODEL_ID, "config.json", local_files_only=True)).parent)
+
+
 DEMO_DIR = Path(
     os.environ.get(
         "MEDIA_INDEX_OMNIEVIE_DEMO_DIR",
@@ -244,11 +255,12 @@ def test_bf16_batched_records_rank_like_batch_size_one(gdn_kernel: GdnKernel) ->
 
 @pytest.mark.skipif(not IMAGENETTE.is_dir(), reason="imagenette2-320 not cached")
 def test_pipelined_ward_pooling_gives_the_serial_records() -> None:
-    """media-index#65, #77: pooling and preprocessing beside the GPU, and forward passes that
-    start before the last decode, write the same bytes as the serial path. Two serial runs
-    bound the forward pass's own run-to-run noise, so a pipelining fault cannot hide behind
-    it. Reordering the input so the batches run in another order, each keeping its images in
-    the same rows, changes no record either."""
+    """media-index#65, #77, #83: decode, preprocessing and pooling in worker processes beside
+    the GPU, and forward passes that start before the last decode, write the same bytes as
+    the serial path. Two serial runs bound the forward pass's own run-to-run noise, so a
+    pipelining fault cannot hide behind it. Reordering the input so the batches run in
+    another order, each keeping its images in the same rows, changes no record either; nor
+    do decoded images, preprocessed on a thread and pooled on threads."""
     import io
 
     classes = sorted(d for d in IMAGENETTE.iterdir() if d.is_dir())[:3]
@@ -291,12 +303,56 @@ def test_pipelined_ward_pooling_gives_the_serial_records() -> None:
             records, errors = backend.encode_image_bytes_with_records(order)
             assert list(errors) == ["broken.png"]
             runs[name] = {key: records[key].to_bytes() for key, _ in items if key in records}
+        decoded = [(key, decode_upright_rgb(raw)) for key, raw in items if key != "broken.png"]
+        threaded = pipelined.encode_images_multi_vector([image for _, image in decoded])
+        runs["threaded_images"] = {
+            key: rec.to_bytes() for (key, _), rec in zip(decoded, threaded, strict=True)
+        }
     finally:
+        pipelined.unload_gpu()
         serial.unload_gpu()
     assert len(runs["serial_a"]) == len(items) - 1
     assert runs["serial_a"] == runs["serial_b"], "forward pass is not deterministic run to run"
     assert runs["pipelined"] == runs["serial_a"]
     assert runs["pipelined_by_size"] == runs["serial_a"]
+    assert runs["threaded_images"] == runs["serial_a"]
+
+
+def test_worker_inputs_equal_the_processor_on_the_whole_batch() -> None:
+    """media-index#83: the worker processes preprocess each image on its own and the calling
+    process concatenates them. For same-size images that equals the official processor on the
+    whole batch, every key, dtype and byte, including at one torch thread as in the workers.
+    Runs on the CPU (the processor alone)."""
+    import io
+
+    from media_index.omnievie_backend import OmniEVIEWorkerKit, PreparedImage
+
+    paths = sorted(p for d in sorted(IMAGENETTE.iterdir()) if d.is_dir() for p in d.glob("*.JPEG"))
+    batches = {(640, 480): 8, (1600, 1200): 2, (333, 517): 3}
+    kit = OmniEVIEWorkerKit(_snapshot_dir(), 4096)
+    threads = torch.get_num_threads()
+    try:
+        kit.start()  # also sets one torch thread, as in a worker
+        reference = OmniEVIEWorkerKit(_snapshot_dir(), 4096)
+        reference.start()
+        torch.set_num_threads(threads)
+        for (size, count), start in zip(batches.items(), (0, 8, 10), strict=True):
+            raws = []
+            for path in paths[start : start + count]:
+                buf = io.BytesIO()
+                Image.open(path).convert("RGB").resize(size).save(buf, format="PNG")
+                raws.append(buf.getvalue())
+            torch.set_num_threads(1)
+            prepared = [kit.prepare(raw) for raw in raws]
+            torch.set_num_threads(threads)
+            assert all(isinstance(p, PreparedImage) and p.size == size for p in prepared)
+            merged = kit.merge([p.inputs for p in prepared if isinstance(p, PreparedImage)])
+            whole = reference._processor.document_images([decode_upright_rgb(r) for r in raws])
+            assert list(merged) == list(whole)
+            for key, value in whole.items():
+                assert merged[key].dtype == value.dtype and torch.equal(merged[key], value), key
+    finally:
+        torch.set_num_threads(threads)
 
 
 def test_gated_index_ranks_like_official_three_stage_index() -> None:
