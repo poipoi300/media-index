@@ -53,6 +53,8 @@ _FIRST_RESYNC_STOP = 0xC0
 _FRAME_MARKERS = frozenset(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
 #: Frame markers of the sequential Huffman-coded JPEGs whose zero holes ``_zero_hole`` finds.
 _HUFFMAN_SEQUENTIAL_FRAMES = frozenset({0xC0, 0xC1})
+#: Most components a scan codes, and of a frame's components the most a scan can name.
+_MAX_COMPONENTS_IN_SCAN = 4
 #: Fewest zero bytes in a row read as a hole in scan data: holes left by downloads span whole
 #: parts of a file, and shorter runs are left to the decode.
 _MIN_ZERO_HOLE = 1024
@@ -303,39 +305,55 @@ def _zero_coded_mcu(
         return None
     height = int.from_bytes(frame[5:7], "big")
     width = int.from_bytes(frame[7:9], "big")
-    sampling = {
-        frame[at]: (frame[at + 1] >> 4, frame[at + 1] & 15)
-        for at in range(10, 10 + 3 * frame[9], 3)
-    }
+    sampling = [(byte >> 4, byte & 15) for byte in frame[11 : 10 + 3 * frame[9] : 3]]
     if not height or not width or not sampling:
         return None
-    if any(not 1 <= f <= 4 for factors in sampling.values() for f in factors):
+    if any(not 1 <= f <= 4 for factors in sampling for f in factors):
         return None
-    components = range(5, 5 + 2 * scan[4], 2)
+    selectors = scan[6 : 5 + 2 * scan[4] : 2]
+    components = _scan_components(frame[10 : 10 + 3 * frame[9] : 3], scan[5 : 5 + 2 * scan[4] : 2])
     if not components:
         return None
     bits = 0
     uniform = True
-    for at in components:
-        dc = first_codes.get(scan[at + 1] >> 4)
-        ac = first_codes.get(0x10 | scan[at + 1] & 15)
+    for component, selector in zip(components, selectors, strict=True):
+        dc = first_codes.get(selector >> 4)
+        ac = first_codes.get(0x10 | selector & 15)
         block = None if dc is None or ac is None else _zero_coded_block(dc, ac)
-        if scan[at] not in sampling or block is None:
+        if block is None:
             return None
-        h, v = sampling[scan[at]]
+        h, v = sampling[component]
         bits += block.bits * (h * v if len(components) > 1 else 1)
         uniform = uniform and block.uniform
     if not uniform:
         return _ZeroCodedMcu(bits, 1)
-    h_max = max(h for h, _ in sampling.values())
-    v_max = max(v for _, v in sampling.values())
+    h_max = max(h for h, _ in sampling)
+    v_max = max(v for _, v in sampling)
     if len(components) > 1:
         mcus = -(-width // (8 * h_max)) * -(-height // (8 * v_max))
     else:
         # A scan of one component codes it a block at a time, at its own sampled size.
-        h, v = sampling[scan[5]]
+        h, v = sampling[components[0]]
         mcus = -(-width * h // (8 * h_max)) * -(-height * v // (8 * v_max))
     return _ZeroCodedMcu(bits, min(mcus, restart_interval) if restart_interval else mcus)
+
+
+def _scan_components(frame_ids: bytes, scan_ids: bytes) -> list[int] | None:
+    """The frame components, by position, that a scan header's component ids name.
+
+    As libjpeg matches them: the first of the frame's first four components with the id, at or
+    after the position of the id in the scan, so a repeated id names a later component, as in
+    files whose components all share one id. None when an id names no component or one that the
+    scan already named, which libjpeg refuses.
+    """
+    components: list[int] = []
+    for position, component_id in enumerate(scan_ids):
+        searched = range(position, min(len(frame_ids), _MAX_COMPONENTS_IN_SCAN))
+        component = next((at for at in searched if frame_ids[at] == component_id), None)
+        if component is None or component in components:
+            return None
+        components.append(component)
+    return components
 
 
 def _first_codes(tables: bytes) -> dict[int, tuple[int, int] | None]:

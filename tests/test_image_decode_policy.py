@@ -625,7 +625,31 @@ WITH_LONG_ZERO_RUNS: dict[str, Callable[[], bytes]] = {
     "large_white_optimized_tables_with_restarts": lambda: _optimized_jpeg(
         np.full((2048, 2048, 3), 255, np.uint8), restart_marker_blocks=1000
     ),
+    # The same, with luma's four blocks a MCU named by the id that Cr repeats.
+    "large_white_optimized_tables_with_restarts_and_repeated_id": lambda: _with_cr_named_as_luma(
+        _optimized_jpeg(np.full((2048, 2048, 3), 255, np.uint8), restart_marker_blocks=1000)
+    ),
 }
+
+
+def _with_cr_named_as_luma(raw: bytes) -> bytes:
+    """Baseline JPEG bytes whose frame and scan headers give Cr the id of luma, 1.
+
+    libjpeg reads the second id 1 of the scan as the frame's third component, Cr.
+    """
+    sof = raw.index(b"\xff\xc0")
+    sos = raw.index(b"\xff\xda")
+    assert raw[sof + 16] == raw[sos + 9] == 3
+    cr_as_luma = b"\x01"
+    return b"".join(
+        (
+            raw[: sof + 16],
+            cr_as_luma,
+            raw[sof + 17 : sos + 9],
+            cr_as_luma,
+            raw[sos + 10 :],
+        )
+    )
 
 
 def _optimized_jpeg(pixels: np.ndarray, *, restart_marker_blocks: int = 0) -> bytes:
