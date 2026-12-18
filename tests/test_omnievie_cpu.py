@@ -367,6 +367,17 @@ def test_image_token_batches_enforces_vram_page_limit_and_preserves_order() -> N
     assert by_size_16g[(1387, 1970)] == [3, 1]
 
 
+def test_image_sizes_whose_old_bucket_keys_collide_never_share_a_forward_pass() -> None:
+    """601x100 and 600x100103 both have the key ``w * 100_003 + h`` = 60,101,903, which put a
+    tall strip and a small photo in one padded batch. Each size now runs on its own."""
+    model = _FakeImageModel()
+    backend = _fake_backend(model)
+    specs = [(601, 100, 10), (600, 100_103, 20), (601, 100, 30)]
+    out = backend._image_token_batches(_tagged_images(specs), device="gpu")
+    assert [float(tok.numpy()[0, 0]) for tok, _ in out] == [10.0, 20.0, 30.0]
+    assert sorted(model.batch_tags) == [[10, 30], [20]]
+
+
 def _fake_pooling(
     monkeypatch: pytest.MonkeyPatch, pool: Callable[[_FakeArray, list[int]], _FakeArray]
 ) -> None:

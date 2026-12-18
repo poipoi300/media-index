@@ -38,7 +38,6 @@ from media_index.multimodal_backends import QueryTarget, check_rtx5090_runtime
 from media_index.multivector import (
     DEFAULT_MV_DIM,
     MultiVectorRecord,
-    bucket_by_token_length,
     record_from_unit_vectors,
 )
 from media_index.protocol import DeviceUsed, PoolMode, make_layout_space_id
@@ -337,15 +336,13 @@ class OmniEVIE4BBackend:
         """Run same-size images together (identical token counts, no padding), yielding each
         batch's ``(index, visual tokens, grid)`` as soon as its forward pass ends."""
         model = self._ensure_loaded(device)
-        indexed = list(enumerate(images))
+        by_size: dict[tuple[int, int], list[tuple[int, Image.Image]]] = {}
+        for pair in enumerate(images):
+            by_size.setdefault(pair[1].size, []).append(pair)
         batches = [
             group[i : i + limit]
-            for group in bucket_by_token_length(
-                indexed,
-                lambda pair: pair[1].width * 100_003 + pair[1].height,
-                max_batch_size=len(indexed),
-            )
-            for limit in [self._image_batch_limit(group[0][1].width, group[0][1].height)]
+            for size, group in sorted(by_size.items())
+            for limit in [self._image_batch_limit(*size)]
             for i in range(0, len(group), limit)
         ]
         for batch in batches:
