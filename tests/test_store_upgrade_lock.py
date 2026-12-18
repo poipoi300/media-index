@@ -34,13 +34,13 @@ ROWS = 40
 DIM = 2048  # 8 KB blobs overflow a 4 KB page, as real vectors do
 
 
-def _build_index(db: Path) -> None:
-    """Index ``ROWS`` images in ``SPACE`` and one in ``OTHER_SPACE``; unit records name models."""
+def _build_index(db: Path, rows: int = ROWS) -> None:
+    """Index ``rows`` images in ``SPACE`` and one in ``OTHER_SPACE``; unit records name models."""
     store = MediaIndexStore(db)
     try:
-        for i in range(ROWS + 1):
+        for i in range(rows + 1):
             path = str(db.parent / f"img{i:03d}.png")
-            space, model_id = (SPACE, "m:1") if i < ROWS else (OTHER_SPACE, "m2")
+            space, model_id = (SPACE, "m:1") if i < rows else (OTHER_SPACE, "m2")
             store.upsert_indexed_file(
                 path=path,
                 root_path=str(db.parent),
@@ -187,6 +187,35 @@ def test_model_id_backfill_commits_in_bounded_chunks(
     assert sum(per_chunk) == ROWS + 1
     assert _models(legacy_db) == {"m:1": ROWS, "m2": 1}
     assert _pending_backfill(legacy_db) is None
+
+
+def test_a_model_id_fill_chunk_rewrites_at_most_64_file_vectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under load, rewriting 256 file vectors of 8 KB took 1.9-11 s under the write lock
+    (#93). A chunk rewrites at most 64, and a space whose rows are an exact multiple of the
+    chunk still ends with every row filled."""
+    rows = 2 * 64
+    db = tmp_path / "legacy.db"
+    _build_index(db, rows)
+    _drop_model_id_column(db)
+    _log_rewrites(db)
+    fill_chunk: Callable[[MediaIndexStore], bool] = MediaIndexStore._fill_model_id_chunk
+    per_chunk: list[int] = []
+
+    def fill_and_count(self: MediaIndexStore) -> bool:
+        before = _rewrites(db)
+        more = fill_chunk(self)
+        per_chunk.append(_rewrites(db) - before)
+        return more
+
+    monkeypatch.setattr(MediaIndexStore, "_fill_model_id_chunk", fill_and_count)
+    MediaIndexStore(db).close()
+
+    assert max(per_chunk) == 64
+    assert _rewrites(db) == rows + 1  # each row once
+    assert _models(db) == {"m:1": rows, "m2": 1}
+    assert _pending_backfill(db) is None
 
 
 def test_model_id_backfill_resumes_and_tolerates_concurrent_openers(

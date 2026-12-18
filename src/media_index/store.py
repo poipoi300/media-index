@@ -24,8 +24,11 @@ from media_index.multivector import MultiVectorRecord
 _MODEL_ID_DECIDE_KEY = "file_vectors_model_id_decide"
 # store_meta key holding {space: model} pairs whose file_vectors rows still lack a model id.
 _MODEL_ID_BACKFILL_KEY = "file_vectors_model_id_backfill"
-# Rows filled per write transaction: ~2 MB of WAL at ~8 KB of vector blob per row.
-_MODEL_ID_BACKFILL_CHUNK_ROWS = 256
+# Rows filled per write transaction. Each rewrites its whole vector blob, as model_id comes
+# after it. At load 40-74, 256 rows did 1.9-11 s of work under the write lock before COMMIT
+# and 64 did at most 0.11-0.38 s, less than init or the index build (#93; see
+# evals/results/model_id_fill_lock_v1.md).
+_MODEL_ID_BACKFILL_CHUNK_ROWS = 64
 # store_meta key holding the (path, layout_space_id) of the last file_vectors row whose
 # unit_count is filled, JSON null before the first, until every row is.
 _UNIT_COUNT_BACKFILL_KEY = "file_vectors_unit_count_backfill"
@@ -36,7 +39,7 @@ _UNIT_COUNT_BACKFILL_CHUNK_ROWS = 256
 _ALPHA_MARK_KEY = "file_vectors_alpha_unchecked_mark"
 # file_vectors keys read per write transaction. A chunk writes only small mark rows, so the
 # bound is how long it holds the lock: 2048 cold keys took at most 0.2-0.5 s at load 64-108,
-# under the 0.7-1.3 s of a model id fill chunk, and fewer chunks spend less time paused.
+# about as long as a model id fill chunk, and fewer chunks spend less time paused.
 _ALPHA_MARK_CHUNK_ROWS = 2048
 # store_meta key set to '1' once video file vectors pool their visual units alone.
 _VIDEO_REPOOL_DONE_KEY = "video_visual_file_vectors_v1"

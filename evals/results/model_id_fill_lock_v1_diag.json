@@ -1,0 +1,634 @@
+{
+  "pairs": 2,
+  "sides": {
+    "chunk64": {
+      "model_fill_max_work_s": {
+        "median": 0.227,
+        "min": 0.179,
+        "max": 0.275
+      },
+      "model_fill_max_commit_s": {
+        "median": 8.335,
+        "min": 7.235,
+        "max": 9.435
+      },
+      "writer_max_wait_s": {
+        "median": 2.4835000000000003,
+        "min": 2.436,
+        "max": 2.531
+      },
+      "writer_waits_over_1s": {
+        "median": 17.0,
+        "min": 17,
+        "max": 17
+      },
+      "open_s": {
+        "median": 142.0555,
+        "min": 139.256,
+        "max": 144.855
+      },
+      "model_fill_txs": [
+        152
+      ],
+      "unfilled": [
+        0
+      ],
+      "model_ids_sha": [
+        "78b0aeefc633d4ad"
+      ],
+      "load_1m": [
+        63.05,
+        100.31
+      ],
+      "io_some_avg60": [
+        69.52,
+        79.28
+      ]
+    },
+    "syncoff": {
+      "model_fill_max_work_s": {
+        "median": 0.152,
+        "min": 0.074,
+        "max": 0.23
+      },
+      "model_fill_max_commit_s": {
+        "median": 4.923,
+        "min": 1.989,
+        "max": 7.857
+      },
+      "writer_max_wait_s": {
+        "median": 1.9304999999999999,
+        "min": 1.53,
+        "max": 2.331
+      },
+      "writer_waits_over_1s": {
+        "median": 5.0,
+        "min": 2,
+        "max": 8
+      },
+      "open_s": {
+        "median": 50.552,
+        "min": 44.067,
+        "max": 57.037
+      },
+      "model_fill_txs": [
+        152
+      ],
+      "unfilled": [
+        0
+      ],
+      "model_ids_sha": [
+        "78b0aeefc633d4ad"
+      ],
+      "load_1m": [
+        62.9,
+        78.93
+      ],
+      "io_some_avg60": [
+        71.0,
+        80.13
+      ]
+    },
+    "nockpt": {
+      "model_fill_max_work_s": {
+        "median": 0.3075,
+        "min": 0.091,
+        "max": 0.524
+      },
+      "model_fill_max_commit_s": {
+        "median": 1.1495,
+        "min": 0.716,
+        "max": 1.583
+      },
+      "writer_max_wait_s": {
+        "median": 2.169,
+        "min": 2.106,
+        "max": 2.232
+      },
+      "writer_waits_over_1s": {
+        "median": 3.0,
+        "min": 1,
+        "max": 5
+      },
+      "open_s": {
+        "median": 91.0735,
+        "min": 44.207,
+        "max": 137.94
+      },
+      "model_fill_txs": [
+        152
+      ],
+      "unfilled": [
+        0
+      ],
+      "model_ids_sha": [
+        "78b0aeefc633d4ad"
+      ],
+      "load_1m": [
+        72.57,
+        82.57
+      ],
+      "io_some_avg60": [
+        70.14,
+        76.59
+      ]
+    }
+  },
+  "paired": {},
+  "long_waits": {
+    "chunk64": {
+      "0": [
+        {
+          "wait_s": 2.436,
+          "begin_s": 2.436,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "other": 0.031,
+            "work:init": 2.405
+          }
+        },
+        {
+          "wait_s": 1.63,
+          "begin_s": 1.63,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.575,
+            "other": 0.034,
+            "work:model_fill": 0.021
+          }
+        },
+        {
+          "wait_s": 1.431,
+          "begin_s": 1.431,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.417,
+            "other": 0.012
+          }
+        },
+        {
+          "wait_s": 1.029,
+          "begin_s": 1.029,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.016,
+            "work:model_fill": 0.013
+          }
+        },
+        {
+          "wait_s": 2.132,
+          "begin_s": 2.132,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 2.044,
+            "other": 0.088
+          }
+        },
+        {
+          "wait_s": 1.13,
+          "begin_s": 1.13,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.045,
+            "other": 0.085
+          }
+        },
+        {
+          "wait_s": 1.431,
+          "begin_s": 1.431,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.307,
+            "other": 0.099,
+            "work:model_fill": 0.025
+          }
+        },
+        {
+          "wait_s": 1.131,
+          "begin_s": 1.131,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.033,
+            "other": 0.048,
+            "work:model_fill": 0.05
+          }
+        },
+        {
+          "wait_s": 1.631,
+          "begin_s": 1.631,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.543,
+            "other": 0.075,
+            "work:model_fill": 0.013
+          }
+        },
+        {
+          "wait_s": 1.031,
+          "begin_s": 1.031,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 0.944,
+            "other": 0.066,
+            "work:model_fill": 0.021
+          }
+        },
+        {
+          "wait_s": 1.731,
+          "begin_s": 1.731,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.691,
+            "other": 0.04
+          }
+        },
+        {
+          "wait_s": 1.029,
+          "begin_s": 1.029,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 0.974,
+            "other": 0.043,
+            "work:model_fill": 0.012
+          }
+        },
+        {
+          "wait_s": 1.534,
+          "begin_s": 1.534,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.507,
+            "other": 0.022,
+            "work:model_fill": 0.005
+          }
+        },
+        {
+          "wait_s": 2.331,
+          "begin_s": 2.331,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 2.144,
+            "other": 0.035,
+            "work:model_fill": 0.152
+          }
+        },
+        {
+          "wait_s": 1.33,
+          "begin_s": 1.33,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.265,
+            "other": 0.051,
+            "work:model_fill": 0.014
+          }
+        },
+        {
+          "wait_s": 1.029,
+          "begin_s": 1.029,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 0.957,
+            "other": 0.052,
+            "work:model_fill": 0.02
+          }
+        },
+        {
+          "wait_s": 1.63,
+          "begin_s": 1.63,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.546,
+            "other": 0.052,
+            "work:model_fill": 0.032
+          }
+        }
+      ],
+      "1": [
+        {
+          "wait_s": 1.73,
+          "begin_s": 1.73,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "other": 0.096,
+            "work:init": 1.634
+          }
+        },
+        {
+          "wait_s": 1.329,
+          "begin_s": 1.329,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:decide": 0.562,
+            "other": 0.078,
+            "work:decide": 0.689
+          }
+        },
+        {
+          "wait_s": 1.82,
+          "begin_s": 1.82,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.7,
+            "other": 0.103,
+            "work:model_fill": 0.017
+          }
+        },
+        {
+          "wait_s": 1.029,
+          "begin_s": 1.029,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.014,
+            "other": 0.015
+          }
+        },
+        {
+          "wait_s": 1.83,
+          "begin_s": 1.83,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.586,
+            "other": 0.014,
+            "work:model_fill": 0.23
+          }
+        },
+        {
+          "wait_s": 1.23,
+          "begin_s": 1.23,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.206,
+            "other": 0.008,
+            "work:model_fill": 0.016
+          }
+        },
+        {
+          "wait_s": 1.53,
+          "begin_s": 1.53,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.485,
+            "other": 0.045
+          }
+        },
+        {
+          "wait_s": 1.13,
+          "begin_s": 1.13,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.078,
+            "other": 0.052
+          }
+        },
+        {
+          "wait_s": 1.83,
+          "begin_s": 1.83,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.661,
+            "other": 0.057,
+            "work:model_fill": 0.112
+          }
+        },
+        {
+          "wait_s": 1.43,
+          "begin_s": 1.43,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.388,
+            "other": 0.042
+          }
+        },
+        {
+          "wait_s": 1.63,
+          "begin_s": 1.63,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.585,
+            "other": 0.045
+          }
+        },
+        {
+          "wait_s": 1.129,
+          "begin_s": 1.129,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.047,
+            "other": 0.082
+          }
+        },
+        {
+          "wait_s": 1.343,
+          "begin_s": 1.343,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.253,
+            "other": 0.08,
+            "work:model_fill": 0.01
+          }
+        },
+        {
+          "wait_s": 1.43,
+          "begin_s": 1.43,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.346,
+            "other": 0.084
+          }
+        },
+        {
+          "wait_s": 1.862,
+          "begin_s": 1.862,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.781,
+            "other": 0.081
+          }
+        },
+        {
+          "wait_s": 2.531,
+          "begin_s": 2.531,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 2.53
+          }
+        },
+        {
+          "wait_s": 1.53,
+          "begin_s": 1.53,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.419,
+            "other": 0.085,
+            "work:model_fill": 0.026
+          }
+        }
+      ]
+    },
+    "syncoff": {
+      "0": [
+        {
+          "wait_s": 1.53,
+          "begin_s": 1.53,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:decide": 0.757,
+            "work:decide": 0.768
+          }
+        },
+        {
+          "wait_s": 1.029,
+          "begin_s": 1.029,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 0.995,
+            "other": 0.027,
+            "work:model_fill": 0.007
+          }
+        }
+      ],
+      "1": [
+        {
+          "wait_s": 2.03,
+          "begin_s": 2.03,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.963,
+            "other": 0.063
+          }
+        },
+        {
+          "wait_s": 1.148,
+          "begin_s": 1.148,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.047,
+            "other": 0.093,
+            "work:model_fill": 0.008
+          }
+        },
+        {
+          "wait_s": 1.43,
+          "begin_s": 1.43,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.368,
+            "other": 0.057
+          }
+        },
+        {
+          "wait_s": 1.03,
+          "begin_s": 1.03,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.027
+          }
+        },
+        {
+          "wait_s": 1.531,
+          "begin_s": 1.531,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.45,
+            "other": 0.067,
+            "work:model_fill": 0.014
+          }
+        },
+        {
+          "wait_s": 2.331,
+          "begin_s": 2.331,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 2.302,
+            "other": 0.029
+          }
+        },
+        {
+          "wait_s": 1.13,
+          "begin_s": 1.13,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.068,
+            "other": 0.062
+          }
+        },
+        {
+          "wait_s": 1.169,
+          "begin_s": 1.169,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 0.954,
+            "other": 0.169,
+            "work:model_fill": 0.046
+          }
+        }
+      ]
+    },
+    "nockpt": {
+      "0": [
+        {
+          "wait_s": 2.232,
+          "begin_s": 2.232,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "other": 0.077,
+            "work:init": 2.155
+          }
+        }
+      ],
+      "1": [
+        {
+          "wait_s": 1.412,
+          "begin_s": 1.412,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "other": 0.148,
+            "work:init": 1.264
+          }
+        },
+        {
+          "wait_s": 2.106,
+          "begin_s": 2.106,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:decide": 0.724,
+            "commit:model_fill": 0.449,
+            "other": 0.164,
+            "work:decide": 0.755,
+            "work:model_fill": 0.014
+          }
+        },
+        {
+          "wait_s": 1.132,
+          "begin_s": 1.132,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.056,
+            "other": 0.067,
+            "work:model_fill": 0.009
+          }
+        },
+        {
+          "wait_s": 1.63,
+          "begin_s": 1.63,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.583,
+            "other": 0.032,
+            "work:model_fill": 0.015
+          }
+        },
+        {
+          "wait_s": 1.429,
+          "begin_s": 1.429,
+          "commit_s": 0.0,
+          "overlap_s": {
+            "commit:model_fill": 1.363,
+            "other": 0.052,
+            "work:model_fill": 0.014
+          }
+        }
+      ]
+    }
+  }
+}
