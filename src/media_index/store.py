@@ -419,27 +419,61 @@ class MediaIndexStore:
     :meth:`write_cutoff`), which is what lets a prune tell a row written after its cutoff
     from one written before. A writer that stamps its own time before taking the lock can
     have the prune forget a row it commits after the cutoff.
+
+    The store's own connection is used on the daemon's event loop only. A read that should
+    not hold up the loop runs on another thread through :meth:`read_view`, which reads on a
+    connection of its own: through the shared one it could land inside a write transaction
+    the loop has open and see its uncommitted rows.
     """
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(
-            str(db_path),
-            timeout=30.0,
-            check_same_thread=False,
+        self._bind(
+            sqlite3.connect(
+                str(db_path),
+                timeout=30.0,
+                check_same_thread=False,
+            )
         )
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA busy_timeout=30000")
         self._enable_wal_with_retry()
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
-        self._last_write_ts = 0.0
         self._init_schema()
         self._finish_backfills()
         row = self._conn.execute("SELECT MAX(updated_at) AS max_ts FROM file_vectors").fetchone()
         if row is not None and row["max_ts"] is not None:
             self._last_write_ts = float(row["max_ts"])
+
+    def _bind(self, conn: sqlite3.Connection) -> None:
+        """Set every per-connection attribute, for a store and for a :meth:`read_view`."""
+        self._conn = conn
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA busy_timeout=30000")
+        self._last_write_ts = 0.0
+
+    @contextmanager
+    def read_view(self) -> Iterator[MediaIndexStore]:
+        """A read-only store over the committed data, on a connection of its own.
+
+        Every read through the view sees one snapshot: the data committed when its first read
+        ran. The view is for the thread that opened it, so a read can run off the event loop
+        without touching the store's own connection. Its write helpers raise, and it is
+        closed when the block ends.
+        """
+        view = object.__new__(MediaIndexStore)
+        view.db_path = self.db_path
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+        try:
+            view._bind(conn)
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN")
+            try:
+                yield view
+            finally:
+                conn.execute("ROLLBACK")
+        finally:
+            conn.close()
 
     def _monotonic_write_time(self) -> float:
         """Strictly increasing timestamp across restarts, clock steps, and writers."""

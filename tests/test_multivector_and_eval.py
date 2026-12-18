@@ -3,11 +3,13 @@ MUVERA FDE, same-length bucketing, right-padding verification, hybrid backend, a
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import sqlite3
 import sys
-from collections.abc import Iterable, Sequence
+import threading
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -38,6 +40,7 @@ from media_index.multivector import (
     verify_right_padding_equivalence,
 )
 from media_index.protocol import DeviceUsed, PoolMode
+from media_index.server import MediaIndexServer
 from media_index.store import MediaIndexStore
 
 # Import eval harness directly via sys.path so tests stay self-contained.
@@ -879,6 +882,87 @@ async def test_maxsim_flag_leaves_score_paths_and_other_backends_on_vector_scori
         store.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("maxsim", "cmd", "read"),
+    [
+        (True, "score_texts", "load_unit_scoring_rows"),
+        (False, "score_texts", "load_vectors"),
+        (True, "score_texts_paths", "get_file_units_with_vectors"),
+        (False, "score_texts_paths", "get_ephemeral_vectors"),
+    ],
+)
+async def test_hello_answers_while_a_text_axis_reads_the_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, maxsim: bool, cmd: str, read: str
+) -> None:
+    """#96: a text axis reads the store off the event loop, so ``hello`` and ``status``
+    answer while that read is held up, and the axis then replies as it would have.
+
+    The requests are dispatched concurrently, as from two connections: one connection's
+    requests are served one after another."""
+    root = tmp_path / "media"
+    _colour_images(root, ["red", "blue"])
+    backend = _MaxSimAxisStub() if maxsim else _VisualStub()
+    store, indexer = _maxsim_indexer(tmp_path, backend)
+    server = MediaIndexServer(indexer, tmp_path / "media-index.sock")
+    try:
+        assert (await indexer.index_folders([str(root)]))["indexed"] == 2
+        scope = (
+            {"roots": [str(root)]} if cmd == "score_texts" else {"paths": [str(root / "red.png")]}
+        )
+        request = {"cmd": cmd, "texts": ["red", "blue"], **scope}
+        expected = await server.dispatch(request)
+        assert expected["scores"] and not expected["errors"]
+
+        started, release, returned = threading.Event(), threading.Event(), threading.Event()
+        original = getattr(MediaIndexStore, read)
+
+        def held_read(self: MediaIndexStore, *args: Any, **kwargs: Any) -> Any:
+            started.set()
+            release.wait(timeout=10)
+            try:
+                return original(self, *args, **kwargs)
+            finally:
+                returned.set()
+
+        monkeypatch.setattr(MediaIndexStore, read, held_read)
+        axis = asyncio.ensure_future(server.dispatch(request))
+        try:
+            while not started.is_set():
+                await asyncio.sleep(0.001)
+            hello = await server.dispatch({"cmd": "hello"})
+            status = await server.dispatch({"cmd": "status"})
+            answered_during_read = not returned.is_set()
+        finally:
+            release.set()
+            reply = await axis
+        assert answered_during_read
+        assert hello["protocol_version"] and "gpu" in status
+        assert reply == expected
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("maxsim", [True, False])
+async def test_score_texts_paths_lists_unresolvable_paths_under_errors(
+    tmp_path: Path, maxsim: bool
+) -> None:
+    """A path that cannot be resolved (an unknown user's ``~``, a NUL byte) goes under
+    ``errors`` alone; it used to fail the whole request."""
+    root = tmp_path / "media"
+    _colour_images(root, ["red"])
+    store, indexer = _maxsim_indexer(tmp_path, _MaxSimAxisStub() if maxsim else _VisualStub())
+    try:
+        assert (await indexer.index_folders([str(root)]))["indexed"] == 1
+        red = str(root / "red.png")
+        bad = ["~no-such-user-9360/red.png", str(tmp_path / "a\x00b.png")]
+        res = await indexer.score_texts_paths(paths=[red, *bad], texts=["red"])
+        assert list(res["scores"]) == [red] and set(res["errors"]) == set(bad)
+    finally:
+        store.close()
+
+
 def test_gated_axis_scores_skip_units_of_another_dimension() -> None:
     """A file whose only units have another dimension than the query is not scored."""
     from media_index.indexer import _gated_axis_scores
@@ -1028,9 +1112,12 @@ def test_hybrid_backend_batches_segments_when_its_retrieval_backend_can() -> Non
     assert plain.encode_video_segments_multi_vector(segments) == [None, None]
 
 
-def _record_column_reads(store: MediaIndexStore) -> set[tuple[str, str]]:
-    """Collect the (table, column) pairs the store's statements read from now on. The
-    authorizer runs as a statement is prepared, so this sees each new statement once."""
+def _record_column_reads(
+    store: MediaIndexStore, monkeypatch: pytest.MonkeyPatch
+) -> set[tuple[str, str]]:
+    """Collect the (table, column) pairs the store's statements read from now on, on its own
+    connection and on its read views'. The authorizer runs as a statement is prepared, so
+    this sees each new statement once."""
     reads: set[tuple[str, str]] = set()
 
     def authorize(action: int, table: str | None, column: str | None, *_: str | None) -> int:
@@ -1039,11 +1126,22 @@ def _record_column_reads(store: MediaIndexStore) -> set[tuple[str, str]]:
         return sqlite3.SQLITE_OK
 
     store._conn.set_authorizer(authorize)
+    read_view = store.read_view
+
+    @contextlib.contextmanager
+    def recorded_read_view() -> Iterator[MediaIndexStore]:
+        with read_view() as view:
+            view._conn.set_authorizer(authorize)
+            yield view
+
+    monkeypatch.setattr(store, "read_view", recorded_read_view)
     return reads
 
 
 @pytest.mark.asyncio
-async def test_maxsim_score_texts_reads_no_unit_text_or_file_vector(tmp_path: Path) -> None:
+async def test_maxsim_score_texts_reads_no_unit_text_or_file_vector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """#92: a whole-index text axis reads each unit's multi-vector and the indexed paths, not
     the units' text or the files' vector blobs, which it never uses."""
     root = tmp_path / "media"
@@ -1052,7 +1150,7 @@ async def test_maxsim_score_texts_reads_no_unit_text_or_file_vector(tmp_path: Pa
     store, indexer = _maxsim_indexer(tmp_path, stub)
     try:
         assert (await indexer.index_folders([str(root)]))["indexed"] == 2
-        reads = _record_column_reads(store)
+        reads = _record_column_reads(store, monkeypatch)
         res = await indexer.score_texts(roots=[str(root)], texts=["red"])
         assert list(res["scores"]) == [str(root / "blue.png"), str(root / "red.png")]  # in order
         assert ("unit_vectors", "multi_vector_blob") in reads  # the recorder is wired
@@ -1080,7 +1178,7 @@ async def test_search_reads_unit_text_only_for_the_hits_it_returns(
                 "UPDATE units SET text = ? WHERE path = ?", ("  red " + "r" * 300, red)
             )
             store._conn.execute("UPDATE units SET text = 'blue' WHERE path = ?", (blue,))
-        reads = _record_column_reads(store)
+        reads = _record_column_reads(store, monkeypatch)
         unit_texts = store.unit_texts
         asked: list[list[str]] = []
         read_before_snippets: list[set[tuple[str, str]]] = []

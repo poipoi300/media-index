@@ -19,7 +19,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Container, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -196,6 +196,136 @@ def _gated_axis_scores(
         else:
             scores[path] = row
     return scores, errors
+
+
+# The text axes' store reads run on a worker thread (#96), each through a view opened by
+# ``MediaIndexStore.read_view``; the helpers take only that method, so none can reach the
+# store's own connection, which belongs to the event loop.
+type _ReadView = Callable[[], AbstractContextManager[MediaIndexStore]]
+type _UnitRecords = list[tuple[str, MultiVectorRecord]]
+
+
+def _resolve_raw_path(raw: str) -> Path:
+    """A caller's path with ``~`` expanded and symlinks resolved; a missing file resolves too.
+
+    Raises ``OSError`` or ``ValueError`` (an unknown user's ``~``, a NUL byte) for that path
+    alone."""
+    expanded = os.path.expanduser(raw)
+    if expanded.startswith("~"):
+        raise ValueError("no such user")
+    return Path(os.path.realpath(expanded, strict=os.path.ALLOW_MISSING))
+
+
+def _read_index_records(
+    read_view: _ReadView, layout_id: str, roots: Sequence[str]
+) -> dict[str, _UnitRecords]:
+    """Every file indexed under ``roots`` in the layout space, in path order, with its
+    multi-vector units. Neither a file's vector blob nor a unit's text is read (#92): the
+    paths come from their stamps, which go unused."""
+    with read_view() as view:
+        units_by_path: dict[str, _UnitRecords] = {
+            path: [] for path in view.layout_stamps([layout_id], None, roots)
+        }
+        for unit in view.load_unit_scoring_rows(layout_space_id=layout_id, roots=roots):
+            units = units_by_path.get(unit.path)
+            if units is not None and unit.multi_vector_blob is not None:
+                units.append(
+                    (
+                        unit.unit_id,
+                        MultiVectorRecord.from_bytes(unit.multi_vector_blob, dim=unit.dim),
+                    )
+                )
+    return units_by_path
+
+
+def _read_index_vectors(
+    read_view: _ReadView, layout_id: str, roots: Sequence[str]
+) -> dict[str, np.ndarray]:
+    """The layout vector of every file indexed under ``roots`` in the layout space."""
+    with read_view() as view:
+        rows = view.load_vectors(layout_space_id=layout_id, roots=roots)
+    return {row.path: row.vector for row in rows}
+
+
+def _read_indexed_records(
+    read_view: _ReadView, paths: Sequence[str], layout_id: str
+) -> dict[str, _UnitRecords | str]:
+    """The indexed multi-vector units of each explicit path, or why it has none.
+
+    A file is hashed only when its size matches its index row but its mtime does not."""
+    out: dict[str, _UnitRecords | str] = {}
+    with read_view() as view:
+        for raw in dict.fromkeys(paths):
+            out[raw] = _indexed_records_of(view, raw, layout_id)
+    return out
+
+
+def _indexed_records_of(view: MediaIndexStore, raw: str, layout_id: str) -> _UnitRecords | str:
+    try:
+        path = _resolve_raw_path(raw)
+        st = path.lstat()
+    except (OSError, ValueError) as exc:
+        return str(exc)
+    if not stat.S_ISREG(st.st_mode):
+        return f"Not a regular file: {path}"
+    meta = view.get_file_meta(str(path), layout_id)
+    if meta is None:
+        return "Not indexed in this layout space, so it has no multi-vector record"
+    stale = "Changed since it was indexed, so its multi-vector record is stale"
+    if st.st_size != meta.size:
+        return stale
+    if st.st_mtime_ns != meta.mtime_ns:
+        try:
+            digest, _, _ = hash_regular_file_sha256(path)
+        except OSError as exc:
+            return str(exc)
+        if digest != meta.file_sha256:
+            return stale
+    return [
+        (unit.unit_id, unit.multi_vector)
+        for unit in view.get_file_units_with_vectors(str(path), layout_id)
+        if unit.multi_vector is not None
+    ]
+
+
+type _EphemeralHit = tuple[Path, bytes, str, int, int, np.ndarray]
+type _EphemeralMiss = tuple[str, Path, bytes, str, int, int]
+
+
+def _read_with_ephemeral_vectors(
+    read_view: _ReadView, paths: Sequence[str], layout_id: str
+) -> tuple[dict[str, _EphemeralHit], list[_EphemeralMiss], dict[str, str]]:
+    """Read files once, check the ephemeral cache by exact hashed bytes, return hits/misses."""
+    entries: list[_EphemeralMiss] = []
+    errors: dict[str, str] = {}
+    for raw in paths:
+        try:
+            path = _resolve_raw_path(raw)
+            lst = path.lstat()
+        except (OSError, ValueError) as exc:
+            errors[raw] = str(exc)
+            continue
+        if not stat.S_ISREG(lst.st_mode):
+            errors[raw] = f"Not a regular file: {path}"
+            continue
+        try:
+            raw_bytes, digest, size, mtime_ns = read_regular_file_bytes(path)
+        except OSError as exc:
+            errors[raw] = str(exc)
+            continue
+        entries.append((raw, path, raw_bytes, digest, size, mtime_ns))
+
+    with read_view() as view:
+        cached = view.get_ephemeral_vectors((e[3] for e in entries), layout_id)
+    hits: dict[str, _EphemeralHit] = {}
+    misses: list[_EphemeralMiss] = []
+    for raw, path, raw_bytes, digest, size, mtime_ns in entries:
+        vec = cached.get(digest)
+        if vec is not None:
+            hits[raw] = (path, raw_bytes, digest, size, mtime_ns, vec)
+        else:
+            misses.append((raw, path, raw_bytes, digest, size, mtime_ns))
+    return hits, misses, errors
 
 
 def _hit_order(hit: SearchHit) -> tuple[float, str, int, float]:
@@ -5080,46 +5210,6 @@ class MediaIndexer:
             await asyncio.sleep(_LEASE_RECHECK_S)
         return None
 
-    def _read_and_check_ephemeral(
-        self,
-        paths: Sequence[str],
-        layout_id: str,
-    ) -> tuple[
-        dict[str, tuple[Path, bytes, str, int, int, np.ndarray]],
-        list[tuple[str, Path, bytes, str, int, int]],
-        dict[str, str],
-    ]:
-        """Read files once, check ephemeral cache by exact hashed bytes, return hits/misses."""
-        entries: list[tuple[str, Path, bytes, str, int, int]] = []
-        errors: dict[str, str] = {}
-        for raw in paths:
-            path = Path(raw).expanduser().resolve()
-            try:
-                lst = path.lstat()
-            except OSError as exc:
-                errors[raw] = str(exc)
-                continue
-            if not stat.S_ISREG(lst.st_mode):
-                errors[raw] = f"Not a regular file: {path}"
-                continue
-            try:
-                raw_bytes, digest, size, mtime_ns = read_regular_file_bytes(path)
-            except OSError as exc:
-                errors[raw] = str(exc)
-                continue
-            entries.append((raw, path, raw_bytes, digest, size, mtime_ns))
-
-        cached = self.store.get_ephemeral_vectors((e[3] for e in entries), layout_id)
-        hits: dict[str, tuple[Path, bytes, str, int, int, np.ndarray]] = {}
-        misses: list[tuple[str, Path, bytes, str, int, int]] = []
-        for raw, path, raw_bytes, digest, size, mtime_ns in entries:
-            vec = cached.get(digest)
-            if vec is not None:
-                hits[raw] = (path, raw_bytes, digest, size, mtime_ns, vec)
-            else:
-                misses.append((raw, path, raw_bytes, digest, size, mtime_ns))
-        return hits, misses, errors
-
     def _pipeline_sig(self, kind: str) -> str:
         """Freshness signature beyond size and mtime: the audio pipeline for audio and video.
 
@@ -5351,7 +5441,9 @@ class MediaIndexer:
         self.gpu.validate_device_capability(device)
         use_pool = pool or self.default_pool
         layout_id = self.backend.layout_space_id(use_pool)
-        hits, misses, errors_out = self._read_and_check_ephemeral(paths, layout_id)
+        hits, misses, errors_out = await _run_in_thread_shielded(
+            _read_with_ephemeral_vectors, self.store.read_view, paths, layout_id
+        )
         vectors_out: dict[str, list[float]] = {}
 
         for raw, (path, raw_bytes, digest, size, mtime_ns, vec) in hits.items():
@@ -5506,39 +5598,6 @@ class MediaIndexer:
             "scores": scores,
             "errors": errors | score_errors,
         }
-
-    async def _indexed_multi_vectors(
-        self, raw: str, layout_id: str
-    ) -> list[tuple[str, MultiVectorRecord]] | str:
-        """The indexed multi-vector units of an explicit path, or why it has none.
-
-        The file is hashed only when its size matches its index row but its mtime does not.
-        """
-        path = Path(raw).expanduser().resolve()
-        try:
-            st = path.lstat()
-        except OSError as exc:
-            return str(exc)
-        if not stat.S_ISREG(st.st_mode):
-            return f"Not a regular file: {path}"
-        meta = self.store.get_file_meta(str(path), layout_id)
-        if meta is None:
-            return "Not indexed in this layout space, so it has no multi-vector record"
-        stale = "Changed since it was indexed, so its multi-vector record is stale"
-        if st.st_size != meta.size:
-            return stale
-        if st.st_mtime_ns != meta.mtime_ns:
-            try:
-                digest, _, _ = await _run_in_thread_shielded(hash_regular_file_sha256, path)
-            except OSError as exc:
-                return str(exc)
-            if digest != meta.file_sha256:
-                return stale
-        return [
-            (unit.unit_id, unit.multi_vector)
-            for unit in self.store.get_file_units_with_vectors(str(path), layout_id)
-            if unit.multi_vector is not None
-        ]
 
     def list_spaces(self, roots: Sequence[str] | None = None) -> dict[str, Any]:
         """List stored spaces, dimensions, file counts and text support."""
@@ -5818,25 +5877,15 @@ class MediaIndexer:
         use_pool = pool or self.default_pool
         layout_id = self.backend.layout_space_id(use_pool)
         if self._maxsim_text_axes():
-            # Neither a file's vector blob nor a unit's text is read (#92): the paths come in
-            # order from their stamps, which go unused.
-            units_by_path: dict[str, list[tuple[str, MultiVectorRecord]]] = {
-                path: [] for path in self.store.layout_stamps([layout_id], None, roots)
-            }
-            for unit in self.store.load_unit_scoring_rows(layout_space_id=layout_id, roots=roots):
-                units = units_by_path.get(unit.path)
-                if units is not None and unit.multi_vector_blob is not None:
-                    units.append(
-                        (
-                            unit.unit_id,
-                            MultiVectorRecord.from_bytes(unit.multi_vector_blob, dim=unit.dim),
-                        )
-                    )
+            units_by_path = await _run_in_thread_shielded(
+                _read_index_records, self.store.read_view, layout_id, roots
+            )
             return await self._maxsim_axis_reply(
                 units_by_path, {}, texts, pool=use_pool, device=device
             )
-        rows = self.store.load_vectors(layout_space_id=layout_id, roots=roots)
-        vec_map = {row.path: row.vector for row in rows}
+        vec_map = await _run_in_thread_shielded(
+            _read_index_vectors, self.store.read_view, layout_id, roots
+        )
         async with self.gpu.inference_slot(device) as chosen:
             mode, scores = await _run_in_thread_shielded(
                 self.backend.score_texts_against_vectors,
@@ -5870,10 +5919,12 @@ class MediaIndexer:
         use_pool = pool or self.default_pool
         layout_id = self.backend.layout_space_id(use_pool)
         if self._maxsim_text_axes():
-            units_by_path: dict[str, list[tuple[str, MultiVectorRecord]]] = {}
+            found_by_path = await _run_in_thread_shielded(
+                _read_indexed_records, self.store.read_view, paths, layout_id
+            )
+            units_by_path: dict[str, _UnitRecords] = {}
             errors: dict[str, str] = {}
-            for raw in paths:
-                found = await self._indexed_multi_vectors(raw, layout_id)
+            for raw, found in found_by_path.items():
                 if isinstance(found, str):
                     errors[raw] = found
                 else:
@@ -5881,7 +5932,9 @@ class MediaIndexer:
             return await self._maxsim_axis_reply(
                 units_by_path, errors, texts, pool=use_pool, device=device
             )
-        hits, misses, errors_out = self._read_and_check_ephemeral(paths, layout_id)
+        hits, misses, errors_out = await _run_in_thread_shielded(
+            _read_with_ephemeral_vectors, self.store.read_view, paths, layout_id
+        )
         vec_map: dict[str, np.ndarray] = {raw: item[5] for raw, item in hits.items()}
 
         async with self.gpu.inference_slot(device) as chosen:

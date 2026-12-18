@@ -191,3 +191,34 @@ def test_a_write_helper_refuses_an_open_transaction_whatever_its_input(
         store._conn.rollback()
     finally:
         store.close()
+
+
+def test_a_read_view_reads_one_committed_snapshot_and_writes_nothing(tmp_path: Path) -> None:
+    """#96: a read view, for reads off the event loop, sees neither a write the store's own
+    connection has open nor one committed after its first read, and cannot write."""
+    store = MediaIndexStore(tmp_path / "index.db")
+
+    def pending(s: MediaIndexStore) -> bool:
+        return s._conn.execute("SELECT 1 FROM store_meta WHERE key = 'p'").fetchone() is not None
+
+    try:
+        store.upsert_folder("/before")
+        with store.read_view() as view:
+            assert view.get_folder_config("/before") is not None
+            store._conn.execute("INSERT INTO store_meta(key, value) VALUES ('p', '1')")
+            assert store._conn.in_transaction and pending(store)
+            assert not pending(view)
+            store._conn.commit()
+            store.upsert_folder("/after")
+            assert not pending(view) and view.get_folder_config("/after") is None
+            with pytest.raises(RuntimeError, match="inside an open transaction"):
+                view.upsert_folder("/x")
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                view._conn.execute("INSERT INTO store_meta(key, value) VALUES ('x', '1')")
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            view._conn.execute("SELECT 1")
+        with store.read_view() as fresh:
+            assert pending(fresh) and fresh.get_folder_config("/after") is not None
+            assert fresh.get_folder_config("/x") is None
+    finally:
+        store.close()

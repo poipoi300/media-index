@@ -145,6 +145,8 @@ Response: `{"layout_space_id", "model_id", "dim", "scoring_mode", "device_used":
 ### Text-axis scoring modes
 One backend reports one `scoring_mode` in every `score_texts` and `score_texts_paths` reply, whatever paths or texts a request carries, so replies for one axis can be merged.
 
+Both commands read the index off the event loop, so `hello`, `status` and other requests on other connections keep answering while a large axis is read.
+
 - `"maxsim"` (OmniEVIE-4B): each file scores the gated MaxSim of its best multi-vector unit, the score `search` with `"mode": "semantic"` gives that unit, with clip segments scored against the video-target query. A file's order on the axis therefore follows semantic `search` over multi-vector units. A file that also has single-vector units (for example an audio track) may rank differently in `search`, where those units score by cosine. `pool` selects the layout space but does not change MaxSim scores.
 
   A file with no multi-vector record goes under `errors`; it is never scored by mean-vector cosine. `score_texts` scores the stored records of the files under `roots`. `score_texts_paths` scores only paths indexed in the layout space, while the file still matches its index row (same size, and same mtime or SHA-256). It does not encode ad-hoc paths: they go under `errors`. `device_used` is `"cpu"` when no prompt had to be encoded.
