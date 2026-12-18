@@ -33,7 +33,11 @@ them needs to run anything in the background.
   environment"). Image indexing decodes, preprocesses and pools photos in 4 worker processes,
   so the thread driving the GPU does not share Python's interpreter lock with that work. The
   workers add about 3.5–5.6 s to the first window after each model load and stay up until the
-  model unloads. Each holds about 0.9 GiB of RAM, and images pass through `/dev/shm`.
+  model unloads. Each holds about 0.9 GiB of RAM, and images pass through `/dev/shm`. Video
+  segments go to the model up to 8 per call: one thread preprocesses the next segment and
+  `pool_workers` threads pool the previous ones during each forward pass. That made the
+  multi-vector stage 21% faster than one segment at a time, measured on a loaded 32-thread
+  host ([evals/results/omnievie_video_overlap_v1.md](evals/results/omnievie_video_overlap_v1.md)).
 - Vision-only layout encoders, also via `--model`: `facebook/dinov2-with-registers-large`
   (`2304 MiB`) and the gated DINOv3 checkpoints (`facebook/dinov3-vitb16-pretrain-lvd1689m`,
   `facebook/dinov3-vitl16-pretrain-lvd1689m`, `facebook/dinov3-vith16plus-pretrain-lvd1689m`,

@@ -1409,6 +1409,27 @@ startup pays for itself after about 100–220 images. The load, the limiter anal
 options for the rest are in
 [`results/omnievie_preprocess_overlap_v2.md`](results/omnievie_preprocess_overlap_v2.md).
 
+## `media-index#84` OmniEVIE-4B Video Segments Beside the GPU
+
+The indexer encoded each video segment in its own call. Preprocessing, the forward pass and
+ST-HAC Ward pooling then ran one after another on one thread. Now a video's segments go to the
+backend up to 8 per call. One thread preprocesses the next segment during each forward pass,
+and 4 threads pool each segment during the next ones.
+[`omnievie_video_overlap.py`](omnievie_video_overlap.py) times main's per-segment path at
+`3c9ff91` against this path. It uses six public MomentBench videos with 572–3,000 video tokens
+per segment, in 8 ABBA blocks with forward-only ceilings, and compares every record byte for
+byte.
+
+### Result (2026-12-18)
+
+Encoding the six videos went from a median **10.14 to 8.01 s** (21% faster, `p = 1.0e-5`).
+`after` reached 88% of the forward-only ceiling, against 70% for `before`. The records matched
+main's in every run. The forward passes ran about 5% slower beside the threads, which is above
+the preregistered 1.05 limit, so moving video pooling to the worker processes is a follow-up
+(#94). Two earlier runs gave similar gains (22–25%) but saw foreign VRAM. Repeating the run was not in
+the preregistration, and the record says so. See
+[`results/omnievie_video_overlap_v1.md`](results/omnievie_video_overlap_v1.md).
+
 ## Extending for `media-index#2` (Full 4-Modality Bakeoff)
 
 `#2` plugs multi-vector and 4-modality encoders (`tencent/OmniEVIE-4B` in 64D

@@ -1,0 +1,1149 @@
+{
+ "issue": "media-index#84",
+ "videos": {
+  "cosmos-laundromat.mp4": {
+   "sha256": "ed4f43b895920072f8e995520d85f8470708a2909258ab5b6d102e7a3f5fca0f",
+   "segments": 13,
+   "frame_size": [
+    1920,
+    804
+   ],
+   "video_tokens_per_segment": [
+    3000
+   ]
+  },
+  "nasa-how-perseverance-drives.mp4": {
+   "sha256": "d8b3e0553b1606fdb304fcb93749cf20712627daf83e75ca215ba45eb734ea21",
+   "segments": 3,
+   "frame_size": [
+    1280,
+    720
+   ],
+   "video_tokens_per_segment": [
+    1760
+   ]
+  },
+  "nasa-how-to-recover-a-spacecraft.mp4": {
+   "sha256": "b4b43f5c48ecef9694f64036e35063b7521a061b92ba53aa4883ca80ac8ed39b",
+   "segments": 5,
+   "frame_size": [
+    1080,
+    608
+   ],
+   "video_tokens_per_segment": [
+    1292
+   ]
+  },
+  "nasa-artemis-ii-mission-recap.mp4": {
+   "sha256": "7aa1e2380756db5458bf248edfc380e9db4829febf434508d36de38d00fd58d8",
+   "segments": 4,
+   "frame_size": [
+    1080,
+    608
+   ],
+   "video_tokens_per_segment": [
+    1292
+   ]
+  },
+  "nasa-minute-2026-02-20.mp4": {
+   "sha256": "8d035866757d14d436ee2d581d6e6a6c2a14b50f857b7a353e33583643113dbb",
+   "segments": 5,
+   "frame_size": [
+    720,
+    720
+   ],
+   "video_tokens_per_segment": [
+    968
+   ]
+  },
+  "elephants-dream.mov": {
+   "sha256": "6fc295e0e92835316ec95929ccfc664b05ed2434f673e6f5e684f98f7558a547",
+   "segments": 11,
+   "frame_size": [
+    720,
+    405
+   ],
+   "video_tokens_per_segment": [
+    572
+   ]
+  }
+ },
+ "before_ref": "3c9ff91ae4bb49ff5eec0cf32783b886381c2189",
+ "blocks": 8,
+ "warmup_per_side": 2,
+ "min_effect": 0.1,
+ "forward_inflation_limit": 1.05,
+ "pool_workers": 4,
+ "segments_per_call": 8,
+ "gdn_kernel": "torch",
+ "nproc": 32,
+ "torch_threads": 16,
+ "load_average_start": [
+  49.7119140625,
+  64.83935546875,
+  67.2509765625
+ ],
+ "manifest": {
+  "git_head": "72d102b0c581bc4c752c544a19d72aea48fb12da",
+  "git_dirty": false,
+  "gpu": "NVIDIA GeForce RTX 5090",
+  "torch": "2.10.0+cu130",
+  "scipy": "1.18.1",
+  "scikit-learn": "1.9.1",
+  "omnievie": "1.0.0",
+  "transformers": "5.17.0"
+ },
+ "runs": [
+  {
+   "side": "before",
+   "warmup": false,
+   "block": null,
+   "seconds": 14.284543908986961,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 10.610511317994678,
+    "nasa-how-perseverance-drives.mp4": 0.6973140689951833,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.8102492780017201,
+    "nasa-artemis-ii-mission-recap.mp4": 0.6406280240043998,
+    "nasa-minute-2026-02-20.mp4": 0.70028718400863,
+    "elephants-dream.mov": 0.8255540359823499
+   },
+   "forward_seconds": 11.410603335942142,
+   "process_cpu_per_wall": 1.7713962642573788,
+   "load_1min": [
+    49.7119140625,
+    43.36962890625
+   ],
+   "gpu_util_mean": 38.92307692307692,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "serial",
+   "warmup": false,
+   "block": null,
+   "seconds": 9.597190872969804,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 5.949909964023391,
+    "nasa-how-perseverance-drives.mp4": 0.7080981849867385,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.8090473949851003,
+    "nasa-artemis-ii-mission-recap.mp4": 0.6541183189838193,
+    "nasa-minute-2026-02-20.mp4": 0.6251369509845972,
+    "elephants-dream.mov": 0.8508800590061583
+   },
+   "forward_seconds": 7.02003273399896,
+   "process_cpu_per_wall": 2.517737360111794,
+   "load_1min": [
+    43.36962890625,
+    39.5009765625
+   ],
+   "gpu_util_mean": 61.94444444444444,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": true,
+   "block": null,
+   "seconds": 13.159017398982542,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 9.316041358979419,
+    "nasa-how-perseverance-drives.mp4": 0.75799130400992,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.8120922409871127,
+    "nasa-artemis-ii-mission-recap.mp4": 0.6513932200032286,
+    "nasa-minute-2026-02-20.mp4": 0.7739339559921063,
+    "elephants-dream.mov": 0.847565319010755
+   },
+   "forward_seconds": 7.230833870038623,
+   "process_cpu_per_wall": 2.5903728705940905,
+   "load_1min": [
+    39.5009765625,
+    46.1923828125
+   ],
+   "gpu_util_mean": 51.69565217391305,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": true,
+   "block": null,
+   "seconds": 7.81297242603614,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 4.681344017008087,
+    "nasa-how-perseverance-drives.mp4": 0.6000242840091232,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.6862331940210424,
+    "nasa-artemis-ii-mission-recap.mp4": 0.5541644479962997,
+    "nasa-minute-2026-02-20.mp4": 0.5400487559963949,
+    "elephants-dream.mov": 0.751157727005193
+   },
+   "forward_seconds": 7.2954211640462745,
+   "process_cpu_per_wall": 2.1463115108557598,
+   "load_1min": [
+    46.1923828125,
+    55.90380859375
+   ],
+   "gpu_util_mean": 93.85714285714286,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": true,
+   "block": null,
+   "seconds": 9.811236598965479,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.185698022978613,
+    "nasa-how-perseverance-drives.mp4": 0.6917094879900105,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.806082022987539,
+    "nasa-artemis-ii-mission-recap.mp4": 0.6502624629938509,
+    "nasa-minute-2026-02-20.mp4": 0.6434822320006788,
+    "elephants-dream.mov": 0.8340023700147867
+   },
+   "forward_seconds": 7.035642594069941,
+   "process_cpu_per_wall": 2.4625261054806806,
+   "load_1min": [
+    55.90380859375,
+    61.63916015625
+   ],
+   "gpu_util_mean": 66.22222222222223,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": true,
+   "block": null,
+   "seconds": 7.997435715980828,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 4.850180282985093,
+    "nasa-how-perseverance-drives.mp4": 0.5980679380008951,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.6837417980132159,
+    "nasa-artemis-ii-mission-recap.mp4": 0.5625454279943369,
+    "nasa-minute-2026-02-20.mp4": 0.5327079929993488,
+    "elephants-dream.mov": 0.770192275987938
+   },
+   "forward_seconds": 7.484902426105691,
+   "process_cpu_per_wall": 2.1096702520891437,
+   "load_1min": [
+    61.63916015625,
+    70.47705078125
+   ],
+   "gpu_util_mean": 87.78571428571429,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 0,
+   "seconds": 10.63047389901476,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.917366988986032,
+    "nasa-how-perseverance-drives.mp4": 0.7204341360193212,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.8261043530073948,
+    "nasa-artemis-ii-mission-recap.mp4": 0.6575846390041988,
+    "nasa-minute-2026-02-20.mp4": 0.6397415400133468,
+    "elephants-dream.mov": 0.8692422419844661
+   },
+   "forward_seconds": 7.046751715854043,
+   "process_cpu_per_wall": 2.964494105659836,
+   "load_1min": [
+    68.5263671875,
+    66.09716796875
+   ],
+   "gpu_util_mean": 63.421052631578945,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 0,
+   "seconds": 7.877676861011423,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 4.719619907002198,
+    "nasa-how-perseverance-drives.mp4": 0.5977464719908312,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.6976904869952705,
+    "nasa-artemis-ii-mission-recap.mp4": 0.5593178349954542,
+    "nasa-minute-2026-02-20.mp4": 0.5406651060038712,
+    "elephants-dream.mov": 0.7626370540237986
+   },
+   "forward_seconds": 7.348690457933117,
+   "process_cpu_per_wall": 2.1279654418127185,
+   "load_1min": [
+    66.09716796875,
+    62.55859375
+   ],
+   "gpu_util_mean": 94.5,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 0,
+   "seconds": 7.975913100031903,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 4.769447219994618,
+    "nasa-how-perseverance-drives.mp4": 0.616470057022525,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.6970524960197508,
+    "nasa-artemis-ii-mission-recap.mp4": 0.5600938720162958,
+    "nasa-minute-2026-02-20.mp4": 0.54468340499443,
+    "elephants-dream.mov": 0.7881660499842837
+   },
+   "forward_seconds": 7.425226517079864,
+   "process_cpu_per_wall": 2.1352226712364613,
+   "load_1min": [
+    62.55859375,
+    61.3125
+   ],
+   "gpu_util_mean": 91.28571428571429,
+   "foreign_vram_mib_max": 2121,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 0,
+   "seconds": 9.934648305992596,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.145233855990227,
+    "nasa-how-perseverance-drives.mp4": 0.7364019770175219,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.8308717780164443,
+    "nasa-artemis-ii-mission-recap.mp4": 0.6664530049893074,
+    "nasa-minute-2026-02-20.mp4": 0.6437914179987274,
+    "elephants-dream.mov": 0.9118962719803676
+   },
+   "forward_seconds": 7.061379238090012,
+   "process_cpu_per_wall": 2.588269699641965,
+   "load_1min": [
+    61.3125,
+    59.546875
+   ],
+   "gpu_util_mean": 52.5,
+   "foreign_vram_mib_max": 1230,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 1,
+   "seconds": 9.949363167019328,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.1517552270088345,
+    "nasa-how-perseverance-drives.mp4": 0.71182213400607,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.8396620939893182,
+    "nasa-artemis-ii-mission-recap.mp4": 0.7134885910199955,
+    "nasa-minute-2026-02-20.mp4": 0.6360359509999398,
+    "elephants-dream.mov": 0.8965991699951701
+   },
+   "forward_seconds": 7.038662644976284,
+   "process_cpu_per_wall": 2.7036187426716047,
+   "load_1min": [
+    56.7880859375,
+    56.04248046875
+   ],
+   "gpu_util_mean": 62.333333333333336,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 1,
+   "seconds": 8.141900615039049,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 4.957954512996366,
+    "nasa-how-perseverance-drives.mp4": 0.6215695090068039,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.6945433440268971,
+    "nasa-artemis-ii-mission-recap.mp4": 0.558748565003043,
+    "nasa-minute-2026-02-20.mp4": 0.5434935310040601,
+    "elephants-dream.mov": 0.7655911530018784
+   },
+   "forward_seconds": 7.561761591088725,
+   "process_cpu_per_wall": 2.140987046906658,
+   "load_1min": [
+    56.04248046875,
+    56.36279296875
+   ],
+   "gpu_util_mean": 80.13333333333334,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 1,
+   "seconds": 7.8952250049915165,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 4.663227411016123,
+    "nasa-how-perseverance-drives.mp4": 0.6267303059867118,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.6914967549964786,
+    "nasa-artemis-ii-mission-recap.mp4": 0.5628140229964629,
+    "nasa-minute-2026-02-20.mp4": 0.5422274529992137,
+    "elephants-dream.mov": 0.8087290569965262
+   },
+   "forward_seconds": 7.344890706037404,
+   "process_cpu_per_wall": 2.1302187551801217,
+   "load_1min": [
+    56.36279296875,
+    55.13232421875
+   ],
+   "gpu_util_mean": 90.92857142857143,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 1,
+   "seconds": 10.120965984009672,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.427130861993646,
+    "nasa-how-perseverance-drives.mp4": 0.7071214609895833,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.8112677640165202,
+    "nasa-artemis-ii-mission-recap.mp4": 0.6514930559787899,
+    "nasa-minute-2026-02-20.mp4": 0.6381363370164763,
+    "elephants-dream.mov": 0.885816504014656
+   },
+   "forward_seconds": 7.065173514944036,
+   "process_cpu_per_wall": 2.560197266243003,
+   "load_1min": [
+    55.13232421875,
+    55.9677734375
+   ],
+   "gpu_util_mean": 55.68421052631579,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 2,
+   "seconds": 9.711749020993011,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.066197570005897,
+    "nasa-how-perseverance-drives.mp4": 0.6987072799820453,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.8264606989978347,
+    "nasa-artemis-ii-mission-recap.mp4": 0.6586533119843807,
+    "nasa-minute-2026-02-20.mp4": 0.620208933018148,
+    "elephants-dream.mov": 0.841521227004705
+   },
+   "forward_seconds": 7.038326475128997,
+   "process_cpu_per_wall": 2.4905016989954007,
+   "load_1min": [
+    56.2548828125,
+    55.6005859375
+   ],
+   "gpu_util_mean": 55.5,
+   "foreign_vram_mib_max": 1189,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 2,
+   "seconds": 7.906418230995769,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 4.746829240000807,
+    "nasa-how-perseverance-drives.mp4": 0.6047329349967185,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.6903079240000807,
+    "nasa-artemis-ii-mission-recap.mp4": 0.5538681430043653,
+    "nasa-minute-2026-02-20.mp4": 0.5409064299892634,
+    "elephants-dream.mov": 0.769773559004534
+   },
+   "forward_seconds": 7.302546473016264,
+   "process_cpu_per_wall": 2.1672951921292274,
+   "load_1min": [
+    55.6005859375,
+    56.513671875
+   ],
+   "gpu_util_mean": 83.14285714285714,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 2,
+   "seconds": 7.898332687007496,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 4.682575167011237,
+    "nasa-how-perseverance-drives.mp4": 0.6169595220126212,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.6971390050021,
+    "nasa-artemis-ii-mission-recap.mp4": 0.5729446359910071,
+    "nasa-minute-2026-02-20.mp4": 0.5494198579981457,
+    "elephants-dream.mov": 0.7792944989923853
+   },
+   "forward_seconds": 7.315121403022204,
+   "process_cpu_per_wall": 2.1506719568729515,
+   "load_1min": [
+    56.513671875,
+    56.212890625
+   ],
+   "gpu_util_mean": 90.71428571428571,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 2,
+   "seconds": 10.771333464916097,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.965016738977283,
+    "nasa-how-perseverance-drives.mp4": 0.719964286981849,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.8481879659811966,
+    "nasa-artemis-ii-mission-recap.mp4": 0.7238268099899869,
+    "nasa-minute-2026-02-20.mp4": 0.652300165995257,
+    "elephants-dream.mov": 0.8620374969905242
+   },
+   "forward_seconds": 7.093284828966716,
+   "process_cpu_per_wall": 2.650903351660594,
+   "load_1min": [
+    56.212890625,
+    63.0478515625
+   ],
+   "gpu_util_mean": 39.94736842105263,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 3,
+   "seconds": 9.916746984003112,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.1599448659981135,
+    "nasa-how-perseverance-drives.mp4": 0.7834299480018672,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.8359119240194559,
+    "nasa-artemis-ii-mission-recap.mp4": 0.6647887729923241,
+    "nasa-minute-2026-02-20.mp4": 0.6342948540113866,
+    "elephants-dream.mov": 0.8383766189799644
+   },
+   "forward_seconds": 7.054429101961432,
+   "process_cpu_per_wall": 2.4934605766273643,
+   "load_1min": [
+    62.49267578125,
+    64.21728515625
+   ],
+   "gpu_util_mean": 83.77777777777777,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 3,
+   "seconds": 8.154647558985744,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 4.965730997995706,
+    "nasa-how-perseverance-drives.mp4": 0.6085464789939579,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.6880185379995964,
+    "nasa-artemis-ii-mission-recap.mp4": 0.5700051859894302,
+    "nasa-minute-2026-02-20.mp4": 0.5462290130089968,
+    "elephants-dream.mov": 0.7761173449980561
+   },
+   "forward_seconds": 7.543706279073376,
+   "process_cpu_per_wall": 2.1509196130337256,
+   "load_1min": [
+    64.21728515625,
+    65.8017578125
+   ],
+   "gpu_util_mean": 74.85714285714286,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 3,
+   "seconds": 8.011846984998556,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 4.793993475002935,
+    "nasa-how-perseverance-drives.mp4": 0.6206666970101651,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.7023478359915316,
+    "nasa-artemis-ii-mission-recap.mp4": 0.5662567499966826,
+    "nasa-minute-2026-02-20.mp4": 0.5439959279901814,
+    "elephants-dream.mov": 0.78458629900706
+   },
+   "forward_seconds": 7.348616427945672,
+   "process_cpu_per_wall": 2.1995982237300766,
+   "load_1min": [
+    65.8017578125,
+    69.4072265625
+   ],
+   "gpu_util_mean": 78.35714285714286,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 3,
+   "seconds": 10.536112677014899,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.311898343003122,
+    "nasa-how-perseverance-drives.mp4": 0.7093297230021562,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.842557032010518,
+    "nasa-artemis-ii-mission-recap.mp4": 0.6659263589826878,
+    "nasa-minute-2026-02-20.mp4": 0.7263536080135964,
+    "elephants-dream.mov": 1.280047612002818
+   },
+   "forward_seconds": 7.079173384030582,
+   "process_cpu_per_wall": 2.8866435422952352,
+   "load_1min": [
+    69.4072265625,
+    67.8935546875
+   ],
+   "gpu_util_mean": 66.63157894736842,
+   "foreign_vram_mib_max": 1188,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 4,
+   "seconds": 10.80757564897067,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.6275885780050885,
+    "nasa-how-perseverance-drives.mp4": 0.8334272310021333,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.9000580929860007,
+    "nasa-artemis-ii-mission-recap.mp4": 0.7209596289903857,
+    "nasa-minute-2026-02-20.mp4": 0.6690650219970848,
+    "elephants-dream.mov": 1.056477095989976
+   },
+   "forward_seconds": 7.177252522931667,
+   "process_cpu_per_wall": 2.8098115521303035,
+   "load_1min": [
+    67.33984375,
+    66.2783203125
+   ],
+   "gpu_util_mean": 65.57894736842105,
+   "foreign_vram_mib_max": 1691,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 4,
+   "seconds": 8.851799957978074,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 5.433257405005861,
+    "nasa-how-perseverance-drives.mp4": 0.6264634839899372,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.7439217499922961,
+    "nasa-artemis-ii-mission-recap.mp4": 0.6039966020034626,
+    "nasa-minute-2026-02-20.mp4": 0.590359992987942,
+    "elephants-dream.mov": 0.8538007239985745
+   },
+   "forward_seconds": 7.9012369879637845,
+   "process_cpu_per_wall": 2.159080777664293,
+   "load_1min": [
+    66.2783203125,
+    69.05419921875
+   ],
+   "gpu_util_mean": 72.4375,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 4,
+   "seconds": 8.346949938015314,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 5.161958295997465,
+    "nasa-how-perseverance-drives.mp4": 0.6167161210032646,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.6932055090146605,
+    "nasa-artemis-ii-mission-recap.mp4": 0.555488529993454,
+    "nasa-minute-2026-02-20.mp4": 0.5421898200002033,
+    "elephants-dream.mov": 0.7773916620062664
+   },
+   "forward_seconds": 7.660147729970049,
+   "process_cpu_per_wall": 2.1163650645064727,
+   "load_1min": [
+    69.05419921875,
+    68.3291015625
+   ],
+   "gpu_util_mean": 87.4,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 4,
+   "seconds": 10.036843436973868,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.25423991898424,
+    "nasa-how-perseverance-drives.mp4": 0.7238584920123685,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.9057936350000091,
+    "nasa-artemis-ii-mission-recap.mp4": 0.6691976109868847,
+    "nasa-minute-2026-02-20.mp4": 0.6316764719958883,
+    "elephants-dream.mov": 0.8520773079944775
+   },
+   "forward_seconds": 7.110880978230853,
+   "process_cpu_per_wall": 2.5016864501943914,
+   "load_1min": [
+    68.3291015625,
+    66.66064453125
+   ],
+   "gpu_util_mean": 92.83333333333333,
+   "foreign_vram_mib_max": 1735,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 5,
+   "seconds": 10.329465591930784,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.5154803289915435,
+    "nasa-how-perseverance-drives.mp4": 0.7336311499821022,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.8674884039792232,
+    "nasa-artemis-ii-mission-recap.mp4": 0.691433441999834,
+    "nasa-minute-2026-02-20.mp4": 0.6525939639832359,
+    "elephants-dream.mov": 0.8688383029948454
+   },
+   "forward_seconds": 7.106177257024683,
+   "process_cpu_per_wall": 2.584593313216088,
+   "load_1min": [
+    65.52099609375,
+    68.36572265625
+   ],
+   "gpu_util_mean": 45.473684210526315,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 5,
+   "seconds": 7.976825700985501,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 4.7886730509926565,
+    "nasa-how-perseverance-drives.mp4": 0.6128240610123612,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.6894818889850285,
+    "nasa-artemis-ii-mission-recap.mp4": 0.5520178760052659,
+    "nasa-minute-2026-02-20.mp4": 0.5570821180008352,
+    "elephants-dream.mov": 0.7767467059893534
+   },
+   "forward_seconds": 7.367441999958828,
+   "process_cpu_per_wall": 2.106622820268459,
+   "load_1min": [
+    68.36572265625,
+    65.4619140625
+   ],
+   "gpu_util_mean": 93.21428571428571,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 5,
+   "seconds": 8.004319612984546,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 4.796182035992388,
+    "nasa-how-perseverance-drives.mp4": 0.6050352569727693,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.6908078150008805,
+    "nasa-artemis-ii-mission-recap.mp4": 0.5522017040057108,
+    "nasa-minute-2026-02-20.mp4": 0.542047160997754,
+    "elephants-dream.mov": 0.8180456400150433
+   },
+   "forward_seconds": 7.437348502251552,
+   "process_cpu_per_wall": 2.1178187193451237,
+   "load_1min": [
+    65.4619140625,
+    64.7041015625
+   ],
+   "gpu_util_mean": 81.53333333333333,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 5,
+   "seconds": 10.02303305696114,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.242079335002927,
+    "nasa-how-perseverance-drives.mp4": 0.7481164899945725,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.8322476889879908,
+    "nasa-artemis-ii-mission-recap.mp4": 0.670362271979684,
+    "nasa-minute-2026-02-20.mp4": 0.6639897899876814,
+    "elephants-dream.mov": 0.8662374810082838
+   },
+   "forward_seconds": 7.080552763945889,
+   "process_cpu_per_wall": 2.565693344106046,
+   "load_1min": [
+    64.7041015625,
+    63.640625
+   ],
+   "gpu_util_mean": 69.22222222222223,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 6,
+   "seconds": 10.108925997948973,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.431821609992767,
+    "nasa-how-perseverance-drives.mp4": 0.7256004700029735,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.8099350039847195,
+    "nasa-artemis-ii-mission-recap.mp4": 0.6592544729937799,
+    "nasa-minute-2026-02-20.mp4": 0.6305512249819003,
+    "elephants-dream.mov": 0.8517632159928326
+   },
+   "forward_seconds": 7.0633555069507565,
+   "process_cpu_per_wall": 2.561194173174582,
+   "load_1min": [
+    63.06103515625,
+    62.97802734375
+   ],
+   "gpu_util_mean": 75.66666666666667,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 6,
+   "seconds": 7.901455094019184,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 4.676311068993527,
+    "nasa-how-perseverance-drives.mp4": 0.6024692099890672,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.6928914090094622,
+    "nasa-artemis-ii-mission-recap.mp4": 0.5791602770041209,
+    "nasa-minute-2026-02-20.mp4": 0.5800789119966794,
+    "elephants-dream.mov": 0.7705442170263268
+   },
+   "forward_seconds": 7.308495622186456,
+   "process_cpu_per_wall": 2.17540001992932,
+   "load_1min": [
+    62.97802734375,
+    62.9013671875
+   ],
+   "gpu_util_mean": 81.0,
+   "foreign_vram_mib_max": 1189,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 6,
+   "seconds": 8.173360423970735,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 4.937513227981981,
+    "nasa-how-perseverance-drives.mp4": 0.6002292520133778,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.6865766879927833,
+    "nasa-artemis-ii-mission-recap.mp4": 0.57080412999494,
+    "nasa-minute-2026-02-20.mp4": 0.5382463729765732,
+    "elephants-dream.mov": 0.8399907530110795
+   },
+   "forward_seconds": 7.5827120779431425,
+   "process_cpu_per_wall": 2.182600390982577,
+   "load_1min": [
+    62.9013671875,
+    64.75146484375
+   ],
+   "gpu_util_mean": 84.06666666666666,
+   "foreign_vram_mib_max": 1188,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 6,
+   "seconds": 10.151981125032762,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.370097813021857,
+    "nasa-how-perseverance-drives.mp4": 0.725290191010572,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.9274873009999283,
+    "nasa-artemis-ii-mission-recap.mp4": 0.6440158039913513,
+    "nasa-minute-2026-02-20.mp4": 0.6299124140059575,
+    "elephants-dream.mov": 0.8551776020030957
+   },
+   "forward_seconds": 7.06452898401767,
+   "process_cpu_per_wall": 2.545457521909702,
+   "load_1min": [
+    64.75146484375,
+    63.912109375
+   ],
+   "gpu_util_mean": 39.22222222222222,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 7,
+   "seconds": 12.298245992977172,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.187089429993648,
+    "nasa-how-perseverance-drives.mp4": 0.7218789650069084,
+    "nasa-how-to-recover-a-spacecraft.mp4": 1.063250421982957,
+    "nasa-artemis-ii-mission-recap.mp4": 1.963384689996019,
+    "nasa-minute-2026-02-20.mp4": 1.367311340989545,
+    "elephants-dream.mov": 0.9953311450080946
+   },
+   "forward_seconds": 7.115733413986163,
+   "process_cpu_per_wall": 3.215295845243339,
+   "load_1min": [
+    65.71337890625,
+    70.046875
+   ],
+   "gpu_util_mean": 45.130434782608695,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 7,
+   "seconds": 8.145875779999187,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 4.738400891015772,
+    "nasa-how-perseverance-drives.mp4": 0.741349573014304,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.6970481099851895,
+    "nasa-artemis-ii-mission-recap.mp4": 0.5641401459870394,
+    "nasa-minute-2026-02-20.mp4": 0.5975881829799619,
+    "elephants-dream.mov": 0.8073488770169206
+   },
+   "forward_seconds": 7.41352182297851,
+   "process_cpu_per_wall": 2.2633773520422897,
+   "load_1min": [
+    70.046875,
+    72.15673828125
+   ],
+   "gpu_util_mean": 76.73333333333333,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "after",
+   "warmup": false,
+   "block": 7,
+   "seconds": 8.799357932934072,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 5.397349234990543,
+    "nasa-how-perseverance-drives.mp4": 0.7087114949827082,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.7586870029917918,
+    "nasa-artemis-ii-mission-recap.mp4": 0.593006824987242,
+    "nasa-minute-2026-02-20.mp4": 0.549115225992864,
+    "elephants-dream.mov": 0.7924881489889231
+   },
+   "forward_seconds": 7.821088398981374,
+   "process_cpu_per_wall": 2.178472806323051,
+   "load_1min": [
+    72.15673828125,
+    76.0859375
+   ],
+   "gpu_util_mean": 81.25,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "before",
+   "warmup": false,
+   "block": 7,
+   "seconds": 10.256959935068153,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.396103627019329,
+    "nasa-how-perseverance-drives.mp4": 0.7274463339999784,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.8679661240021233,
+    "nasa-artemis-ii-mission-recap.mp4": 0.7115794740093406,
+    "nasa-minute-2026-02-20.mp4": 0.6454664250195492,
+    "elephants-dream.mov": 0.9083979510178324
+   },
+   "forward_seconds": 7.062244168948382,
+   "process_cpu_per_wall": 2.8565786431343048,
+   "load_1min": [
+    76.0859375,
+    80.70751953125
+   ],
+   "gpu_util_mean": 76.63157894736842,
+   "foreign_vram_mib_max": 1189,
+   "records_differing_from_reference": 0
+  },
+  {
+   "side": "serial",
+   "warmup": false,
+   "block": null,
+   "seconds": 10.119980954041239,
+   "per_video_seconds": {
+    "cosmos-laundromat.mp4": 6.39431605199934,
+    "nasa-how-perseverance-drives.mp4": 0.7224361289991066,
+    "nasa-how-to-recover-a-spacecraft.mp4": 0.8369968800107017,
+    "nasa-artemis-ii-mission-recap.mp4": 0.6620774040056858,
+    "nasa-minute-2026-02-20.mp4": 0.6390743990195915,
+    "elephants-dream.mov": 0.8650800900068134
+   },
+   "forward_seconds": 7.044144061947009,
+   "process_cpu_per_wall": 2.5750261884231644,
+   "load_1min": [
+    82.57275390625,
+    80.61083984375
+   ],
+   "gpu_util_mean": 65.05263157894737,
+   "foreign_vram_mib_max": 1187,
+   "records_differing_from_reference": 0
+  }
+ ],
+ "ceilings": [
+  {
+   "block": -1,
+   "forward_seconds": 7.054925461998209,
+   "load_1min": [
+    70.47705078125,
+    68.5263671875
+   ],
+   "foreign_vram_mib_max": 1187
+  },
+  {
+   "block": 0,
+   "forward_seconds": 7.032547062932281,
+   "load_1min": [
+    59.546875,
+    56.7880859375
+   ],
+   "foreign_vram_mib_max": 1187
+  },
+  {
+   "block": 1,
+   "forward_seconds": 7.097323461057385,
+   "load_1min": [
+    55.9677734375,
+    56.2548828125
+   ],
+   "foreign_vram_mib_max": 1187
+  },
+  {
+   "block": 2,
+   "forward_seconds": 7.0517344750405755,
+   "load_1min": [
+    63.0478515625,
+    62.49267578125
+   ],
+   "foreign_vram_mib_max": 1187
+  },
+  {
+   "block": 3,
+   "forward_seconds": 7.083328893961152,
+   "load_1min": [
+    67.8935546875,
+    67.33984375
+   ],
+   "foreign_vram_mib_max": 2183
+  },
+  {
+   "block": 4,
+   "forward_seconds": 7.157750093989307,
+   "load_1min": [
+    66.66064453125,
+    65.52099609375
+   ],
+   "foreign_vram_mib_max": 2203
+  },
+  {
+   "block": 5,
+   "forward_seconds": 7.079655506968265,
+   "load_1min": [
+    63.640625,
+    63.06103515625
+   ],
+   "foreign_vram_mib_max": 1187
+  },
+  {
+   "block": 6,
+   "forward_seconds": 7.033453536889283,
+   "load_1min": [
+    63.912109375,
+    65.71337890625
+   ],
+   "foreign_vram_mib_max": 1187
+  },
+  {
+   "block": 7,
+   "forward_seconds": 7.065741620055633,
+   "load_1min": [
+    80.70751953125,
+    82.57275390625
+   ],
+   "foreign_vram_mib_max": 1187
+  }
+ ],
+ "summary": {
+  "seconds_median": {
+   "before": 10.136473554521217,
+   "after": 8.00808329899155
+  },
+  "seconds_range": {
+   "before": [
+    9.711749020993011,
+    12.298245992977172
+   ],
+   "after": [
+    7.877676861011423,
+    8.851799957978074
+   ]
+  },
+  "median_gain": 0.2099734433362509,
+  "median_speedup": 1.265780234303718,
+  "mean_block_log_speedup": 0.2405808091749344,
+  "p_value": 9.999950000249999e-06,
+  "verdict": "after faster",
+  "per_video_after_over_before_median": {
+   "cosmos-laundromat.mp4": 0.7556118459666182,
+   "nasa-how-perseverance-drives.mp4": 0.8509728452799952,
+   "nasa-how-to-recover-a-spacecraft.mp4": 0.8249512989080667,
+   "nasa-artemis-ii-mission-recap.mp4": 0.8437492226661694,
+   "nasa-minute-2026-02-20.mp4": 0.8481896208343176,
+   "elephants-dream.mov": 0.8997746407765357
+  },
+  "forward_inflation_by_block": [
+   1.0471916530433678,
+   1.056921828083002,
+   1.034394985927888,
+   1.053682012196042,
+   1.0891124944113741,
+   1.043566098764564,
+   1.0540295477110635,
+   1.0745263302078545
+  ],
+  "forward_inflation_median": 1.0538557799535528,
+  "forward_inflation_over_limit": true,
+  "ceiling_forward_seconds_median": 7.0662334732478485,
+  "share_of_block_ceiling_median": {
+   "before": 0.6965704384923539,
+   "after": 0.8826305670638858
+  },
+  "process_cpu_per_wall_median": {
+   "before": 2.586431506429027,
+   "after": 2.1507957849533383
+  },
+  "gpu_util_mean": {
+   "before": 61.84715071192474,
+   "after": 83.84713541666667
+  },
+  "records_differing_from_reference": {
+   "before": 0,
+   "after": 0,
+   "serial": 0
+  },
+  "runs_with_foreign_heavy_gpu_use": 0,
+  "load_1min_range": [
+   55.13232421875,
+   80.70751953125
+  ],
+  "ship": true
+ },
+ "load_average_end": [
+  78.4921875,
+  68.92529296875,
+  67.513671875
+ ],
+ "peak_vram_mib": 9618.9
+}
