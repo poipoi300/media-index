@@ -16,6 +16,7 @@ from evals.omnievie_batch_parity import (
     agreement,
     autotune_choices,
     cosine_stats,
+    encode,
     main,
     row_cosines,
     summarize,
@@ -131,14 +132,26 @@ def test_summary_refuses_runs_on_different_inputs(
         summarize(tmp_path)
 
 
-def test_summary_refuses_mismatched_forward_shapes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("where", ["encode", "probe"])
+def test_summary_refuses_mismatched_forward_shapes(tmp_path: Path, where: str) -> None:
     _write_run(tmp_path, "torch-a", page_cosine=0.999, kernel="torch")
     _write_run(tmp_path, "torch-b", page_cosine=0.999, kernel="torch")
     meta = json.loads((tmp_path / "torch-b.json").read_text())
-    meta["forward_shapes"]["8"]["text"] = [[4, 16], [4, 16]]
+    if where == "encode":
+        meta["forward_shapes"]["8"]["text"] = [[4, 16], [4, 16]]
+    else:
+        meta["probe"]["forward_shapes"] = [[4, 29]]
     (tmp_path / "torch-b.json").write_text(json.dumps(meta))
     with pytest.raises(ValueError, match="forward shapes"):
         summarize(tmp_path)
+
+
+@pytest.mark.parametrize("leftover", ["torch-a.json", "torch-a.npz"])
+def test_encode_refuses_to_overwrite_a_run(tmp_path: Path, leftover: str) -> None:
+    (tmp_path / leftover).write_bytes(b"")
+    with pytest.raises(FileExistsError, match="new label"):
+        encode(tmp_path / "dataset.json", tmp_path, tmp_path, "torch-a", "torch")
+    assert not list(tmp_path.glob("*triton*"))
 
 
 def test_summary_with_no_runs_is_an_error(tmp_path: Path) -> None:

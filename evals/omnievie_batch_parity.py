@@ -246,9 +246,10 @@ def encode(
 ) -> Path:
     """Run every measurement for one arm and write ``<label>.json`` and ``<label>.npz``.
 
-    Without ``triton_cache`` the run autotunes from an empty Triton cache that it deletes
-    afterwards. FLA keeps its autotune winners in that cache, so a shared ``triton_cache``
-    makes later runs reuse the first run's kernel configs.
+    Without ``triton_cache`` the run autotunes from a private, empty Triton cache that it
+    deletes afterwards (recorded as ``fresh``). Each run also records how many autotune
+    results its cache held when it started. FLA keeps its autotune winners in the cache,
+    so a shared ``triton_cache`` makes later runs reuse the first run's kernel configs.
     """
     outputs = [run_dir / f"{label}.json", run_dir / f"{label}.npz"]
     if any(path.exists() for path in outputs):
@@ -260,7 +261,8 @@ def encode(
     os.environ["TRITON_CACHE_DIR"] = str(cache)
     os.environ["HF_HUB_OFFLINE"] = "1"
     try:
-        return _encode(dataset, snapshot, run_dir, label, mode, cache, fresh, legacy)
+        state = {"fresh": fresh, "autotune_entries_at_start": len(autotune_choices(cache))}
+        return _encode(dataset, snapshot, run_dir, label, mode, cache, state, legacy)
     finally:
         if fresh:
             shutil.rmtree(cache, ignore_errors=True)
@@ -273,7 +275,7 @@ def _encode(
     label: str,
     mode: GdnKernel,
     triton_cache: Path,
-    fresh_cache: bool,
+    cache_state: dict[str, Any],
     legacy: bool,
 ) -> Path:
     kernel = _configure_kernel(mode, legacy=legacy)
@@ -375,7 +377,7 @@ def _encode(
             "max_image_tokens": MAX_IMAGE_TOKENS,
             "peak_vram_mib": PEAK_VRAM_MIB,
             "gdn_launches": launches,
-            "triton_cache": {"fresh": fresh_cache, "autotune": autotune_choices(triton_cache)},
+            "triton_cache": {**cache_state, "autotune": autotune_choices(triton_cache)},
             "probe": probe,
             "forward_shapes": forward_shapes,
             "input_hashes": input_hashes,
