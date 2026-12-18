@@ -10,10 +10,15 @@ instead of timing them.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
+import signal
 import sqlite3
+import subprocess
+import sys
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -729,3 +734,353 @@ def test_a_partly_marked_index_resumes_around_an_older_builds_writes(
     MediaIndexStore(db).close()
     assert _alpha_marks(db) == IMAGES | {ahead}
     assert ALPHA_MARK_KEY not in _meta(db)
+
+
+# The protocol v2 variant cache holds a video re-pool of its own (#80). It has no size bound:
+# it keeps every variant clients sent to ``embed_paths``. Each variant reads its unit blobs and
+# rewrites its own ~8 KB row, so it is re-pooled in chunks too, after the file vectors.
+
+VARIANTS = 10
+IMAGE_VARIANTS = 6
+EPHEMERAL_VIDEO_SPACE = f"{SPACE}|mod=video|ext=v1"
+
+
+def _add_variants(db: Path) -> None:
+    """Cache ``VARIANTS`` video variants whose vectors pool their ``#vaudio=`` unit, with
+    ``IMAGE_VARIANTS`` image variants written between the first ones, and an ephemeral video."""
+    store = MediaIndexStore(db)
+    try:
+        for i in range(VARIANTS):
+            if i < IMAGE_VARIANTS:
+                _add_image_variant(store, db, i)
+            path = str(db.parent / f"clip{i:03d}.mp4")
+            store.upsert_v2_variant(
+                sha256=f"sha-{i:03d}-video",
+                layout_space_id=SPACE,
+                extraction_key="video:v1",
+                vector=(_axis(0) + _axis(1)) / np.sqrt(2.0),
+                units=[
+                    UnitRecord(
+                        unit_id=f"{path}#vseg={u}", kind="video", unit_index=u, vector=_axis(0)
+                    )
+                    for u in range(2)
+                ]
+                + [
+                    UnitRecord(
+                        unit_id=f"{path}#vaudio=0", kind="video", unit_index=2, vector=_axis(1)
+                    )
+                ],
+                source_path=path,
+                model_id="m:1",
+            )
+        store.put_ephemeral_vector(
+            digest="sha-ephemeral", layout_space_id=EPHEMERAL_VIDEO_SPACE, vector=_axis(0)
+        )
+    finally:
+        store.close()
+
+
+def _add_image_variant(store: MediaIndexStore, db: Path, i: int) -> None:
+    path = str(db.parent / f"img{i:03d}.png")
+    store.upsert_v2_variant(
+        sha256=f"sha-{i:03d}-image",
+        layout_space_id=SPACE,
+        extraction_key="image:v1",
+        vector=_axis(2),
+        units=[UnitRecord(unit_id=f"{path}#0", kind="image", unit_index=0)],
+        source_path=path,
+        model_id="m:1",
+    )
+
+
+def _variant_rewrites(db: Path) -> int:
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM variant_rewrite_log").fetchone()[0])
+
+
+def _variant_shas(db: Path) -> list[str]:
+    """The cached variants' shas in rowid order."""
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        rows = conn.execute("SELECT file_sha256 FROM v2_variant_vectors ORDER BY rowid")
+        return [str(sha) for (sha,) in rows]
+
+
+def _variant_axes(db: Path, axis: int) -> dict[str, float]:
+    """Each cached variant's vector component on ``axis``, by sha."""
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        rows = conn.execute("SELECT file_sha256, vector_blob FROM v2_variant_vectors")
+        return {str(sha): float(np.frombuffer(blob, dtype=np.float32)[axis]) for sha, blob in rows}
+
+
+def _ephemeral_video_rows(db: Path) -> int:
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) FROM ephemeral_vectors WHERE layout_space_id = ?",
+                (EPHEMERAL_VIDEO_SPACE,),
+            ).fetchone()[0]
+        )
+
+
+def _assert_variants_repooled(db: Path) -> None:
+    """Video variants pool their visual units alone; image variants are left as they were."""
+    audio = _variant_axes(db, 1)
+    assert {sha: w for sha, w in audio.items() if sha.endswith("-video")} == {
+        f"sha-{i:03d}-video": 0.0 for i in range(VARIANTS)
+    }
+    assert {sha: w for sha, w in _variant_axes(db, 2).items() if sha.endswith("-image")} == {
+        f"sha-{i:03d}-image": 1.0 for i in range(IMAGE_VARIANTS)
+    }
+    meta = _meta(db)
+    assert meta["video_visual_file_vectors_v1"] == "1"
+    assert not {k for k in meta if k.startswith("video_visual_") and k.endswith("_repool")}
+    assert _ephemeral_video_rows(db) == 0
+
+
+@pytest.fixture
+def pre_variant_repool_db(tmp_path: Path) -> Path:
+    db = tmp_path / "pre-variant-repool.db"
+    _build_unit_index(db)
+    _add_variants(db)
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("DELETE FROM store_meta WHERE key = 'video_visual_file_vectors_v1'")
+        conn.execute("CREATE TABLE variant_rewrite_log (sha TEXT NOT NULL)")
+        conn.execute(
+            "CREATE TRIGGER log_variant_rewrites AFTER UPDATE ON v2_variant_vectors "
+            "BEGIN INSERT INTO variant_rewrite_log VALUES (new.file_sha256); END"
+        )
+    _log_rewrites(db)
+    return db
+
+
+@dataclass(frozen=True)
+class _Transaction:
+    """What one backfill write transaction committed, read once it had."""
+
+    file_rewrites: int
+    variant_rewrites: int
+    meta: dict[str, str]
+    ephemeral_video_rows: int
+
+
+def _record_transactions(monkeypatch: pytest.MonkeyPatch, db: Path) -> list[_Transaction]:
+    """Record each write transaction a store commits after init, and have another writer take
+    the lock, without waiting, as soon as each one commits."""
+    write_transaction = MediaIndexStore._write_transaction
+    committed: list[_Transaction] = []
+
+    @contextlib.contextmanager
+    def recording(self: MediaIndexStore) -> Iterator[float]:
+        files, variants = _rewrites(db), _variant_rewrites(db)
+        with write_transaction(self) as now:
+            yield now
+        committed.append(
+            _Transaction(
+                file_rewrites=_rewrites(db) - files,
+                variant_rewrites=_variant_rewrites(db) - variants,
+                meta=_meta(db),
+                ephemeral_video_rows=_ephemeral_video_rows(db),
+            )
+        )
+        with contextlib.closing(sqlite3.connect(db, timeout=0)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("COMMIT")
+
+    monkeypatch.setattr(MediaIndexStore, "_write_transaction", recording)
+    return committed
+
+
+def _variants_passed(tx: _Transaction, shas: list[str]) -> int:
+    """How many cached variants, in rowid order, the re-pool had passed once ``tx`` committed."""
+    if tx.meta.get("video_visual_file_vectors_v1") == "1":
+        return len(shas)
+    cursor = tx.meta.get("video_visual_variant_vectors_repool", "null")
+    return 0 if cursor == "null" else shas.index(json.loads(cursor)[0]) + 1
+
+
+@pytest.mark.parametrize(
+    ("chunk", "scan", "scan_ends_a_chunk"),
+    [
+        (2, 3, True),  # rows alternate image, video: some three rows hold one video
+        (5, 256, False),  # the last chunk ends on the last key: the next one finds no key
+    ],
+)
+def test_variant_repool_commits_in_bounded_chunks(
+    chunk: int,
+    scan: int,
+    scan_ends_a_chunk: bool,
+    pre_variant_repool_db: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each transaction re-pools a bounded number of variants and walks a bounded number of
+    cached variants, another writer gets the lock between them, and the re-pool is marked done,
+    with the ephemeral video vectors evicted, only by the last."""
+    db = pre_variant_repool_db
+    monkeypatch.setattr(store_module, "_VIDEO_VARIANT_REPOOL_CHUNK_ROWS", chunk)
+    monkeypatch.setattr(store_module, "_VIDEO_VARIANT_REPOOL_SCAN_ROWS", scan)
+    committed = _record_transactions(monkeypatch, db)
+    MediaIndexStore(db).close()
+
+    repooling = [tx for tx in committed if tx.variant_rewrites]
+    assert sum(tx.variant_rewrites for tx in committed) == VARIANTS == _variant_rewrites(db)
+    assert max(tx.variant_rewrites for tx in committed) <= chunk
+    assert len(repooling) >= VARIANTS // chunk
+    assert all(tx.file_rewrites == 0 for tx in repooling)  # after the file vectors' chunks
+    # Each transaction passes at most ``scan`` cached variants, image variants included.
+    shas = _variant_shas(db)
+    passed = [_variants_passed(tx, shas) for tx in committed]
+    assert max(b - a for a, b in itertools.pairwise([0, *passed])) <= scan
+    queued = next(
+        i for i, tx in enumerate(committed) if "video_visual_variant_vectors_repool" in tx.meta
+    )
+    variant_chunks = committed[queued + 1 :]
+    assert any(tx.variant_rewrites < chunk for tx in variant_chunks[:-1]) == scan_ends_a_chunk
+    assert [tx.meta.get("video_visual_file_vectors_v1") for tx in committed[-2:]] == [None, "1"]
+    assert [tx.ephemeral_video_rows for tx in committed[-2:]] == [1, 0]
+    _assert_variants_repooled(db)
+
+
+_KILL_IN_SECOND_VARIANT_CHUNK = """
+import os, signal, sys
+from pathlib import Path
+from media_index import store
+from media_index.store import MediaIndexStore
+
+store._VIDEO_VARIANT_REPOOL_CHUNK_ROWS = 2
+init = MediaIndexStore._init_schema
+rewrites = 0
+
+def die_in_second_chunk() -> None:
+    global rewrites
+    rewrites += 1
+    if rewrites == 3:  # the first re-pool of the second chunk, before it commits
+        os.kill(os.getpid(), signal.SIGKILL)
+
+def init_then_arm(self: MediaIndexStore) -> None:
+    init(self)
+    self._conn.create_function("die_in_second_chunk", 0, die_in_second_chunk)
+    self._conn.execute(
+        "CREATE TEMP TRIGGER die AFTER UPDATE ON main.v2_variant_vectors "
+        "BEGIN SELECT die_in_second_chunk(); END"
+    )
+
+MediaIndexStore._init_schema = init_then_arm
+MediaIndexStore(Path(sys.argv[1]))
+"""
+
+
+def test_variant_repool_resumes_after_a_kill(pre_variant_repool_db: Path) -> None:
+    """A process killed inside a variant chunk loses only that chunk; the next open resumes
+    after the last committed one and re-pools each variant once."""
+    db = pre_variant_repool_db
+    killed = subprocess.run(
+        [sys.executable, "-c", _KILL_IN_SECOND_VARIANT_CHUNK, str(db)], check=False
+    )
+    assert killed.returncode == -signal.SIGKILL
+    assert _variant_rewrites(db) == 2  # the first chunk committed
+    assert _rewrites(db) == VIDEOS
+    meta = _meta(db)
+    assert "video_visual_file_vectors_v1" not in meta
+    assert json.loads(meta["video_visual_variant_vectors_repool"]) == [
+        "sha-001-video",
+        SPACE,
+        "video:v1",
+    ]
+    assert _ephemeral_video_rows(db) == 1
+    file_rows = _file_vector_stamps(db)
+
+    MediaIndexStore(db).close()
+    assert _variant_rewrites(db) == VARIANTS
+    assert _rewrites(db) == VIDEOS  # the file vectors are not re-pooled again
+    assert _file_vector_stamps(db) == file_rows
+    _assert_variants_repooled(db)
+
+
+def _file_vector_stamps(db: Path) -> dict[str, float]:
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        return {
+            str(p): float(t) for p, t in conn.execute("SELECT path, updated_at FROM file_vectors")
+        }
+
+
+def test_variant_repool_is_shared_by_stores_opened_together(
+    pre_variant_repool_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two stores taking turns re-pool each variant once and stop together."""
+    db = pre_variant_repool_db
+    monkeypatch.setattr(store_module, "_VIDEO_VARIANT_REPOOL_CHUNK_ROWS", 3)
+    monkeypatch.setattr(MediaIndexStore, "_finish_backfills", lambda self: None)
+    first, second = MediaIndexStore(db), MediaIndexStore(db)
+    try:
+        turns = 0
+        for store in itertools.cycle((first, second)):
+            if not store._repool_video_chunk():
+                break
+            turns += 1
+        assert not second._repool_video_chunk()
+    finally:
+        first.close()
+        second.close()
+    assert turns >= 1 + VARIANTS // 3  # the file vectors, then the variants in chunks
+    assert _rewrites(db) == VIDEOS
+    assert _variant_rewrites(db) == VARIANTS
+    _assert_variants_repooled(db)
+
+
+@pytest.mark.parametrize(
+    ("change", "rewrites"),
+    [
+        # As VACUUM may: in order, but none where it was.
+        ("UPDATE v2_variant_vectors SET rowid = rowid + 100", VARIANTS),
+        # The walk starts over and re-pools the first chunk's two variants again.
+        ("DELETE FROM v2_variant_vectors WHERE file_sha256 = 'sha-001-video'", VARIANTS + 1),
+    ],
+)
+def test_variant_repool_keeps_its_place_by_key(
+    change: str, rewrites: int, pre_variant_repool_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cursor finds its last row's rowid again by key, so renumbered rows keep the
+    place; once that row is gone, the walk starts over and still re-pools every variant."""
+    db = pre_variant_repool_db
+    monkeypatch.setattr(store_module, "_VIDEO_VARIANT_REPOOL_CHUNK_ROWS", 2)
+    with monkeypatch.context() as patch:
+        patch.setattr(MediaIndexStore, "_finish_backfills", lambda self: None)
+        store = MediaIndexStore(db)
+        try:
+            assert store._repool_video_chunk()  # the file vectors
+            assert store._repool_video_chunk()  # i0, v0, i1, v1
+        finally:
+            store.close()
+    assert json.loads(_meta(db)["video_visual_variant_vectors_repool"])[0] == "sha-001-video"
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(change)
+    before = _variant_rewrites(db) - 2  # the first chunk's, not the change's own
+    MediaIndexStore(db).close()
+    assert _variant_rewrites(db) - before == rewrites
+    audio = _variant_axes(db, 1)
+    assert all(w == 0.0 for sha, w in audio.items() if sha.endswith("-video"))
+    assert _meta(db)["video_visual_file_vectors_v1"] == "1"
+
+
+@pytest.mark.parametrize(
+    ("cursor", "value"),
+    [
+        ("video_visual_file_vectors_repool", json.dumps(["clip003.mp4", SPACE])),
+        ("video_visual_variant_vectors_repool", json.dumps(["sha-001-video", SPACE, "video:v1"])),
+    ],
+)
+def test_a_repool_an_older_build_finished_drops_a_newer_builds_cursor(
+    cursor: str, value: str, pre_variant_repool_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Older builds re-pool what is left in one go and mark the re-pool done, leaving a newer
+    build's cursor behind: the next open drops it and re-pools nothing again."""
+    db = pre_variant_repool_db
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("INSERT INTO store_meta VALUES ('video_visual_file_vectors_v1', '1')")
+        conn.execute("INSERT INTO store_meta VALUES (?, ?)", (cursor, value))
+    committed = _record_transactions(monkeypatch, db)
+    MediaIndexStore(db).close()
+    assert cursor not in _meta(db)
+    assert committed == []
+    assert _rewrites(db) == _variant_rewrites(db) == 0
+    assert _ephemeral_video_rows(db) == 1

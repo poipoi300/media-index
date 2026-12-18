@@ -40,10 +40,18 @@ _ALPHA_MARK_KEY = "file_vectors_alpha_unchecked_mark"
 _ALPHA_MARK_CHUNK_ROWS = 2048
 # store_meta key set to '1' once video file vectors pool their visual units alone.
 _VIDEO_REPOOL_DONE_KEY = "video_visual_file_vectors_v1"
-# store_meta key holding the video re-pool's cursor, as for unit_count, until the done key is set.
+# store_meta key holding the video re-pool's cursor, as for unit_count, until file vectors are done.
 _VIDEO_REPOOL_KEY = "video_visual_file_vectors_repool"
 # Video rows re-pooled per write transaction; each reads its visual unit blobs.
 _VIDEO_REPOOL_CHUNK_ROWS = 32
+# store_meta key holding the (file_sha256, layout_space_id, extraction_key) of the last
+# v2_variant_vectors row the video re-pool reached, JSON null before the first, from when the
+# file vectors are re-pooled until the done key is set.
+_VIDEO_VARIANT_REPOOL_KEY = "video_visual_variant_vectors_repool"
+# Video variants re-pooled per write transaction; each reads its unit blobs.
+_VIDEO_VARIANT_REPOOL_CHUNK_ROWS = 32
+# Variant keys walked per write transaction, so a cache of other variants also commits in steps.
+_VIDEO_VARIANT_REPOOL_SCAN_ROWS = 256
 # Seconds a backfill leaves the write lock free between chunks: longer than the 100 ms that
 # SQLite's busy handler sleeps between tries, so a writer waiting on the lock gets it.
 _BACKFILL_PAUSE_S = 0.1
@@ -863,7 +871,9 @@ class MediaIndexStore:
             _MODEL_ID_BACKFILL_KEY: self._fill_model_id_chunk,
             _ALPHA_MARK_KEY: self._mark_alpha_unchecked_chunk,
             _UNIT_COUNT_BACKFILL_KEY: self._fill_unit_count_chunk,
+            # The file vectors' last chunk queues the variant cache, which the method then drains.
             _VIDEO_REPOOL_KEY: self._repool_video_chunk,
+            _VIDEO_VARIANT_REPOOL_KEY: self._repool_video_chunk,
         }
         # Most opens find nothing to fill: check without taking the write lock.
         pending = {
@@ -1031,7 +1041,17 @@ class MediaIndexStore:
             "SELECT value FROM store_meta WHERE key = ?", (_VIDEO_REPOOL_DONE_KEY,)
         ).fetchone()
         if done is not None and str(done["value"]) == "1":
+            # Builds from before these cursors re-pool in one go and set the done key, leaving
+            # behind a cursor that a later open would otherwise run again.
+            self._conn.execute(
+                "DELETE FROM store_meta WHERE key IN (?, ?)",
+                (_VIDEO_REPOOL_KEY, _VIDEO_VARIANT_REPOOL_KEY),
+            )
             return
+        if self._conn.execute(
+            "SELECT 1 FROM store_meta WHERE key = ?", (_VIDEO_VARIANT_REPOOL_KEY,)
+        ).fetchone():
+            return  # the file vectors are re-pooled; the variant cache is under way
         if any(
             self._conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
             for table in ("file_vectors", "v2_variant_vectors", "ephemeral_vectors")
@@ -1047,18 +1067,22 @@ class MediaIndexStore:
             )
 
     def _repool_video_chunk(self) -> bool:
-        """Re-pool the next ``_VIDEO_REPOOL_CHUNK_ROWS`` video file vectors from visual units.
+        """Re-pool the next chunk of legacy video vectors from their visual units.
 
         Re-pooling from stored visual unit vectors upgrades an index without re-decoding videos
         or re-running ASR/captioning. Re-pooled rows take the chunk's ``updated_at`` and bump
-        ``vector_generation``, so incremental clients and cached manifolds refresh. The last
-        chunk also re-pools the protocol v2 variant cache, evicts ephemeral video vectors, and
-        marks the re-pool done. Returns whether rows may remain.
+        ``vector_generation``, so incremental clients and cached manifolds refresh. Chunks
+        re-pool ``_VIDEO_REPOOL_CHUNK_ROWS`` video file vectors at a time; the last of them
+        hands over to the protocol v2 variant cache, whose chunks follow under a cursor of
+        their own (see :meth:`_repool_video_variants_in_tx`). Returns whether rows may remain.
         """
         with self._write_transaction() as now:
             cursor = self._file_vector_cursor(_VIDEO_REPOOL_KEY)
             if cursor is None:
-                return False
+                changed, more = self._repool_video_variants_in_tx(now)
+                if changed:
+                    self._bump_vector_generation_in_tx()
+                return more
             after, params = cursor
             candidates = self._conn.execute(
                 f"""
@@ -1115,78 +1139,144 @@ class MediaIndexStore:
             more = len(candidates) == _VIDEO_REPOOL_CHUNK_ROWS
             self._advance_file_vector_cursor(_VIDEO_REPOOL_KEY, candidates[-1] if more else None)
             if not more:
-                changed |= self._repool_video_variants_in_tx(now)
-                # Ephemeral video cache rows have no stored unit vectors to re-pool, so evict
-                # them and let on-demand embed_paths recompute clean visual vectors.
-                evicted = self._conn.execute(
-                    "DELETE FROM ephemeral_vectors WHERE layout_space_id LIKE '%|mod=video|ext=%'"
-                ).rowcount
-                changed |= evicted > 0
                 self._conn.execute(
-                    "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, '1')",
-                    (_VIDEO_REPOOL_DONE_KEY,),
+                    "INSERT OR IGNORE INTO store_meta(key, value) VALUES (?, 'null')",
+                    (_VIDEO_VARIANT_REPOOL_KEY,),
                 )
             if changed:
                 self._bump_vector_generation_in_tx()
-            return more
+            return True  # the variant cache, at least, remains
 
-    def _repool_video_variants_in_tx(self, now: float) -> bool:
-        """Re-pool the protocol v2 variant cache's video vectors from their visual units.
+    def _repool_video_variants_in_tx(self, now: float) -> tuple[bool, bool]:
+        """Re-pool the next chunk of the protocol v2 variant cache's video vectors.
 
-        Returns whether any changed. Runs in one transaction: the variant cache is bounded by
-        the files clients asked for, not by the index.
+        The cache keeps every variant clients sent to ``embed_paths``, so it has no bound of its
+        own. A chunk walks at most ``_VIDEO_VARIANT_REPOOL_SCAN_ROWS`` rows and stops at the
+        ``_VIDEO_VARIANT_REPOOL_CHUNK_ROWS``-th with a ``#vaudio=`` unit, whose unit blobs it
+        reads. Returns whether any vector changed and whether rows may remain. The last chunk
+        evicts ephemeral video vectors and marks the re-pool done.
+
+        Rows go in rowid order, the order variants were first cached, which is mostly the order
+        of their units, so a chunk reads unit blobs in runs; key order costs a seek per variant
+        (2.5x the in-lock time on a cold cache). The cursor keeps the last row's key and finds
+        its rowid again, so a ``VACUUM`` that renumbers rows keeps the place; if that row is
+        gone, the walk starts over, re-pooling some rows twice to the same result. A row
+        written behind the cursor is pooled from visual units already.
         """
-        changed = False
-        variant_candidates = self._conn.execute(
-            """
-            SELECT DISTINCT vv.file_sha256, vv.layout_space_id, vv.extraction_key, vv.dim
-            FROM v2_variant_vectors vv
-            JOIN v2_variant_units vu
-              ON vu.file_sha256 = vv.file_sha256
-             AND vu.layout_space_id = vv.layout_space_id
-             AND vu.extraction_key = vv.extraction_key
-            WHERE vv.decode_fallback = 0
-              AND vu.unit_json LIKE '%#vaudio=%'
-            """
-        ).fetchall()
-        for vrow in variant_candidates:
-            sha = str(vrow["file_sha256"])
-            space_id = str(vrow["layout_space_id"])
-            ext_key = str(vrow["extraction_key"])
-            dim = int(vrow["dim"])
-            unit_rows = self._conn.execute(
+        row = self._conn.execute(
+            "SELECT value FROM store_meta WHERE key = ?", (_VIDEO_VARIANT_REPOOL_KEY,)
+        ).fetchone()
+        if row is None:
+            return False, False
+        last: list[str] | None = json.loads(str(row["value"]))
+        found = (
+            None
+            if last is None
+            else self._conn.execute(
                 """
-                SELECT unit_json, vector_blob
-                FROM v2_variant_units
+                SELECT rowid FROM v2_variant_vectors
                 WHERE file_sha256 = ? AND layout_space_id = ? AND extraction_key = ?
-                ORDER BY unit_index
                 """,
-                (sha, space_id, ext_key),
-            ).fetchall()
-            vseg_blobs: list[bytes] = []
-            has_vaudio = False
-            for urow in unit_rows:
-                meta = json.loads(str(urow["unit_json"]))
-                if str(meta.get("kind", "")) != "video":
-                    continue
-                suffix = str(meta.get("unit_suffix", ""))
-                if suffix.startswith("#vseg=") and urow["vector_blob"] is not None:
-                    vseg_blobs.append(bytes(urow["vector_blob"]))
-                elif suffix.startswith("#vaudio="):
-                    has_vaudio = True
-            if has_vaudio and vseg_blobs:
-                pooled_blob = self._pool_unit_blobs(vseg_blobs, space_id, dim)
-                if pooled_blob is not None:
-                    self._conn.execute(
-                        """
-                        UPDATE v2_variant_vectors
-                        SET vector_blob = ?, updated_at = ?
-                        WHERE file_sha256 = ? AND layout_space_id = ? AND extraction_key = ?
-                        """,
-                        (pooled_blob, now, sha, space_id, ext_key),
-                    )
-                    changed = True
-        return changed
+                last,
+            ).fetchone()
+        )
+        last_rowid = 0 if found is None else int(found["rowid"])
+        keys = self._conn.execute(
+            """
+            SELECT rowid, file_sha256, layout_space_id, extraction_key FROM v2_variant_vectors
+            WHERE rowid > ? ORDER BY rowid LIMIT ?
+            """,
+            (last_rowid, _VIDEO_VARIANT_REPOOL_SCAN_ROWS),
+        ).fetchall()
+        changed = False
+        repooled = 0
+        variant: tuple[str, str, str] | None = None
+        for key in keys:
+            variant = (
+                str(key["file_sha256"]),
+                str(key["layout_space_id"]),
+                str(key["extraction_key"]),
+            )
+            # unit_json precedes the unit's blob, so this reads no blob.
+            if self._conn.execute(
+                """
+                SELECT 1 FROM v2_variant_units
+                WHERE file_sha256 = ? AND layout_space_id = ? AND extraction_key = ?
+                  AND unit_json LIKE '%#vaudio=%'
+                """,
+                variant,
+            ).fetchone():
+                changed |= self._repool_video_variant(now, *variant)
+                repooled += 1
+                if repooled == _VIDEO_VARIANT_REPOOL_CHUNK_ROWS:
+                    break
+        if variant is not None and (
+            repooled == _VIDEO_VARIANT_REPOOL_CHUNK_ROWS
+            or len(keys) == _VIDEO_VARIANT_REPOOL_SCAN_ROWS
+        ):
+            self._conn.execute(
+                "UPDATE store_meta SET value = ? WHERE key = ?",
+                (json.dumps(variant), _VIDEO_VARIANT_REPOOL_KEY),
+            )
+            return changed, True
+        self._conn.execute("DELETE FROM store_meta WHERE key = ?", (_VIDEO_VARIANT_REPOOL_KEY,))
+        # Ephemeral video cache rows have no stored unit vectors to re-pool, so evict them and
+        # let on-demand embed_paths recompute clean visual vectors.
+        evicted = self._conn.execute(
+            "DELETE FROM ephemeral_vectors WHERE layout_space_id LIKE '%|mod=video|ext=%'"
+        ).rowcount
+        self._conn.execute(
+            "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, '1')",
+            (_VIDEO_REPOOL_DONE_KEY,),
+        )
+        return changed or evicted > 0, False
+
+    def _repool_video_variant(self, now: float, sha: str, space_id: str, ext_key: str) -> bool:
+        """Re-pool one cached variant's vector from its ``#vseg=`` units if it pooled
+        ``#vaudio=`` units too. Returns whether it changed."""
+        vrow = self._conn.execute(
+            """
+            SELECT dim, decode_fallback FROM v2_variant_vectors
+            WHERE file_sha256 = ? AND layout_space_id = ? AND extraction_key = ?
+            """,
+            (sha, space_id, ext_key),
+        ).fetchone()
+        if vrow["decode_fallback"]:
+            return False
+        unit_rows = self._conn.execute(
+            """
+            SELECT unit_json, vector_blob
+            FROM v2_variant_units
+            WHERE file_sha256 = ? AND layout_space_id = ? AND extraction_key = ?
+            ORDER BY unit_index
+            """,
+            (sha, space_id, ext_key),
+        ).fetchall()
+        vseg_blobs: list[bytes] = []
+        has_vaudio = False
+        for urow in unit_rows:
+            meta = json.loads(str(urow["unit_json"]))
+            if str(meta.get("kind", "")) != "video":
+                continue
+            suffix = str(meta.get("unit_suffix", ""))
+            if suffix.startswith("#vseg=") and urow["vector_blob"] is not None:
+                vseg_blobs.append(bytes(urow["vector_blob"]))
+            elif suffix.startswith("#vaudio="):
+                has_vaudio = True
+        if not (has_vaudio and vseg_blobs):
+            return False
+        pooled_blob = self._pool_unit_blobs(vseg_blobs, space_id, int(vrow["dim"]))
+        if pooled_blob is None:
+            return False
+        self._conn.execute(
+            """
+            UPDATE v2_variant_vectors
+            SET vector_blob = ?, updated_at = ?
+            WHERE file_sha256 = ? AND layout_space_id = ? AND extraction_key = ?
+            """,
+            (pooled_blob, now, sha, space_id, ext_key),
+        )
+        return True
 
     def _migrate_retry_image_decode_failures(self) -> None:
         """Forget, once, image failures that the ``media_index.imaging`` decode policy can fix.
