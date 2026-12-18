@@ -23,9 +23,20 @@ from media_index.multivector import MultiVectorRecord
 _MODEL_ID_BACKFILL_KEY = "file_vectors_model_id_backfill"
 # Rows filled per write transaction: ~2 MB of WAL at ~8 KB of vector blob per row.
 _MODEL_ID_BACKFILL_CHUNK_ROWS = 256
-# Seconds the backfill leaves the write lock free between chunks: longer than the 100 ms that
+# store_meta key holding the (path, layout_space_id) of the last file_vectors row whose
+# unit_count is filled, JSON null before the first, until every row is.
+_UNIT_COUNT_BACKFILL_KEY = "file_vectors_unit_count_backfill"
+# file_vectors rows counted per write transaction, each rewritten when it has several units.
+_UNIT_COUNT_BACKFILL_CHUNK_ROWS = 256
+# store_meta key set to '1' once video file vectors pool their visual units alone.
+_VIDEO_REPOOL_DONE_KEY = "video_visual_file_vectors_v1"
+# store_meta key holding the video re-pool's cursor, as for unit_count, until the done key is set.
+_VIDEO_REPOOL_KEY = "video_visual_file_vectors_repool"
+# Video rows re-pooled per write transaction; each reads its visual unit blobs.
+_VIDEO_REPOOL_CHUNK_ROWS = 32
+# Seconds a backfill leaves the write lock free between chunks: longer than the 100 ms that
 # SQLite's busy handler sleeps between tries, so a writer waiting on the lock gets it.
-_MODEL_ID_BACKFILL_PAUSE_S = 0.1
+_BACKFILL_PAUSE_S = 0.1
 
 IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".avif"}
@@ -348,7 +359,7 @@ class MediaIndexStore:
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._last_write_ts = 0.0
         self._init_schema()
-        self._finish_model_id_backfill()
+        self._finish_backfills()
         row = self._conn.execute("SELECT MAX(updated_at) AS max_ts FROM file_vectors").fetchone()
         if row is not None and row["max_ts"] is not None:
             self._last_write_ts = float(row["max_ts"])
@@ -435,10 +446,9 @@ class MediaIndexStore:
         """Create and migrate the schema in one transaction that holds the write lock.
 
         Other openers wait on it for at most ``busy_timeout``, so a migration here must not
-        rewrite ``file_vectors`` or ``unit_vectors`` rows in proportion to the table: each
-        carries a vector blob. A per-row fill belongs after init, in short transactions, as the
-        model id backfill does (see :meth:`_finish_model_id_backfill`). The ``unit_count``
-        and video re-pooling backfills predate this rule.
+        read or rewrite ``file_vectors`` or ``unit_vectors`` rows in proportion to the table:
+        each carries a vector blob. A per-row fill belongs after init, in short transactions
+        (see :meth:`_finish_backfills`).
         """
         prev_isolation = self._conn.isolation_level
         self._conn.isolation_level = None
@@ -757,16 +767,15 @@ class MediaIndexStore:
             )
 
         if "unit_count" not in cols:
-            # Unit rows are shared across layouts. Snapshot their counts before re-extraction.
+            # Counting scans unit_vectors and rewrites each row with several units: it runs
+            # after init, in short transactions (see _fill_unit_count_chunk).
             self._conn.execute(
                 "ALTER TABLE file_vectors ADD COLUMN unit_count INTEGER NOT NULL DEFAULT 1"
             )
-            self._conn.execute("""
-                UPDATE file_vectors AS v SET unit_count=c.n
-                FROM (SELECT path,layout_space_id,COUNT(*) AS n FROM unit_vectors
-                      GROUP BY path,layout_space_id HAVING COUNT(*)>1) AS c
-                WHERE c.path=v.path AND c.layout_space_id=v.layout_space_id
-            """)
+            self._conn.execute(
+                "INSERT INTO store_meta(key, value) VALUES (?, 'null')",
+                (_UNIT_COUNT_BACKFILL_KEY,),
+            )
 
     def _migrate_file_vectors_model_id(self) -> None:
         """Add ``file_vectors.model_id``, filled in for each space its unit records name.
@@ -781,7 +790,7 @@ class MediaIndexStore:
         init write lock for the whole table (85 MB of WAL for the 9,655 rows of a 313 MB
         index). Init fills one row per space, which is all :meth:`layout_space_model_id` reads
         (rows without a model are left out), and records the rest for
-        :meth:`_finish_model_id_backfill` to fill in short transactions after init commits.
+        :meth:`_fill_model_id_chunk` to fill in short transactions after init commits.
         """
         cols = {
             str(row["name"])
@@ -818,18 +827,54 @@ class MediaIndexStore:
                 (_MODEL_ID_BACKFILL_KEY, json.dumps(pending, sort_keys=True)),
             )
 
-    def _finish_model_id_backfill(self) -> None:
-        """Fill the rows :meth:`_migrate_file_vectors_model_id` left, one chunk per transaction.
+    def _finish_backfills(self) -> None:
+        """Run the fills init left, one chunk per write transaction, before the store is used.
 
-        The spaces still to fill live in ``store_meta``, so a store closed part way resumes on
-        its next open, and stores opened together share the work without filling a row twice.
+        Each fill keeps its progress in ``store_meta``, so a store closed part way resumes on
+        its next open, and stores opened together share the work without repeating a row.
+        Every opener drains them before its constructor returns, so nothing reads or writes a
+        half-filled index. The unit_count fill depends on this: units are shared across
+        spaces, so a re-index that ran before a row's units were counted would replace the
+        units the count is taken from.
         """
+        fills: dict[str, Callable[[], bool]] = {
+            _MODEL_ID_BACKFILL_KEY: self._fill_model_id_chunk,
+            _UNIT_COUNT_BACKFILL_KEY: self._fill_unit_count_chunk,
+            _VIDEO_REPOOL_KEY: self._repool_video_chunk,
+        }
         # Most opens find nothing to fill: check without taking the write lock.
-        if self._conn.execute(
-            "SELECT 1 FROM store_meta WHERE key = ?", (_MODEL_ID_BACKFILL_KEY,)
-        ).fetchone():
-            while self._fill_model_id_chunk():
-                time.sleep(_MODEL_ID_BACKFILL_PAUSE_S)
+        pending = {
+            str(row["key"])
+            for row in self._conn.execute(
+                f"SELECT key FROM store_meta WHERE key IN ({', '.join('?' * len(fills))})",
+                tuple(fills),
+            )
+        }
+        for key, fill_chunk in fills.items():
+            if key in pending:
+                while fill_chunk():
+                    time.sleep(_BACKFILL_PAUSE_S)
+
+    def _file_vector_cursor(self, key: str) -> tuple[str, list[str]] | None:
+        """Read a cursor fill's ``store_meta`` entry: ``None`` once the fill is done, else a
+        condition on ``v`` that keeps the rows after its last key, with its parameters."""
+        row = self._conn.execute("SELECT value FROM store_meta WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return None
+        after: list[str] | None = json.loads(str(row["value"]))
+        if after is None:
+            return "1", []
+        return "(v.path, v.layout_space_id) > (?, ?)", after
+
+    def _advance_file_vector_cursor(self, key: str, last: sqlite3.Row | None) -> None:
+        """Store the last ``file_vectors`` row a cursor fill reached; ``None`` ends the fill."""
+        if last is None:
+            self._conn.execute("DELETE FROM store_meta WHERE key = ?", (key,))
+        else:
+            self._conn.execute(
+                "UPDATE store_meta SET value = ? WHERE key = ?",
+                (json.dumps([last["path"], last["layout_space_id"]]), key),
+            )
 
     def _fill_model_id_chunk(self) -> bool:
         """Fill up to ``_MODEL_ID_BACKFILL_CHUNK_ROWS`` rows of one pending space.
@@ -866,6 +911,43 @@ class MediaIndexStore:
                         "DELETE FROM store_meta WHERE key = ?", (_MODEL_ID_BACKFILL_KEY,)
                     )
             return bool(pending)
+
+    def _fill_unit_count_chunk(self) -> bool:
+        """Count the units of the next ``_UNIT_COUNT_BACKFILL_CHUNK_ROWS`` file vectors.
+
+        Returns whether rows may remain. Keys come from the primary key index, without reading
+        blobs. Rows with one unit or none keep the column's default of 1, as
+        ``upsert_indexed_file`` stores them; ``updated_at`` stays, so clients refetch nothing.
+        """
+        with self._write_transaction():
+            cursor = self._file_vector_cursor(_UNIT_COUNT_BACKFILL_KEY)
+            if cursor is None:
+                return False
+            after, params = cursor
+            keys = self._conn.execute(
+                f"""
+                SELECT v.path, v.layout_space_id FROM file_vectors AS v WHERE {after}
+                ORDER BY v.path, v.layout_space_id LIMIT ?
+                """,
+                (*params, _UNIT_COUNT_BACKFILL_CHUNK_ROWS),
+            ).fetchall()
+            for key in keys:
+                path, space = key["path"], key["layout_space_id"]
+                n = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM unit_vectors WHERE path = ? AND layout_space_id = ?",
+                        (path, space),
+                    ).fetchone()[0]
+                )
+                if n > 1:
+                    self._conn.execute(
+                        "UPDATE file_vectors SET unit_count = ? "
+                        "WHERE path = ? AND layout_space_id = ?",
+                        (n, path, space),
+                    )
+            more = len(keys) == _UNIT_COUNT_BACKFILL_CHUNK_ROWS
+            self._advance_file_vector_cursor(_UNIT_COUNT_BACKFILL_KEY, keys[-1] if more else None)
+            return more
 
     def _migrate_units_provenance_columns(self) -> None:
         """Add extraction_key provenance column on legacy units tables."""
@@ -907,77 +989,124 @@ class MediaIndexStore:
         return pooled.astype("<f4", copy=False).tobytes()
 
     def _migrate_video_visual_file_vectors(self) -> None:
-        """Re-pool legacy video file vectors from visual ``#vseg=`` units alone.
+        """Record, once, that video file vectors must be re-pooled from their visual units.
 
-        Earlier versions pooled ``#vaudio=`` text-description units into video
-        file-level vectors alongside visual ``#vseg=`` units. Re-pooling from
-        stored visual unit vectors upgrades existing databases without
-        re-decoding videos or re-running ASR/captioning, and bumps
-        ``updated_at`` and ``vector_generation`` so incremental clients and
-        cached manifolds refresh cleanly.
+        Earlier versions pooled ``#vaudio=`` text-description units into video file-level
+        vectors alongside visual ``#vseg=`` units. Re-pooling reads each video's unit vectors
+        and rewrites its file vector, so it runs after init, in short transactions (see
+        :meth:`_repool_video_chunk`), and marks itself done only when finished. A new index
+        has nothing to re-pool.
         """
         done = self._conn.execute(
-            "SELECT value FROM store_meta WHERE key = 'video_visual_file_vectors_v1'"
+            "SELECT value FROM store_meta WHERE key = ?", (_VIDEO_REPOOL_DONE_KEY,)
         ).fetchone()
         if done is not None and str(done["value"]) == "1":
             return
-
-        updated_any = False
-        now = self._monotonic_write_time()
-
-        # 1) Main file_vectors table.
-        candidates = self._conn.execute(
-            """
-            SELECT v.path, v.layout_space_id, v.dim
-            FROM file_vectors v
-            JOIN files f ON f.path = v.path
-            WHERE f.kind = 'video' AND v.decode_fallback = 0
-              AND EXISTS (
-                  SELECT 1 FROM unit_vectors uv
-                  WHERE uv.path = v.path
-                    AND uv.layout_space_id = v.layout_space_id
-                    AND SUBSTR(uv.unit_id, LENGTH(v.path) + 1) LIKE '#vseg=%'
-                    AND uv.vector_blob IS NOT NULL
-              )
-              AND EXISTS (
-                  SELECT 1 FROM unit_vectors uv
-                  WHERE uv.path = v.path
-                    AND uv.layout_space_id = v.layout_space_id
-                    AND SUBSTR(uv.unit_id, LENGTH(v.path) + 1) LIKE '#vaudio=%'
-              )
-            """
-        ).fetchall()
-        for row in candidates:
-            path = str(row["path"])
-            space_id = str(row["layout_space_id"])
-            dim = int(row["dim"])
-            vseg_rows = self._conn.execute(
-                """
-                SELECT uv.vector_blob
-                FROM unit_vectors uv
-                LEFT JOIN units u ON u.unit_id = uv.unit_id
-                WHERE uv.path = ? AND uv.layout_space_id = ?
-                  AND SUBSTR(uv.unit_id, LENGTH(?) + 1) LIKE '#vseg=%'
-                  AND uv.vector_blob IS NOT NULL
-                ORDER BY COALESCE(u.unit_index, 0), uv.unit_id
-                """,
-                (path, space_id, path),
-            ).fetchall()
-            pooled_blob = self._pool_unit_blobs(
-                [bytes(r["vector_blob"]) for r in vseg_rows], space_id, dim
+        if any(
+            self._conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+            for table in ("file_vectors", "v2_variant_vectors", "ephemeral_vectors")
+        ):
+            self._conn.execute(
+                "INSERT OR IGNORE INTO store_meta(key, value) VALUES (?, 'null')",
+                (_VIDEO_REPOOL_KEY,),
             )
-            if pooled_blob is not None:
-                self._conn.execute(
-                    """
-                    UPDATE file_vectors
-                    SET vector_blob = ?, updated_at = ?
-                    WHERE path = ? AND layout_space_id = ?
-                    """,
-                    (pooled_blob, now, path, space_id),
-                )
-                updated_any = True
+        else:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, '1')",
+                (_VIDEO_REPOOL_DONE_KEY,),
+            )
 
-        # 2) Protocol v2 variant cache table.
+    def _repool_video_chunk(self) -> bool:
+        """Re-pool the next ``_VIDEO_REPOOL_CHUNK_ROWS`` video file vectors from visual units.
+
+        Re-pooling from stored visual unit vectors upgrades an index without re-decoding videos
+        or re-running ASR/captioning. Re-pooled rows take the chunk's ``updated_at`` and bump
+        ``vector_generation``, so incremental clients and cached manifolds refresh. The last
+        chunk also re-pools the protocol v2 variant cache, evicts ephemeral video vectors, and
+        marks the re-pool done. Returns whether rows may remain.
+        """
+        with self._write_transaction() as now:
+            cursor = self._file_vector_cursor(_VIDEO_REPOOL_KEY)
+            if cursor is None:
+                return False
+            after, params = cursor
+            candidates = self._conn.execute(
+                f"""
+                SELECT v.path, v.layout_space_id, v.dim
+                FROM file_vectors v
+                JOIN files f ON f.path = v.path
+                WHERE f.kind = 'video' AND v.decode_fallback = 0 AND {after}
+                  AND EXISTS (
+                      SELECT 1 FROM unit_vectors uv
+                      WHERE uv.path = v.path
+                        AND uv.layout_space_id = v.layout_space_id
+                        AND SUBSTR(uv.unit_id, LENGTH(v.path) + 1) LIKE '#vseg=%'
+                        AND uv.vector_blob IS NOT NULL
+                  )
+                  AND EXISTS (
+                      SELECT 1 FROM unit_vectors uv
+                      WHERE uv.path = v.path
+                        AND uv.layout_space_id = v.layout_space_id
+                        AND SUBSTR(uv.unit_id, LENGTH(v.path) + 1) LIKE '#vaudio=%'
+                  )
+                ORDER BY v.path, v.layout_space_id LIMIT ?
+                """,
+                (*params, _VIDEO_REPOOL_CHUNK_ROWS),
+            ).fetchall()
+            changed = False
+            for row in candidates:
+                path = str(row["path"])
+                space_id = str(row["layout_space_id"])
+                vseg_rows = self._conn.execute(
+                    """
+                    SELECT uv.vector_blob
+                    FROM unit_vectors uv
+                    LEFT JOIN units u ON u.unit_id = uv.unit_id
+                    WHERE uv.path = ? AND uv.layout_space_id = ?
+                      AND SUBSTR(uv.unit_id, LENGTH(?) + 1) LIKE '#vseg=%'
+                      AND uv.vector_blob IS NOT NULL
+                    ORDER BY COALESCE(u.unit_index, 0), uv.unit_id
+                    """,
+                    (path, space_id, path),
+                ).fetchall()
+                pooled_blob = self._pool_unit_blobs(
+                    [bytes(r["vector_blob"]) for r in vseg_rows], space_id, int(row["dim"])
+                )
+                if pooled_blob is not None:
+                    self._conn.execute(
+                        """
+                        UPDATE file_vectors
+                        SET vector_blob = ?, updated_at = ?
+                        WHERE path = ? AND layout_space_id = ?
+                        """,
+                        (pooled_blob, now, path, space_id),
+                    )
+                    changed = True
+            more = len(candidates) == _VIDEO_REPOOL_CHUNK_ROWS
+            self._advance_file_vector_cursor(_VIDEO_REPOOL_KEY, candidates[-1] if more else None)
+            if not more:
+                changed |= self._repool_video_variants_in_tx(now)
+                # Ephemeral video cache rows have no stored unit vectors to re-pool, so evict
+                # them and let on-demand embed_paths recompute clean visual vectors.
+                evicted = self._conn.execute(
+                    "DELETE FROM ephemeral_vectors WHERE layout_space_id LIKE '%|mod=video|ext=%'"
+                ).rowcount
+                changed |= evicted > 0
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO store_meta(key, value) VALUES (?, '1')",
+                    (_VIDEO_REPOOL_DONE_KEY,),
+                )
+            if changed:
+                self._bump_vector_generation_in_tx()
+            return more
+
+    def _repool_video_variants_in_tx(self, now: float) -> bool:
+        """Re-pool the protocol v2 variant cache's video vectors from their visual units.
+
+        Returns whether any changed. Runs in one transaction: the variant cache is bounded by
+        the files clients asked for, not by the index.
+        """
+        changed = False
         variant_candidates = self._conn.execute(
             """
             SELECT DISTINCT vv.file_sha256, vv.layout_space_id, vv.extraction_key, vv.dim
@@ -1026,24 +1155,8 @@ class MediaIndexStore:
                         """,
                         (pooled_blob, now, sha, space_id, ext_key),
                     )
-                    updated_any = True
-
-        # 3) Ephemeral video cache rows have no stored unit vectors to re-pool,
-        # so evict them and let on-demand embed_paths recompute clean visual vectors.
-        deleted_ephemeral = self._conn.execute(
-            "DELETE FROM ephemeral_vectors WHERE layout_space_id LIKE '%|mod=video|ext=%'"
-        ).rowcount
-        if deleted_ephemeral and deleted_ephemeral > 0:
-            updated_any = True
-
-        if updated_any:
-            self._bump_vector_generation_in_tx()
-        self._conn.execute(
-            """
-            INSERT OR REPLACE INTO store_meta(key, value)
-            VALUES ('video_visual_file_vectors_v1', '1')
-            """
-        )
+                    changed = True
+        return changed
 
     def _migrate_retry_image_decode_failures(self) -> None:
         """Forget, once, image failures that the ``media_index.imaging`` decode policy can fix.
