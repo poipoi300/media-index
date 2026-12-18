@@ -472,6 +472,8 @@ class MediaIndexStore:
                         decode_fallback INTEGER NOT NULL DEFAULT 0,
                         unit_count INTEGER NOT NULL DEFAULT 1,
                         alpha_unchecked INTEGER NOT NULL DEFAULT 0,
+                        -- NULL, not '', when unknown: the model index then holds known ids only.
+                        model_id TEXT,
                         PRIMARY KEY (path, layout_space_id),
                         FOREIGN KEY (path) REFERENCES files(path) ON DELETE CASCADE
                     )
@@ -651,6 +653,7 @@ class MediaIndexStore:
                 self._migrate_files_casefold_columns()
                 self._migrate_pipeline_sig_columns()
                 self._migrate_file_vectors_provenance_columns()
+                self._migrate_file_vectors_model_id()
                 self._migrate_units_provenance_columns()
                 self._migrate_ephemeral_unit_count_column()
                 self._migrate_video_visual_file_vectors()
@@ -671,6 +674,7 @@ class MediaIndexStore:
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_vectors_updated ON file_vectors(updated_at)"
                 )
+                # idx_vectors_space_model comes with its column, in _migrate_file_vectors_model_id.
                 self._conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_vectors_alpha_unchecked "
                     "ON file_vectors(layout_space_id, path) WHERE alpha_unchecked = 1"
@@ -751,6 +755,44 @@ class MediaIndexStore:
                       GROUP BY path,layout_space_id HAVING COUNT(*)>1) AS c
                 WHERE c.path=v.path AND c.layout_space_id=v.layout_space_id
             """)
+
+    def _migrate_file_vectors_model_id(self) -> None:
+        """Add ``file_vectors.model_id``, filled in for each space its unit records name.
+
+        A space is keyed by its model (``"{model_id}:..."``), so when a space's unit records
+        agree on one model and the space id starts with it, every row of the space takes it.
+        The rest stay NULL, unknown: a space persisted through ``embed_images`` alone, one
+        whose records disagree, or one whose records name a model the space id does not start
+        with, as a hybrid wrote into its layout backend's space before it had one of its own.
+        Concurrent opens wait on this transaction, so the backfill is one UPDATE per space; it
+        rewrites each filled row once (0.5 s for the 9,655 rows of a 313 MB index).
+        """
+        cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(file_vectors)").fetchall()
+        }
+        added = "model_id" not in cols
+        if added:
+            self._conn.execute("ALTER TABLE file_vectors ADD COLUMN model_id TEXT")
+        # Index before filling: a filled row stores its model_id after the vector blob, so
+        # indexing afterwards reads every row's blob (seconds per 10k rows, not milliseconds).
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_vectors_space_model "
+            "ON file_vectors(layout_space_id, model_id)"
+        )
+        if not added:
+            return
+        spaces = self._conn.execute("""
+            SELECT layout_space_id, MIN(model_id) AS model_id FROM unit_vectors
+            WHERE model_id!='' GROUP BY layout_space_id HAVING COUNT(DISTINCT model_id)=1
+        """).fetchall()
+        for row in spaces:
+            space, model_id = str(row["layout_space_id"]), str(row["model_id"])
+            if space.startswith(f"{model_id}:"):
+                self._conn.execute(
+                    "UPDATE file_vectors SET model_id=? WHERE layout_space_id=?",
+                    (model_id, space),
+                )
 
     def _migrate_units_provenance_columns(self) -> None:
         """Add extraction_key provenance column on legacy units tables."""
@@ -1406,9 +1448,9 @@ class MediaIndexStore:
             INSERT INTO file_vectors (
                 path, layout_space_id, source_size, source_mtime_ns,
                 source_sha256, dim, vector_blob, updated_at, pipeline_sig,
-                extraction_key, decode_fallback, unit_count, alpha_unchecked
+                extraction_key, decode_fallback, unit_count, alpha_unchecked, model_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
             ON CONFLICT(path, layout_space_id) DO UPDATE SET
                 source_size = excluded.source_size,
                 source_mtime_ns = excluded.source_mtime_ns,
@@ -1420,6 +1462,7 @@ class MediaIndexStore:
                 extraction_key = excluded.extraction_key,
                 decode_fallback = excluded.decode_fallback,
                 unit_count = excluded.unit_count,
+                model_id = excluded.model_id,
                 alpha_unchecked = CASE WHEN ? THEN 0 ELSE file_vectors.alpha_unchecked END
             """,
             (
@@ -1435,6 +1478,7 @@ class MediaIndexStore:
                 rec.extraction_key,
                 int(rec.decode_fallback),
                 max(1, len(rec.units)),
+                rec.model_id or None,
                 int(clear_alpha),
             ),
         )
@@ -1758,16 +1802,18 @@ class MediaIndexStore:
         return [(str(r[0]), int(r[1]), int(r[2])) for r in rows]
 
     def layout_space_model_id(self, layout_space_id: str) -> str | None:
-        """Return the model id stored with a space's unit vectors, or None without a record.
+        """Return the model id stored with a space's file vectors, or None without one.
 
-        Every unit row of one space comes from the model that keys the space, so one row
-        decides.
+        A space is keyed by its model, so its rows name one model; rows that record none are
+        left out. None when no row names one, or when they disagree. Each bound is one seek in
+        the space's model index.
         """
         row = self._conn.execute(
-            "SELECT model_id FROM unit_vectors WHERE layout_space_id=? AND model_id!='' LIMIT 1",
-            (layout_space_id,),
+            "SELECT (SELECT MIN(model_id) FROM file_vectors WHERE layout_space_id=:s), "
+            "(SELECT MAX(model_id) FROM file_vectors WHERE layout_space_id=:s)",
+            {"s": layout_space_id},
         ).fetchone()
-        return None if row is None else str(row[0])
+        return str(row[0]) if row[0] is not None and row[0] == row[1] else None
 
     def get_vectors_for_space(
         self,

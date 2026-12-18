@@ -22,9 +22,10 @@ Every vector-producing or text-scoring response includes:
   Treat it as an opaque key: a hybrid backend's representation (`hybrid:{retrieval}+{layout}`)
   holds a colon of its own, so splitting the id on `:` does not recover its parts.
 - `model_id` (string or `null`): embedding model identifier. For a stored space other than
-  the active one, it is the model that indexed that space, or `null` when the index holds no
-  record of it; a weighted mix of spaces (`space_weights`) has no single model and reports
-  `null`.
+  the active one, it is the model its files record, or `null` when none records one (files
+  stored by older versions whose unit records do not identify the space's model) or they
+  record different models; a weighted mix of spaces (`space_weights`) has no single model and
+  reports `null`.
 - `dim`: integer vector dimension
 
 `embed_images` and `vectors` are guaranteed to return vectors in the exact same

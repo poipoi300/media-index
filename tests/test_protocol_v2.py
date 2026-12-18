@@ -3407,6 +3407,107 @@ async def test_embedding_selected_space_carries_its_model_id(tmp_path: Path) -> 
         sock_dir.cleanup()
 
 
+async def test_space_persisted_without_unit_records_reports_its_model_id(tmp_path: Path) -> None:
+    old = StubImageBackend(dim=16, model_id=_FOREIGN_MODEL_ID, simulate_gpu=False)
+    store, indexer, _, sock_dir, _ = _make_server(tmp_path, old)
+    later_dir: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        image = tmp_path / "catalog" / "a.png"
+        _write_png(image, (40, 80, 120))
+        await indexer.embed_images([str(image)], persist=True)
+        space = old.layout_space_id("mean")
+        assert not store.load_unit_vectors(layout_space_id=space)
+        new = StubImageBackend(dim=16, model_id="new", simulate_gpu=False)
+        _, later, _, later_dir, _ = _make_server(tmp_path / "later", new, store=store)
+        assert later.vectors(layout_space_id=space)["model_id"] == old.model_id
+    finally:
+        store.close()
+        sock_dir.cleanup()
+        if later_dir is not None:
+            later_dir.cleanup()
+
+
+def test_file_vectors_model_id_migration_backfills_spaces_their_unit_records_name(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    store = MediaIndexStore(db_path)
+    one, unknown, hybrid, split = (
+        "m:1:single_vector:v1:mean",
+        "m2:single_vector:v1:mean",
+        "s:single_vector:v1:mean",
+        "t:single_vector:v1:mean",
+    )
+
+    def put(name: str, space: str, model_id: str, *, units: bool) -> None:
+        path = str(tmp_path / name)
+        store.upsert_indexed_file(
+            path=path,
+            root_path=str(tmp_path),
+            size=1,
+            mtime_ns=1,
+            digest=f"sha-{name}",
+            kind="image",
+            width=4,
+            height=4,
+            layout_space_id=space,
+            vector=np.ones(4, dtype=np.float32),
+            units=[UnitRecord(unit_id=f"{path}#0", kind="image", unit_index=0)] if units else (),
+            model_id=model_id,
+        )
+
+    put("with_units.png", one, "m:1", units=True)
+    put("embed_only.png", one, "m:1", units=False)  # its space's unit records name the model
+    put("orphan.png", unknown, "m2", units=False)  # no unit records anywhere in its space
+    # Before hybrids had spaces of their own, one wrote into its layout backend's space.
+    put("hybrid.png", hybrid, "r+s", units=True)
+    put("t.png", split, "t", units=True)
+    put("rt.png", split, "r+t", units=True)  # the space's records disagree
+    store.close()
+    with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
+        # The schema before file_vectors held a model id.
+        conn.execute("DROP INDEX idx_vectors_space_model")
+        conn.execute("ALTER TABLE file_vectors DROP COLUMN model_id")
+        before = conn.execute("SELECT path, updated_at FROM file_vectors").fetchall()
+
+    def stored() -> dict[str, str | None]:
+        with contextlib.closing(sqlite3.connect(db_path)) as conn:
+            rows = conn.execute("SELECT path, model_id FROM file_vectors").fetchall()
+        return {Path(path).name: model_id for path, model_id in rows}
+
+    expected = {
+        "with_units.png": "m:1",
+        "embed_only.png": "m:1",
+        "orphan.png": None,
+        "hybrid.png": None,
+        "t.png": None,
+        "rt.png": None,
+    }
+    for _ in range(2):  # the second open finds the column and changes nothing
+        upgraded = MediaIndexStore(db_path)
+        try:
+            assert upgraded.layout_space_model_id(one) == "m:1"
+            assert upgraded.layout_space_model_id(unknown) is None
+            assert upgraded.layout_space_model_id(hybrid) is None
+            assert upgraded.layout_space_model_id(split) is None
+        finally:
+            upgraded.close()
+        assert stored() == expected
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        # Backfilling provenance leaves the vectors as they were, so clients refetch nothing.
+        assert conn.execute("SELECT path, updated_at FROM file_vectors").fetchall() == before
+    store = MediaIndexStore(db_path)
+    try:
+        put("rt.png", split, "t", units=False)
+        assert store.layout_space_model_id(split) == "t"  # rows that record none are left out
+        put("t.png", split, "u", units=False)
+        assert store.layout_space_model_id(split) is None  # its rows name different models
+    finally:
+        store.close()
+
+
 async def test_query_and_document_prompts(tmp_path: Path) -> None:
     prompts: list[str | None] = []
 
