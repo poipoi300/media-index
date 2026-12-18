@@ -315,60 +315,104 @@ def _scan_data_ends_in_first_band(raw: bytes, img: ImageFile.ImageFile) -> bool:
 def _find_only_scan(raw: bytes) -> _Scan | None:
     """Locate a JPEG's first frame header and its scan, when it has a single one.
 
-    Walks the markers from the start-of-image as libjpeg reads them, skipping segments by their
-    length and each scan's entropy-coded data as ``_scan_data_extent`` delimits it. The walk
-    ends where libjpeg's decode does: at the first end-of-image marker, or at a marker after the
-    scan's data that cannot follow a scan, such as a stray one inside the data. Data past it,
-    such as an MPO's further pictures, is never read. None when no frame header and scan come
-    before that end, or when a second scan does.
+    Reads the markers as ``_markers`` walks them. None when no frame header and scan come before
+    a marker that ends libjpeg's decode, or when a second scan does.
     """
     frame: int | None = None
     scan: _Scan | None = None
-    restart_interval = 0
-    pos = 2
-    while (pos := raw.find(b"\xff", pos)) >= 0 and pos + 1 < len(raw):
-        marker = raw[pos + 1]
-        if marker == 0xD9:
+    for marker in _markers(raw):
+        if marker.ends_decode:
             return scan
-        if marker == 0xFF:
-            pos += 1
-            continue
-        if marker in _RESTART_MARKERS or marker in (0x00, 0x01):
-            pos += 2
-            continue
-        if scan is not None and marker not in _MARKERS_AFTER_SCAN:
-            return scan
-        if marker in _FRAME_MARKERS and frame is None:
-            frame = pos
-        if marker == 0xDD:
-            restart_interval = int.from_bytes(raw[pos + 4 : pos + 6], "big")
-        pos += 2 + int.from_bytes(raw[pos + 2 : pos + 4], "big")
-        if marker == 0xDA:
+        if marker.code in _FRAME_MARKERS and frame is None:
+            frame = marker.start
+        if marker.code == 0xDA and marker.data is not None:
             if scan is not None:
                 return None
-            data_start = pos
-            extent = _scan_data_extent(raw, data_start, resyncs=restart_interval > 0)
-            if extent is None:
-                return None
-            pos, first_interval_end, next_restart = extent
             if frame is not None:
+                data = marker.data
                 scan = _Scan(
-                    frame,
-                    data_start,
-                    pos,
-                    first_interval_end if restart_interval else None,
-                    next_restart,
+                    frame, marker.end, data.end, data.first_interval_end, data.next_restart
                 )
     return None
 
 
-def _scan_data_extent(raw: bytes, start: int, *, resyncs: bool) -> tuple[int, int, int] | None:
+class _ScanData(NamedTuple):
+    """Where a scan's entropy-coded data ends, and what it expects next."""
+
+    #: Offset of the marker that ends the data.
+    end: int
+    #: Offset where the data of the scan's first restart interval ends, if it has intervals.
+    first_interval_end: int | None
+    #: Number of the restart marker the data expects next, 0 to 7.
+    next_restart: int
+
+
+class _Marker(NamedTuple):
+    """A marker in a JPEG as libjpeg reads it, with its segment and, for a scan, its data."""
+
+    #: The marker's code, the byte after its ``FF``.
+    code: int
+    #: Offset of the marker's ``FF``.
+    start: int
+    #: Offset past the marker's segment, or past the marker when it ends libjpeg's decode
+    #: without one. It lies past the end of the bytes when they stop inside the segment.
+    end: int
+    #: Whether the bytes stop inside the marker's segment.
+    cut: bool = False
+    #: Whether libjpeg's decode ends at this marker.
+    ends_decode: bool = False
+    #: For a scan, its entropy-coded data, when a marker ends it.
+    data: _ScanData | None = None
+
+
+def _markers(raw: bytes) -> Iterator[_Marker]:
+    """The markers of a JPEG from its start-of-image on, as libjpeg reads them.
+
+    Skips segments by their length and each scan's entropy-coded data as ``_scan_data_extent``
+    delimits it. The walk ends where libjpeg's decode does, with a marker that ``ends_decode``:
+    the first end-of-image marker, or a marker after a scan's data that cannot follow a scan,
+    such as a stray one inside the data. Data past it, such as an MPO's further pictures, is
+    never read. The walk ends too after a segment the bytes stop inside, or a scan whose data
+    no marker ends.
+    """
+    scanned = False
+    restart_interval = 0
+    pos = 2
+    while (pos := raw.find(b"\xff", pos)) >= 0 and pos + 1 < len(raw):
+        code = raw[pos + 1]
+        if code == 0xFF:
+            pos += 1
+            continue
+        if code in _RESTART_MARKERS or code in (0x00, 0x01):
+            pos += 2
+            continue
+        if code == 0xD9 or (scanned and code not in _MARKERS_AFTER_SCAN):
+            yield _Marker(code, pos, pos + 2, ends_decode=True)
+            return
+        end = pos + 2 + int.from_bytes(raw[pos + 2 : pos + 4], "big")
+        if pos + 4 > len(raw) or end > len(raw):
+            yield _Marker(code, pos, max(end, pos + 4), cut=True)
+            return
+        if code == 0xDD:
+            restart_interval = int.from_bytes(raw[pos + 4 : pos + 6], "big")
+        if code != 0xDA:
+            yield _Marker(code, pos, end)
+            pos = end
+            continue
+        data = _scan_data_extent(raw, end, resyncs=restart_interval > 0)
+        yield _Marker(code, pos, end, data=data)
+        if data is None:
+            return
+        scanned = True
+        pos = data.end
+
+
+def _scan_data_extent(raw: bytes, start: int, *, resyncs: bool) -> _ScanData | None:
     """Where a scan's entropy-coded data starting at ``start`` ends, and its restart markers.
 
-    Returns the offset of the first marker that is neither a stuffed ``FF 00`` byte nor a
-    restart marker, the offset where the data's first restart interval ends (its first restart
-    marker, or the end of the data), and the number of the restart marker expected next. When
-    the scan ``resyncs``, having restart intervals, a marker below ``_FIRST_RESYNC_STOP`` is
+    The data ends at the first marker that is neither a stuffed ``FF 00`` byte nor a restart
+    marker. When the scan ``resyncs``, having restart intervals, its first interval ends at its
+    first restart marker, or the end of the data, and a marker below ``_FIRST_RESYNC_STOP`` is
     read as data too, as libjpeg resumes after it. None when no marker ends the data.
     """
     first_restart: int | None = None
@@ -385,6 +429,6 @@ def _scan_data_extent(raw: bytes, start: int, *, resyncs: bool) -> tuple[int, in
             next_restart = (marker - _RESTART_MARKERS[0] + 1) % len(_RESTART_MARKERS)
         elif marker != 0x00 and not (resyncs and marker < _FIRST_RESYNC_STOP):
             first_interval_end = pos if first_restart is None else first_restart
-            return pos, first_interval_end, next_restart
+            return _ScanData(pos, first_interval_end if resyncs else None, next_restart)
         pos += 2
     return None
