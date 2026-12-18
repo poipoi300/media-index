@@ -97,6 +97,14 @@ def _with_frame_size(raw: bytes, size: tuple[int, int], *, sof: bytes = b"\xff\x
     return raw[: at + 5] + height.to_bytes(2, "big") + width.to_bytes(2, "big") + raw[at + 9 :]
 
 
+def _with_sampling_factors(raw: bytes, factors: int) -> bytes:
+    """Baseline JPEG bytes whose frame header gives every component the byte ``factors``."""
+    at = raw.index(b"\xff\xc0")
+    header = bytearray(raw[at : at + 10 + 3 * raw[at + 9]])
+    header[11::3] = bytes([factors]) * raw[at + 9]
+    return raw[:at] + bytes(header) + raw[at + len(header) :]
+
+
 def _png_declaring(size: tuple[int, int]) -> bytes:
     """A small PNG whose IHDR declares ``size``, with its checksum updated."""
     buf = io.BytesIO()
@@ -604,6 +612,8 @@ def test_jpegs_over_the_decode_limit_decode_at_half_scale(
         pytest.param(_jpeg_declaring((20_000, 23_000), subsampling=0), id="coefficients"),
         # Within the coefficient budget, but 13377x13378 at half scale is over the pixel limit.
         pytest.param(_jpeg_declaring((26_753, 26_755), gray=True), id="half_scale"),
+        # A frame header zeroed past its size, as by a stretch of zeros inside the file.
+        pytest.param(_with_sampling_factors(_jpeg_declaring(_HUGE_SIZE), 0), id="no_sampling"),
     ],
 )
 def test_jpegs_over_what_a_half_scale_decode_may_use_are_refused(raw: bytes) -> None:

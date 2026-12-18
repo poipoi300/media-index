@@ -163,8 +163,11 @@ def _fits_at_half_scale(img: JpegImagePlugin.JpegImageFile) -> bool:
     """Whether a JPEG decodes at half scale within the limits of a full-scale decode.
 
     Progressive and multi-scan JPEGs make libjpeg buffer every coefficient at the stored size,
-    whatever the draft scale, so that buffer is bounded as well as the decoded pixels.
+    whatever the draft scale, so that buffer is bounded as well as the decoded pixels. A frame
+    with a sampling factor outside 1 to 4, which libjpeg refuses to decode, never fits.
     """
+    if any(not (1 <= f <= 4) for _, h, v, _ in img.layer for f in (h, v)):
+        return False
     width, height = img.size
     h_max = max(h for _, h, _, _ in img.layer)
     v_max = max(v for _, _, v, _ in img.layer)
