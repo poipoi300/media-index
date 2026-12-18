@@ -3340,33 +3340,68 @@ async def test_catalog_layout_socket(tmp_path: Path) -> None:
         sock_dir.cleanup()
 
 
+_FOREIGN_MODEL_ID = "registry:5000/org/model"
+_FOREIGN_SPACE = f"{_FOREIGN_MODEL_ID}:single_vector:v1:mean"
+
+
+def _store_foreign_space_image(store: MediaIndexStore, image: Path) -> None:
+    """Index ``image`` only in a stored space whose id is not its model id."""
+    _write_png(image, (40, 80, 120))
+    store.upsert_indexed_file(
+        path=str(image),
+        root_path=str(image.parent),
+        size=image.stat().st_size,
+        mtime_ns=image.stat().st_mtime_ns,
+        digest=hashlib.sha256(image.read_bytes()).hexdigest(),
+        kind="image",
+        width=16,
+        height=16,
+        layout_space_id=_FOREIGN_SPACE,
+        vector=np.array([1.0, 0.0, 0.0]),
+        units=[UnitRecord(unit_id="a#0", kind="image", unit_index=0)],
+        model_id=_FOREIGN_MODEL_ID,
+        representation="single_vector",
+    )
+
+
 def test_selected_space_reports_its_stored_model_id(tmp_path: Path) -> None:
     backend = StubImageBackend(dim=16, simulate_gpu=False)
     store, indexer, _, sock_dir, _ = _make_server(tmp_path, backend)
     try:
-        image = tmp_path / "catalog" / "a.png"
-        _write_png(image, (40, 80, 120))
-        model_id = "registry:5000/org/model"
-        space = f"{model_id}:single_vector:v1:mean"
-        store.upsert_indexed_file(
-            path=str(image),
-            root_path=str(image.parent),
-            size=image.stat().st_size,
-            mtime_ns=image.stat().st_mtime_ns,
-            digest=hashlib.sha256(image.read_bytes()).hexdigest(),
-            kind="image",
-            width=16,
-            height=16,
-            layout_space_id=space,
-            vector=np.array([1.0, 0.0, 0.0]),
-            units=[UnitRecord(unit_id="a#0", kind="image", unit_index=0)],
-            model_id=model_id,
-            representation="single_vector",
-        )
-        assert indexer.vectors(layout_space_id=space)["model_id"] == model_id
-        assert indexer.vectors(space_weights={space: 1.0})["model_id"] is None
+        _store_foreign_space_image(store, tmp_path / "catalog" / "a.png")
+        assert indexer.vectors(layout_space_id=_FOREIGN_SPACE)["model_id"] == _FOREIGN_MODEL_ID
+        assert indexer.vectors(space_weights={_FOREIGN_SPACE: 1.0})["model_id"] is None
         active = backend.layout_space_id("mean")
         assert indexer.vectors(layout_space_id=active)["model_id"] == backend.model_id
+    finally:
+        store.close()
+        sock_dir.cleanup()
+
+
+async def test_embedding_selected_space_carries_its_model_id(tmp_path: Path) -> None:
+    """The spec built for a selected space names its model, not the space id."""
+    backend = StubImageBackend(dim=16, simulate_gpu=False)
+    store, indexer, _, sock_dir, _ = _make_server(tmp_path, backend)
+    try:
+        image = tmp_path / "catalog" / "a.png"
+        _store_foreign_space_image(store, image)
+        checks = list(enumerate(indexer_mod._inspect_and_hash_paths([str(image)])))
+        specs = indexer.embedding_space_specs("mean")
+
+        async def model_ids(
+            layout_space_id: str | None = None, weights: dict[str, float] | None = None
+        ) -> set[str]:
+            _, errors, _, selected = await indexer._embed_selected(
+                checks, specs, "mean", "cpu", False, layout_space_id, weights
+            )
+            assert not errors
+            return {spec.model_id for spec in selected.values()}
+
+        assert await model_ids(_FOREIGN_SPACE) == {_FOREIGN_MODEL_ID}
+        # The active space has no stored record yet; its spec still names the backend model.
+        assert await model_ids(backend.layout_space_id("mean")) == {backend.model_id}
+        # A weighted mix has no single model.
+        assert await model_ids(weights={_FOREIGN_SPACE: 1.0}) == {""}
     finally:
         store.close()
         sock_dir.cleanup()

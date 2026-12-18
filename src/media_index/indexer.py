@@ -7062,7 +7062,14 @@ class MediaIndexer:
                 parts[s][key] = vector
                 counts[key] = max(counts.get(key, 0), count)
         vectors = mix_space_vectors(parts, weights)[1] if weights else parts[sid]
-        spec = EmbeddingSpaceSpec(space_id=sid, model_id=sid, dimension=dim)
+        # An active space names its backend's model even before anything is stored in it.
+        # A mix of spaces has no single model; '' is the store's "no model recorded".
+        if weights:
+            model_id = ""
+        else:
+            active_models = {spec.space_id: spec.model_id for spec in specs.values()}
+            model_id = active_models.get(sid) or self.store.layout_space_model_id(sid) or ""
+        spec = EmbeddingSpaceSpec(space_id=sid, model_id=model_id, dimension=dim)
         return (
             {int(i): _EncodedPathResult(v, counts[i]) for i, v in vectors.items()},
             errors,
