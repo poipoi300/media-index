@@ -1379,9 +1379,35 @@ On the 24 private photos of #65, throughput went from **1.85 to 2.26 images/s**,
 median speedup (`p = 0.00009`, labels permuted within blocks). The median run reached **90%**
 of its block's forward-only ceiling, up from 73%. Records matched the serial path byte for
 byte in all 31 runs. What remains is mostly the forward passes slowing beside the CPU
-threads through the GIL (`media-index#83`). Details, the load (76-168 on 32 cores) and the
-probes behind that limiter are in
+threads through the GIL; `media-index#83` below moves that work into processes. Details, the
+load (76-168 on 32 cores) and the probes behind that limiter are in
 [`results/omnievie_preprocess_overlap_v1.md`](results/omnievie_preprocess_overlap_v1.md).
+
+## `media-index#83` OmniEVIE-4B Decode, Preprocessing and Pooling in Worker Processes
+
+After #77 the forward passes still ran about 10% slower beside the decode, preprocessing and
+Ward pooling threads, which share Python's GIL with the thread driving the GPU. Now 4 worker
+processes do that work. Each one decodes a raw image staged in `/dev/shm` and preprocesses it
+alone, which equals the whole-batch processor byte for byte. Each also pools tokens with one
+torch thread. [`omnievie_preprocess_overlap.py`](omnievie_preprocess_overlap.py) runs the same
+ABBA design as #77, with #77's path at `ac57fd6` as `before`.
+
+### Result (2026-12-18)
+
+The final run went from **2.19 to 2.32 images/s** (`p = 0.072` alone). Across three runs,
+`after` beat `before` in 17 of 18 blocks. The time per call fell 6–9%, which is below the
+protocol's 10% bar for calling a side faster. The final run's median reached **92.8%** of its
+block's forward-only ceiling, against 86.9% before. Forward inflation fell from 1.11–1.13 to
+1.01–1.02, so the GIL no longer limits the forward passes. The about-95% bar is not met
+reliably: the three runs reached 93.6%, 95.4% (with foreign VRAM, so it does not count) and
+92.8%. What remains is GPU idle time on the first image, the workers' hand-offs and the last
+batch's pooling, 0.33–0.52 s per call, plus a residual forward slowdown of about 2%. Records
+matched the serial path in all 93 runs.
+
+The workers cost 3.6 GiB of RAM and 3.5–5.6 s on the first window after each model load. That
+startup pays for itself after about 100–220 images. The load, the limiter analysis and the
+options for the rest are in
+[`results/omnievie_preprocess_overlap_v2.md`](results/omnievie_preprocess_overlap_v2.md).
 
 ## Extending for `media-index#2` (Full 4-Modality Bakeoff)
 

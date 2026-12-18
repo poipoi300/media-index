@@ -1,30 +1,35 @@
-"""OmniEVIE-4B image indexing with preprocessing and decode beside the GPU (media-index#77).
+"""OmniEVIE-4B image indexing with preprocessing and decode beside the GPU (media-index#77,
+media-index#83).
 
 Protocol (``benchmark-checklist``), the #65 one with these sides on one loaded model:
 
-- ``before``: the backend module as it was at ``--before-ref`` (the #65 pipelined path,
-  ``pool_workers=N``), loaded from git under its own module name. Decode finishes before the
-  first forward, and preprocessing runs on the GPU thread under the model lock.
-- ``after``: this tree's backend, ``pool_workers=N``: each batch is preprocessed on its own
-  thread while the GPU runs the previous one, and a batch starts once its images are decoded.
+- ``before``: the backend module as it was at ``--before-ref``, ``pool_workers=N``, loaded from
+  git under its own module name. For v1 (#77) that was the #65 path: decode finished before the
+  first forward, and preprocessing ran on the GPU thread. For v2 (#83) it is #77's path:
+  decode, preprocessing and Ward pooling on threads of the GPU's process.
+- ``after``: this tree's backend, ``pool_workers=N``. For v2, ``N`` worker processes decode,
+  preprocess and pool each image, and one thread stacks the next batch's inputs.
 - ``reference``: the ``--before-ref`` module with ``pool_workers=0``, the serial path. Its first
   run is the byte reference every other run's records are compared with; its second bounds the
   forward pass's own run-to-run noise. ``serial`` is this tree's ``pool_workers=0``, run once.
 
 Each run times ``encode_image_bytes_with_records`` on raw bytes, the indexer's GPU consumer
 call, between ``torch.cuda.synchronize()`` calls; file reads happen before. Two warm-ups per
-timed side are discarded, then ``--runs`` per side in ABBA blocks. After each block a
-forward-only pass runs this tree's batches of the window one after another, with the inputs
-preprocessed beforehand and nothing else running: the GPU-bound ceiling at that block's load.
-The done bar of #77 is ``after`` within about 10% of that ceiling. A side is called faster
-when an exact permutation test of the side labels within each block rejects at 0.05 and the
-median gap is at least 10%.
+timed side are discarded (the first ``after`` call also starts its workers, timed apart),
+then ``--runs`` per side in ABBA blocks. A forward-only pass runs before the first block and
+after each one: this tree's batches of the window one after another, with the inputs
+preprocessed beforehand and nothing else running, the GPU-bound ceiling at that load. A run's
+ceiling is the mean of the two passes around its block. The done bar of #83 is ``after`` at a
+median 95% or more of its ceiling, ahead of ``before`` at p < 0.05, with every record equal
+to the reference. A side is called faster when an exact permutation test of the side labels
+within each block rejects at 0.05 and the median gap is at least 10%.
 
 Every run also sums the wall time spent inside the model's forward passes, so a shortfall
-splits into forward passes slowed by the CPU work beside them and GPU idle time.
+splits into forward passes slowed by the CPU work beside them and GPU idle time, and records
+the CPU time and memory (PSS) of this process and of the worker processes.
 
     python evals/omnievie_preprocess_overlap.py --image-dir /path/to/photos --count 24 --seed 65 \\
-        --out evals/results/omnievie_preprocess_overlap_v1
+        --out evals/results/omnievie_preprocess_overlap_v2
 
 Only counts, pixel sizes and hashes are recorded, never file names.
 """
@@ -66,6 +71,7 @@ from omnievie_ward_overlap import (  # noqa: E402
 
 BACKEND = "src/media_index/omnievie_backend.py"
 EXACT_LABELINGS = 200_000  # past this many, the permutation test samples them
+DONE_SHARE = 0.95  # media-index#83: after's median share of its block ceiling
 # Modules the old backend imports from this tree: they must not have changed since then.
 SHARED = (
     "src/media_index/multimodal_backends.py",
@@ -133,6 +139,41 @@ def forward_only(backend: Any, raws: list[bytes], clock: ForwardClock) -> float:
     return clock.seconds - before
 
 
+def worker_pids(backend: Any) -> list[int]:
+    """The worker processes of this tree's backend (none on the serial path or the old one)."""
+    pool = getattr(backend, "_workers", None)
+    return sorted(pool.executor._processes) if pool is not None else []
+
+
+def cpu_seconds(pid: int) -> float:
+    """User plus system CPU seconds of ``pid`` so far."""
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def pss_mib(pid: int | str = "self") -> float:
+    """Proportional set size: shared library pages count once across the processes."""
+    for line in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines():
+        if line.startswith("Pss:"):
+            return int(line.split()[1]) / 1024
+    raise ValueError(f"no Pss in /proc/{pid}/smaps_rollup")
+
+
+def mean_block_log_speedup(
+    timed: list[dict[str, Any]], slow: str = "before", fast: str = "after"
+) -> float:
+    """Mean over blocks of mean log seconds of ``slow`` minus ``fast``: positive when ``fast``
+    is faster, the statistic :func:`blocked_permutation_p` tests."""
+    gaps = []
+    for block in sorted({r["block"] for r in timed}):
+        logs = {
+            s: [np.log(r["seconds"]) for r in timed if r["block"] == block and r["side"] == s]
+            for s in (slow, fast)
+        }
+        gaps.append(np.mean(logs[slow]) - np.mean(logs[fast]))
+    return float(np.mean(gaps))
+
+
 def blocked_permutation_p(
     timed: list[dict[str, Any]], slow: str = "before", fast: str = "after"
 ) -> float:
@@ -184,11 +225,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runs", type=int, default=8, help="timed runs per side (even)")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--pool-workers", type=int, default=4)
-    parser.add_argument("--before-ref", default="1a56bec")
+    parser.add_argument("--before-ref", default="ac57fd6")
     parser.add_argument("--gdn-kernel", choices=("torch", "fla"), default="torch")
     args = parser.parse_args(argv)
     if args.runs % 2:
         parser.error("--runs must be even: each ABBA block times each side twice")
+    if args.warmup < 1:
+        parser.error("--warmup must be at least 1: the first after call starts its workers")
     if args.gdn_kernel == "torch":
         sys.modules["fla"] = None  # type: ignore[assignment]
 
@@ -214,7 +257,7 @@ def main(argv: list[str] | None = None) -> int:
     clock = ForwardClock(model)
 
     report: dict[str, Any] = {
-        "issue": "media-index#77",
+        "issue": "media-index#83",
         "images": len(raws),
         "selection_seed": args.seed,
         # SHA-256 of the sorted per-file SHA-256s: the same bytes, wherever they live.
@@ -240,6 +283,7 @@ def main(argv: list[str] | None = None) -> int:
         load_start = os.getloadavg()[0]
         torch.cuda.synchronize()
         forward_before = clock.seconds
+        w0 = {pid: cpu_seconds(pid) for pid in worker_pids(sides[side])}
         c0, t0 = time.process_time(), time.perf_counter()
         with GpuSampler() as gpu:
             try:
@@ -250,7 +294,10 @@ def main(argv: list[str] | None = None) -> int:
                 return
             torch.cuda.synchronize()
             seconds = time.perf_counter() - t0
-            cpu_seconds = time.process_time() - c0
+            process_cpu = time.process_time() - c0
+        # Per worker; one that started during the call counts from zero.
+        after_pids = worker_pids(sides[side])
+        worker_cpu = sum(cpu_seconds(pid) - w0.get(pid, 0.0) for pid in after_pids)
         outputs.append({key: rec.to_bytes() for key, rec in records.items()})
         entry = {
             "side": side,
@@ -259,7 +306,10 @@ def main(argv: list[str] | None = None) -> int:
             "seconds": seconds,
             "forward_seconds": clock.seconds - forward_before,
             "errors": len(items) - len(records),
-            "process_cpu_per_wall": cpu_seconds / seconds,
+            "process_cpu_per_wall": process_cpu / seconds,
+            "workers": len(after_pids),
+            "worker_cpu_per_wall": worker_cpu / seconds,
+            "pss_mib": {"main": pss_mib(), "workers": [pss_mib(p) for p in after_pids]},
             "load_1min": [load_start, os.getloadavg()[0]],
             "gpu_util_mean": float(np.mean(gpu.util)) if gpu.util else None,
             "foreign_vram_mib_max": max(gpu.foreign_mib, default=None),
@@ -285,12 +335,14 @@ def main(argv: list[str] | None = None) -> int:
     for _ in range(args.warmup):
         run("before", warmup=True, block=None)
         run("after", warmup=True, block=None)
+    ceiling(-1)
     for block in range(args.runs // 2):
         for side in ("before", "after", "after", "before"):
             run(side, warmup=False, block=block)
         ceiling(block)
     run("serial", warmup=False, block=None)
     run("reference", warmup=False, block=None)
+    sides["after"]._stop_workers()
 
     reference = outputs[0]
     for r, out in zip(runs, outputs, strict=True):
@@ -314,12 +366,17 @@ def main(argv: list[str] | None = None) -> int:
             f"difference below {MIN_EFFECT:.0%}" if p_value < 0.05 else "no measurable difference"
         )
     )
-    by_block = {c["block"]: c["images_per_sec"] for c in ceilings}
+    # Each block's ceiling: the mean of the forward-only passes just before and after it.
+    passes = {c["block"]: c["forward_seconds"] for c in ceilings}
+    ceiling_forward = {b: (passes[b - 1] + passes[b]) / 2 for b in passes if b >= 0}
+    by_block = {b: n / s for b, s in ceiling_forward.items()}
+    runs_with_foreign_heavy = sum(
+        (r.get("foreign_vram_mib_max") or 0) > FOREIGN_HEAVY_MIB for r in runs
+    ) + sum((c.get("foreign_vram_mib_max") or 0) > FOREIGN_HEAVY_MIB for c in ceilings)
     share = {
         s: [n / r["seconds"] / by_block[r["block"]] for r in timed if r["side"] == s]
         for s in ("before", "after")
     }
-    ceiling_forward = {c["block"]: c["forward_seconds"] for c in ceilings}
     forward_inflation = {
         s: [r["forward_seconds"] / ceiling_forward[r["block"]] for r in timed if r["side"] == s]
         for s in ("before", "after")
@@ -348,6 +405,28 @@ def main(argv: list[str] | None = None) -> int:
         "median_speedup": float(np.median(a) / np.median(b)),
         "p_value": p_value,
         "verdict": verdict,
+        "done": bool(
+            np.median(share["after"]) >= DONE_SHARE
+            and p_value < 0.05
+            and gap > 0
+            and mean_block_log_speedup(timed) > 0  # the statistic the p-value tests
+            and runs_with_foreign_heavy == 0
+            and sum(r.get("errors", 1) for r in runs) == 0
+            and all(r.get("records_differing_from_reference", 1) == 0 for r in runs)
+        ),
+        "worker_cpu_per_wall_median": {
+            s: float(np.median([r["worker_cpu_per_wall"] for r in timed if r["side"] == s]))
+            for s in ("before", "after")
+        },
+        # PSS sampled after each call, the largest per side (not a peak within a call).
+        "pss_mib_after_call_max": {
+            s: {
+                "main": max(r["pss_mib"]["main"] for r in timed if r["side"] == s),
+                "workers_total": max(sum(r["pss_mib"]["workers"]) for r in timed if r["side"] == s),
+            }
+            for s in ("before", "after")
+        },
+        "first_after_call_seconds": next(r["seconds"] for r in runs if r["side"] == "after"),
         "gpu_util_mean": {
             s: mean_or_none([r["gpu_util_mean"] for r in timed if r["side"] == s])
             for s in ("before", "after")
@@ -365,10 +444,7 @@ def main(argv: list[str] | None = None) -> int:
             s: float(np.median([r["process_cpu_per_wall"] for r in timed if r["side"] == s]))
             for s in ("before", "after")
         },
-        "runs_with_foreign_heavy_gpu_use": sum(
-            (r.get("foreign_vram_mib_max") or 0) > FOREIGN_HEAVY_MIB for r in runs
-        )
-        + sum((c.get("foreign_vram_mib_max") or 0) > FOREIGN_HEAVY_MIB for c in ceilings),
+        "runs_with_foreign_heavy_gpu_use": runs_with_foreign_heavy,
         "load_1min_range": [
             min(min(r["load_1min"]) for r in timed),
             max(max(r["load_1min"]) for r in timed),

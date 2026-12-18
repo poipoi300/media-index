@@ -126,8 +126,16 @@ def manifest() -> dict[str, Any]:
     head = subprocess.run(
         ["git", "-C", str(_HERE), "rev-parse", "HEAD"], capture_output=True, text=True, check=False
     ).stdout.strip()
+    # Uncommitted edits to tracked files: then git_head alone does not name the code that ran.
+    dirty = subprocess.run(
+        ["git", "-C", str(_HERE), "status", "--porcelain", "--untracked-files=no"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip()
     return {
         "git_head": head,
+        "git_dirty": bool(dirty),
         "gpu": torch.cuda.get_device_name(0),
         "torch": torch.__version__,
         **{pkg: md.version(pkg) for pkg in ("scipy", "scikit-learn", "omnievie", "transformers")},
