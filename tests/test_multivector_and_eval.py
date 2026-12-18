@@ -707,3 +707,231 @@ async def test_indexer_embeds_video_segments_natively_when_supported(tmp_path: P
         assert vseg[0].vector is not None and int(np.argmax(vseg[0].vector)) == 7
     finally:
         store.close()
+
+
+class _MaxSimAxisStub(_VisualStub):
+    """``_VisualStub`` used directly (not through the hybrid wrapper) as an OmniEVIE-like
+    backend that scores text axes by MaxSim, with a non-uniform query gate."""
+
+    maxsim_text_axes = True
+
+    def encode_query_with_weights(
+        self, query: str, *, target: str = "general", device: str = "cpu"
+    ) -> object:
+        from types import SimpleNamespace
+
+        self.targets.append(target)
+        tokens = np.stack([self._token_vec(t) for t in query.split()])
+        return SimpleNamespace(
+            vectors=tokens, weights=np.arange(len(tokens), 0, -1, dtype=np.float32)
+        )
+
+
+def _maxsim_indexer(tmp_path: Path, backend: object) -> tuple[MediaIndexStore, MediaIndexer]:
+    store = MediaIndexStore(tmp_path / "index.db")
+    gpu = GpuResourceManager(
+        peak_vram_mib=0,
+        unload_callback=backend.unload_gpu,  # type: ignore[attr-defined]
+        is_gpu_resident=lambda: False,
+        supports_gpu=False,
+    )
+    return store, MediaIndexer(store=store, backend=backend, gpu=gpu)  # type: ignore[arg-type]
+
+
+def _colour_images(root: Path, names: Sequence[str]) -> None:
+    from PIL import Image
+
+    root.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        Image.new("RGB", (64, 48), _VisualStub.COLOURS[name]).save(root / f"{name}.png")
+
+
+def _assert_unit_scores(scores: dict[str, list[float]], n_texts: int) -> None:
+    for vals in scores.values():
+        assert len(vals) == n_texts
+        assert all(np.isfinite(v) and 0.0 <= v <= 1.0 for v in vals), vals
+
+
+@pytest.mark.asyncio
+async def test_maxsim_score_texts_matches_semantic_search(tmp_path: Path) -> None:
+    """#89: OmniEVIE text axes score each file by its best unit's gated MaxSim, the same
+    score ``search`` gives it, including the video query target for clip segments."""
+    import shutil
+    import subprocess
+
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg required")
+    root = tmp_path / "media"
+    _colour_images(root, ["red", "blue"])
+    clip = root / "green.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x00ff00:s=64x48:d=2",
+            "-pix_fmt",
+            "yuv420p",
+            str(clip),
+        ],
+        check=True,
+    )
+    stub = _MaxSimAxisStub()
+    store, indexer = _maxsim_indexer(tmp_path, stub)
+    try:
+        assert (await indexer.index_folders([str(root)]))["indexed"] == 3
+        texts = ["red green", "green blue", "blue"]
+        stub.targets.clear()
+        res = await indexer.score_texts(roots=[str(root)], texts=texts)
+        assert res["scoring_mode"] == "maxsim"
+        assert res["layout_space_id"] == stub.layout_space_id("mean")
+        assert res["dim"] == stub.dim
+        assert res["errors"] == {}
+        assert set(res["scores"]) == {str(root / "red.png"), str(root / "blue.png"), str(clip)}
+        assert sorted(set(stub.targets)) == ["general", "video"]
+        _assert_unit_scores(res["scores"], len(texts))
+
+        for i, text in enumerate(texts):
+            hits = (await indexer.search(query=text, mode="semantic"))["hits"]
+            best: dict[str, float] = {}
+            for hit in hits:
+                best.setdefault(hit["path"], hit["score"])
+            assert set(best) == set(res["scores"])
+            for path, score in best.items():
+                assert res["scores"][path][i] == pytest.approx(score, abs=1e-6), (text, path)
+            axis_order = sorted(res["scores"], key=lambda p: (-res["scores"][p][i], p))
+            search_order = sorted(best, key=lambda p: (-best[p], p))
+            assert axis_order == search_order, text
+        # The scores really spread: the axis is not flat.
+        assert res["scores"][str(root / "red.png")][0] > res["scores"][str(root / "blue.png")][0]
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_maxsim_score_texts_paths_scores_indexed_records_and_errors_the_rest(
+    tmp_path: Path,
+) -> None:
+    """``score_texts_paths`` reports MaxSim for every chunk; a path with no current
+    multi-vector record (ad hoc, changed since indexing, missing) goes under ``errors``."""
+    root = tmp_path / "media"
+    _colour_images(root, ["red", "blue", "green"])
+    adhoc = tmp_path / "adhoc"
+    _colour_images(adhoc, ["red"])
+    stub = _MaxSimAxisStub()
+    store, indexer = _maxsim_indexer(tmp_path, stub)
+    try:
+        assert (await indexer.index_folders([str(root)]))["indexed"] == 3
+        texts = ["red", "green blue"]
+        axis = await indexer.score_texts(roots=[str(root)], texts=texts)
+        red, blue, green = (str(root / f"{n}.png") for n in ("red", "blue", "green"))
+        # Changed on disk after indexing: its record no longer describes the file.
+        from PIL import Image
+
+        Image.new("RGB", (64, 48), (0, 0, 255)).save(green)
+        missing = str(tmp_path / "missing.png")
+        res = await indexer.score_texts_paths(
+            paths=[red, blue, green, str(adhoc / "red.png"), missing], texts=texts
+        )
+        assert res["scoring_mode"] == axis["scoring_mode"] == "maxsim"
+        assert (res["layout_space_id"], res["dim"]) == (axis["layout_space_id"], axis["dim"])
+        assert res["scores"] == {red: axis["scores"][red], blue: axis["scores"][blue]}
+        assert set(res["errors"]) == {green, str(adhoc / "red.png"), missing}
+        _assert_unit_scores(res["scores"], len(texts))
+
+        # Touched but unchanged: the content hash shows its record still holds.
+        import os
+
+        st = os.stat(blue)
+        os.utime(blue, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+        touched = await indexer.score_texts_paths(paths=[blue], texts=texts)
+        assert touched["scores"] == {blue: axis["scores"][blue]} and touched["errors"] == {}
+
+        # A chunk where every path errors, and one with no texts, still report MaxSim.
+        only_errors = await indexer.score_texts_paths(paths=[missing], texts=texts)
+        assert only_errors["scoring_mode"] == "maxsim"
+        assert only_errors["scores"] == {} and set(only_errors["errors"]) == {missing}
+        no_texts = await indexer.score_texts_paths(paths=[red], texts=[])
+        assert no_texts["scoring_mode"] == "maxsim" and no_texts["scores"] == {red: []}
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_maxsim_score_texts_reports_files_without_records_under_errors(
+    tmp_path: Path,
+) -> None:
+    """A file with only a mean vector is never scored by mean-vector cosine in a MaxSim reply."""
+    root = tmp_path / "media"
+    _colour_images(root, ["red", "blue"])
+    stub = _MaxSimAxisStub()
+    store, indexer = _maxsim_indexer(tmp_path, stub)
+    try:
+        assert (await indexer.index_folders([str(root)]))["indexed"] == 2
+        blue = str(root / "blue.png")
+        with store._conn:
+            store._conn.execute(
+                "UPDATE unit_vectors SET multi_vector_blob = NULL WHERE path = ?", (blue,)
+            )
+        res = await indexer.score_texts(roots=[str(root)], texts=["blue"])
+        assert res["scoring_mode"] == "maxsim"
+        assert set(res["scores"]) == {str(root / "red.png")}
+        assert set(res["errors"]) == {blue}
+        empty = await indexer.score_texts(roots=[str(root)], texts=[])
+        assert empty["scoring_mode"] == "maxsim"
+        assert empty["scores"] == {str(root / "red.png"): []} and set(empty["errors"]) == {blue}
+        paths = await indexer.score_texts_paths(paths=[blue], texts=["blue"])
+        assert paths["scores"] == {} and set(paths["errors"]) == {blue}
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_maxsim_flag_leaves_score_paths_and_other_backends_on_vector_scoring(
+    tmp_path: Path,
+) -> None:
+    """``score_paths`` keeps the backend's own vector scoring, and a backend without the
+    flag (here the hybrid wrapper around the same stub) keeps it for text axes too."""
+    root = tmp_path / "media"
+    _colour_images(root, ["red", "blue"])
+    stub = _MaxSimAxisStub()
+    store, indexer = _maxsim_indexer(tmp_path, stub)
+    try:
+        await indexer.index_folders([str(root)])
+        expected_mode, _ = stub.score_texts_against_vectors({}, ["red"])
+        res = await indexer.score_paths([str(root / "red.png")], ["red"])
+        assert res["scoring_mode"] == expected_mode != "maxsim"
+    finally:
+        store.close()
+
+    hybrid = HybridLayoutRetrievalBackend(
+        retrieval_backend=_MaxSimAxisStub(),
+        layout_backend=StubImageBackend(dim=64, model_id="layout-stub"),
+    )
+    store, indexer = _maxsim_indexer(tmp_path / "hybrid", hybrid)
+    try:
+        await indexer.index_folders([str(root)])
+        axis = await indexer.score_texts(roots=[str(root)], texts=["red"])
+        assert axis["scoring_mode"] == expected_mode
+        paths = await indexer.score_texts_paths(paths=[str(root / "red.png")], texts=["red"])
+        assert paths["scoring_mode"] == expected_mode
+    finally:
+        store.close()
+
+
+def test_gated_axis_scores_skip_units_of_another_dimension() -> None:
+    """A file whose only units have another dimension than the query is not scored."""
+    from media_index.indexer import _gated_axis_scores
+
+    rng = np.random.default_rng(3)
+    query = {"general": (l2_normalize_rows(rng.standard_normal((3, 64))), np.ones(3))}
+    rec64 = record_from_unit_vectors(rng.standard_normal((4, 64)))
+    rec32 = record_from_unit_vectors(rng.standard_normal((4, 32)))
+    scores, errors = _gated_axis_scores(
+        [query], {"a": [("a#image=0", rec64), ("a#x=1", rec32)], "b": [("b#image=0", rec32)]}
+    )
+    assert list(scores) == ["a"] and 0.0 <= scores["a"][0] <= 1.0
+    assert list(errors) == ["b"]

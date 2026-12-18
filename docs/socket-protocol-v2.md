@@ -295,6 +295,11 @@ Parameters:
   `status: "unchanged"` with `scores: null`.
 - `persist` (`bool`, default `false`).
 
+Scoring: `score_paths` scores each file's layout vector by cosine with the query
+(`scoring_mode` `cosine`, or the backend's own mode such as `cosine_mu_avg` for
+OmniEVIE-4B). It does not use the MaxSim of the v1 text-axis commands `score_texts` and
+`score_texts_paths`.
+
 Space-compatibility invariant:
 - Scores are computed **only** when the item's `space_id` equals the `"text"` encoder's
   `space_id`. Otherwise the item is marked `"status": "incompatible_space"` with

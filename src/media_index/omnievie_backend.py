@@ -219,6 +219,14 @@ class OmniEVIE4BBackend:
         return True
 
     @property
+    def maxsim_text_axes(self) -> bool:
+        """Text axes (``score_texts``) score files by gated MaxSim, as ``search`` ranks them.
+
+        The indexer then encodes axis prompts with ``encode_query_with_weights``.
+        """
+        return True
+
+    @property
     def preprocess_version(self) -> str:
         # v2: photos are turned upright by their EXIF orientation before embedding.
         return f"omnievie-v2-d{self._head_dim}"

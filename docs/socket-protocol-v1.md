@@ -135,12 +135,20 @@ Request:
 ### `score_texts`
 Request: `{"cmd": "score_texts", "roots": ["/abs/dir"], "texts": ["indoor", "outdoor"]}`
 
-Response: `{"layout_space_id", "model_id", "dim", "scoring_mode": "maxsim"|"cosine", "device_used": "cpu"|"gpu", "scores": {"/abs/img.png": [f32, ...]}}` with scores normalized to `[0.0, 1.0]`.
+Response: `{"layout_space_id", "model_id", "dim", "scoring_mode", "device_used": "cpu"|"gpu", "scores": {"/abs/img.png": [f32, ...]}, "errors": {"/abs/other.png": "..."}}` with every score finite and in `[0.0, 1.0]`. A path appears under `scores` or `errors`, never both.
 
 ### `score_texts_paths`
 Request: `{"cmd": "score_texts_paths", "paths": ["/abs/a.png"], "texts": ["sharp", "blurry"], "device": "auto"}`
 
-Response: `{"layout_space_id", "model_id", "dim", "scoring_mode": "maxsim"|"cosine", "device_used": "cpu"|"gpu", "scores": {"/abs/a.png": [f32, ...]}, "errors": {...}}` with scores normalized to `[0.0, 1.0]`.
+Response: `{"layout_space_id", "model_id", "dim", "scoring_mode", "device_used": "cpu"|"gpu", "scores": {"/abs/a.png": [f32, ...]}, "errors": {...}}` with every score finite and in `[0.0, 1.0]`. A path appears under `scores` or `errors`, never both.
+
+### Text-axis scoring modes
+One backend reports one `scoring_mode` in every `score_texts` and `score_texts_paths` reply, whatever paths or texts a request carries, so replies for one axis can be merged.
+
+- `"maxsim"` (OmniEVIE-4B): each file scores the gated MaxSim of its best multi-vector unit, the score `search` with `"mode": "semantic"` gives that unit, with clip segments scored against the video-target query. A file's order on the axis therefore follows semantic `search` over multi-vector units. A file that also has single-vector units (for example an audio track) may rank differently in `search`, where those units score by cosine. `pool` selects the layout space but does not change MaxSim scores.
+
+  A file with no multi-vector record goes under `errors`; it is never scored by mean-vector cosine. `score_texts` scores the stored records of the files under `roots`. `score_texts_paths` scores only paths indexed in the layout space, while the file still matches its index row (same size, and same mtime or SHA-256). It does not encode ad-hoc paths: they go under `errors`. `device_used` is `"cpu"` when no prompt had to be encoded.
+- `"cosine"`, `"cosine_mu_avg"` and other backend modes: the cosine of the prompt and each file's layout vector, mapped to `[0, 1]`. `score_texts_paths` encodes and caches ad-hoc paths for this mode.
 
 ### Framing Limits
 

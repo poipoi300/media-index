@@ -17,7 +17,7 @@ import stat
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Container, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
@@ -153,6 +153,48 @@ class _ColdPrior:
 # Visual video segment units end in ``#vseg=<n>``; matching the suffix keeps a ``#vseg=`` in
 # a folder or file name from routing photos, pages or soundtracks to the video query.
 _VISUAL_VIDEO_UNIT = re.compile(r"#vseg=\d+$")
+
+# One text's gate-weighted query tokens per query target: "general", plus "video" for clip
+# segments when the scored files have any.
+type _GatedQuery = dict[str, tuple[np.ndarray, np.ndarray]]
+
+
+def _query_target(unit_id: str, targets: Container[str]) -> str:
+    """The query target a unit is scored against: "video" for clip segments when encoded."""
+    return "video" if _VISUAL_VIDEO_UNIT.search(unit_id) and "video" in targets else "general"
+
+
+def _gated_axis_scores(
+    queries: Sequence[_GatedQuery],
+    units_by_path: dict[str, list[tuple[str, MultiVectorRecord]]],
+) -> tuple[dict[str, list[float]], dict[str, str]]:
+    """Score each path by its best unit's gated MaxSim for every query, as ``search`` does.
+
+    Each unit takes the query target ``search`` gives it. Units whose dimension differs from
+    the query tokens' are skipped. A path left with nothing to score, or with a non-finite
+    score, goes under errors.
+    """
+    scores: dict[str, list[float]] = {}
+    errors: dict[str, str] = {}
+    for path, units in units_by_path.items():
+        centroids = [(unit_id, rec.dequantized_centroids()) for unit_id, rec in units]
+        row: list[float] = []
+        for query in queries:
+            unit_scores: list[float] = []
+            for unit_id, cents in centroids:
+                tokens, weights = query[_query_target(unit_id, query)]
+                if cents.shape[1] == tokens.shape[1]:
+                    unit_scores.append(gated_noise_floor_maxsim(tokens, weights, cents))
+            if not unit_scores:
+                errors[path] = "No multi-vector record of the query's dimension"
+                break
+            if not all(math.isfinite(s) for s in unit_scores):
+                errors[path] = "Non-finite MaxSim score"
+                break
+            row.append(round(max(unit_scores), 6))
+        else:
+            scores[path] = row
+    return scores, errors
 
 
 def _decode_rgb(raw: bytes) -> Image.Image | None:
@@ -5376,6 +5418,99 @@ class MediaIndexer:
             for key, x in vectors.items()
         }
 
+    def _maxsim_text_axes(self) -> bool:
+        """Whether text axes score files by gated MaxSim over their stored multi-vectors."""
+        return bool(getattr(self.backend, "maxsim_text_axes", False))
+
+    def _encode_gated_queries(
+        self, texts: Sequence[str], targets: Sequence[str], device: DeviceUsed
+    ) -> list[_GatedQuery]:
+        """Gate-weighted query tokens per text and target.
+
+        The tokens are normalized here as the stage-3 index normalizes them before
+        ``gated_noise_floor_maxsim``, so scores match ``search``'s bit for bit.
+        """
+        out: list[_GatedQuery] = []
+        for text in texts:
+            query: _GatedQuery = {}
+            for target in targets:
+                enc = self.backend.encode_query_with_weights(  # type: ignore[attr-defined]
+                    text, target=target, device=device
+                )
+                tokens = l2_normalize_rows(np.atleast_2d(np.asarray(enc.vectors, np.float32)))
+                query[target] = (tokens, np.asarray(enc.weights, dtype=np.float32))
+            out.append(query)
+        return out
+
+    async def _maxsim_axis_reply(
+        self,
+        units_by_path: dict[str, list[tuple[str, MultiVectorRecord]]],
+        errors: dict[str, str],
+        texts: Sequence[str],
+        *,
+        pool: PoolMode,
+        device: DeviceRequest,
+    ) -> dict[str, Any]:
+        """Score text axes by gated MaxSim, listing unscorable paths under ``errors``."""
+        errors = errors | {
+            path: "No multi-vector record in this layout space"
+            for path, units in units_by_path.items()
+            if not units
+        }
+        scorable = {path: units for path, units in units_by_path.items() if units}
+        targets = ["general"]
+        if any(_VISUAL_VIDEO_UNIT.search(uid) for units in scorable.values() for uid, _ in units):
+            targets.append("video")
+        queries: list[_GatedQuery] = []
+        device_used: DeviceUsed = "cpu"
+        if texts and scorable:
+            async with self.gpu.inference_slot(device) as chosen:
+                device_used = chosen
+                queries = await _run_in_thread_shielded(
+                    self._encode_gated_queries, texts, targets, chosen
+                )
+        scores, score_errors = await _run_in_thread_shielded(_gated_axis_scores, queries, scorable)
+        return {
+            **self._layout_meta(pool),
+            "scoring_mode": "maxsim",
+            "device_used": device_used,
+            "scores": scores,
+            "errors": errors | score_errors,
+        }
+
+    async def _indexed_multi_vectors(
+        self, raw: str, layout_id: str
+    ) -> list[tuple[str, MultiVectorRecord]] | str:
+        """The indexed multi-vector units of an explicit path, or why it has none.
+
+        The file is hashed only when its size matches its index row but its mtime does not.
+        """
+        path = Path(raw).expanduser().resolve()
+        try:
+            st = path.lstat()
+        except OSError as exc:
+            return str(exc)
+        if not stat.S_ISREG(st.st_mode):
+            return f"Not a regular file: {path}"
+        meta = self.store.get_file_meta(str(path), layout_id)
+        if meta is None:
+            return "Not indexed in this layout space, so it has no multi-vector record"
+        stale = "Changed since it was indexed, so its multi-vector record is stale"
+        if st.st_size != meta.size:
+            return stale
+        if st.st_mtime_ns != meta.mtime_ns:
+            try:
+                digest, _, _ = await _run_in_thread_shielded(hash_regular_file_sha256, path)
+            except OSError as exc:
+                return str(exc)
+            if digest != meta.file_sha256:
+                return stale
+        return [
+            (unit.unit_id, unit.multi_vector)
+            for unit in self.store.get_file_units_with_vectors(str(path), layout_id)
+            if unit.multi_vector is not None
+        ]
+
     def list_spaces(self, roots: Sequence[str] | None = None) -> dict[str, Any]:
         """List stored spaces, dimensions, file counts and text support."""
         active = self.backend.layout_space_id(self.default_pool)
@@ -5646,10 +5781,30 @@ class MediaIndexer:
         pool: PoolMode | None = None,
         device: DeviceRequest = "auto",
     ) -> dict[str, Any]:
-        """Score permanently indexed files under ``roots`` against text queries."""
+        """Score permanently indexed files under ``roots`` against text queries.
+
+        A backend with ``maxsim_text_axes`` scores each file by gated MaxSim over its
+        multi-vector units; files without one go under ``errors``.
+        """
         use_pool = pool or self.default_pool
         layout_id = self.backend.layout_space_id(use_pool)
         rows = self.store.load_vectors(layout_space_id=layout_id, roots=roots)
+        if self._maxsim_text_axes():
+            units_by_path: dict[str, list[tuple[str, MultiVectorRecord]]] = {
+                row.path: [] for row in rows
+            }
+            for unit in self.store.load_unit_vectors(layout_space_id=layout_id, roots=roots):
+                units = units_by_path.get(unit.path)
+                if units is not None and unit.multi_vector_blob is not None:
+                    units.append(
+                        (
+                            unit.unit_id,
+                            MultiVectorRecord.from_bytes(unit.multi_vector_blob, dim=unit.dim),
+                        )
+                    )
+            return await self._maxsim_axis_reply(
+                units_by_path, {}, texts, pool=use_pool, device=device
+            )
         vec_map = {row.path: row.vector for row in rows}
         async with self.gpu.inference_slot(device) as chosen:
             mode, scores = await _run_in_thread_shielded(
@@ -5664,6 +5819,7 @@ class MediaIndexer:
             "scoring_mode": mode,
             "device_used": chosen,
             "scores": scores,
+            "errors": {},
         }
 
     async def score_texts_paths(
@@ -5674,9 +5830,26 @@ class MediaIndexer:
         pool: PoolMode | None = None,
         device: DeviceRequest = "auto",
     ) -> dict[str, Any]:
-        """Score ad-hoc image paths against text queries under one inference slot."""
+        """Score ad-hoc image paths against text queries under one inference slot.
+
+        A backend with ``maxsim_text_axes`` scores only paths indexed in the layout space,
+        by gated MaxSim over their multi-vector units, and lists every other path under
+        ``errors`` without encoding it.
+        """
         use_pool = pool or self.default_pool
         layout_id = self.backend.layout_space_id(use_pool)
+        if self._maxsim_text_axes():
+            units_by_path: dict[str, list[tuple[str, MultiVectorRecord]]] = {}
+            errors: dict[str, str] = {}
+            for raw in paths:
+                found = await self._indexed_multi_vectors(raw, layout_id)
+                if isinstance(found, str):
+                    errors[raw] = found
+                else:
+                    units_by_path[raw] = found
+            return await self._maxsim_axis_reply(
+                units_by_path, errors, texts, pool=use_pool, device=device
+            )
         hits, misses, errors_out = self._read_and_check_ephemeral(paths, layout_id)
         vec_map: dict[str, np.ndarray] = {raw: item[5] for raw, item in hits.items()}
 
@@ -5807,11 +5980,7 @@ class MediaIndexer:
                     assert row.multi_vector_blob is not None
                     if row.dim != mv_dim:
                         continue
-                    target = (
-                        "video"
-                        if is_visual_video[row.unit_id] and "video" in q_tokens
-                        else ("general")
-                    )
+                    target = _query_target(row.unit_id, q_tokens)
                     idx = indexes.setdefault(target, ThreeStageMultiVectorIndex(dim=mv_dim))
                     rec = MultiVectorRecord.from_bytes(row.multi_vector_blob, dim=row.dim)
                     idx.add(row.unit_id, rec)
@@ -7615,11 +7784,7 @@ class MediaIndexer:
                     mv_rec = MultiVectorRecord.from_bytes(u.multi_vector_blob, dim=u.dim)
 
                 if mv_rec is not None and q_tokens:
-                    target = (
-                        "video"
-                        if _VISUAL_VIDEO_UNIT.search(u.unit_id) and "video" in q_tokens
-                        else "general"
-                    )
+                    target = _query_target(u.unit_id, q_tokens)
                     tokens, weights = q_tokens.get(target, q_tokens["general"])
                     doc_centroids = mv_rec.dequantized_centroids()
                     if weights is not None:

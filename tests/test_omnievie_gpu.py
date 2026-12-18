@@ -635,7 +635,8 @@ def test_daemon_runtime_indexes_searches_and_scores_with_omnievie(tmp_path: Path
         assert [Path(h["path"]).name.split("_")[0] for h in hits[:3]] == ["tench"] * 3
 
         res = asyncio.run(indexer.score_texts(roots=[str(root)], texts=["a dog"], device="gpu"))
-        assert res["scoring_mode"] == "cosine_mu_avg"
+        assert res["scoring_mode"] == "maxsim"
+        assert res["errors"] == {}
         by_class: dict[str, list[float]] = {}
         for path, (score,) in res["scores"].items():
             by_class.setdefault(Path(path).name.split("_")[0], []).append(score)
