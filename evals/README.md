@@ -1305,6 +1305,28 @@ post-run SHA-256 check matched all 615 cached recordings and reference strings t
 the pinned source files. All 16 synthetic probes matched deterministic
 regeneration byte for byte.
 
+## `media-index#65` OmniEVIE-4B Ward Pooling Overlapped with GPU Encoding
+
+OmniEVIE-4B pools each image's visual tokens with ST-HAC Ward clustering (sklearn, about
+0.15-0.2 s on 4,096 tokens) on the CPU. Before #65 that pooling, and the decode of raw bytes,
+ran on the thread that drives the GPU, so the GPU sat idle during them. Now each batch's
+pooling runs on worker threads while the GPU encodes the next batch, and bytes decode in
+parallel before the first forward (`OmniEVIE4BBackend(pool_workers=4)`; `0` keeps the serial
+path). [`omnievie_ward_overlap.py`](omnievie_ward_overlap.py) times
+`encode_image_bytes_with_records`, the call the indexer's GPU consumer makes per window, with
+both settings on one loaded model. Each side gets 2 warm-ups and 7 timed ABBA runs. The
+script compares every run's records byte for byte with the first serial run, and adds a stage
+breakdown whose forward-only rate is the GPU-bound ceiling.
+
+### Result (2026-12-17)
+
+On 24 private photos, throughput went from **1.44 to 1.90 images/s**, a 1.32x median
+speedup (`p = 0.0006`, ranges disjoint). That moves it from 57% to 75% of the forward-only
+ceiling. The records matched the serial run byte for byte in every run. Preprocessing under
+the model lock is now the largest serial stage beside the forward pass (`media-index#77`). Details, the load
+average (57-134 on 32 cores) and the limiter are in
+[`results/omnievie_ward_overlap_v1.md`](results/omnievie_ward_overlap_v1.md).
+
 ## Extending for `media-index#2` (Full 4-Modality Bakeoff)
 
 `#2` plugs multi-vector and 4-modality encoders (`tencent/OmniEVIE-4B` in 64D
