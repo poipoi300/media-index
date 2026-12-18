@@ -243,6 +243,55 @@ def _picture_ending_after_scan_bytes(
     return make
 
 
+def _picture_cut_in_segment_before_scan(
+    marker: int, scan: int, into: int, subsampling: int = -1, *, progressive: bool = True
+) -> Callable[[], bytes]:
+    """The picture cut ``into`` bytes into the last ``marker`` segment before scan ``scan``'s data.
+
+    With ``marker`` 0xDA, the cut falls in that scan's own header. A download cut off there ends
+    between two scans when the scan is not the first.
+    """
+
+    def make() -> bytes:
+        raw = _picture_jpeg(progressive=progressive, subsampling=subsampling)
+        segment = raw.rindex(bytes((0xFF, marker)), 0, _scan_data_start(raw, scan))
+        return raw[: segment + into]
+
+    return make
+
+
+#: The gradient as a progressive arithmetic-coded JPEG, which Pillow cannot write, from
+#: ``jpegtran -arithmetic -progressive``.
+_ARITHMETIC_GRADIENT = bytes.fromhex(
+    "ffd8ffe000104a46494600010100000100010000ffdb00430002010101010102010101020202020204030202"
+    "02020504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a"
+    "0affdb004301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+    "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affca00110800600040030122000211010311"
+    "01ffcc000600100110ffda000c03010002100310000001ff00e68c2a70f93a19a600dc891b2be39ea20b640a"
+    "b95b94cc8ff1aadefa01db08b8830a19d11297b860dfbe937e154979d44c5961981e053199da975acf8698df"
+    "75aa1a3fba83f8e557e01a2833a57b9320d17e7ece828ec1accc21361e7fade8acffcc00041005ffda000801"
+    "0100010502138eec40bf5953e1da0d73ac51d5a9ade752fbd25f21cd83cae9beac22fb3f46e9ef3681df2a07"
+    "541df29dec9507541df29dec9507541d507541d507541d507541d50753789c95077ca81d4dec94dec9507537"
+    "b2537b2541d8ffcc00041105ffda0008010301013f0116127161cb60913e4fbb1eebc5dbe853ed6c594e5b90"
+    "8f84f72ee3e2e0ffcc00041105ffda0008010201013f012533acbeb8dfc4aaa0ffcc00041005ffda00080101"
+    "00063f02a8ffcc00041005ffda0008010100013f211f55818d7bdbd7236dc930b0a3b45e3cca408b292f9056"
+    "e69e1efbefb9a9263515a9c40ea0ffda000c030100020003000000104d1c3982174116cc623f3bba9a362558"
+    "143cffcc00041105ffda0008010301013f10d32a2afb6f864228ffcc00041105ffda0008010201013f10ea98"
+    "ffcc00041005ffda0008010100013f1027b55043482ddf752544faa41dfaf306c94c9b3c39335e3fb6b7018c"
+    "25819bd4ad34a0862b552c8690ce7dcf522d5c020230a4249cd41d4ac1e6b0ad778fe2bcf40a915f1c1ebf2e"
+    "ce40eab2c8c24fa8b49942e4b8041df28750ffd9"
+)
+
+
+def _arithmetic_gradient_cut_in_its_second_conditioning_table() -> bytes:
+    """The arithmetic-coded gradient cut inside the DAC segment before its second scan.
+
+    Its decoder cannot wait for more data, so it fails at the cut before Pillow ends the file.
+    """
+    raw = _ARITHMETIC_GRADIENT
+    return raw[: raw.index(b"\xff\xcc", raw.index(b"\xff\xda")) + 3]
+
+
 def _gradient_over_black_rows_cut_in_second_scan(*, end_marker: bool = True) -> bytes:
     """A progressive gradient over 40 black rows, cut 64 bytes into its second scan.
 
@@ -384,9 +433,25 @@ ENDING_PAST_FIRST_BAND: dict[str, Callable[[], bytes]] = {
         48, restart_intervals=False, zero_padded=True
     ),
 }
-#: Progressive pictures whose data stops early in their second scan. Every scan covers all the
-#: picture's rows, so the first holds them all, coarsely.
+#: The picture cut inside the tables or header before one of its later scans, as the arguments
+#: ``marker``, ``scan``, ``into`` and ``subsampling`` of ``_picture_cut_in_segment_before_scan``.
+CUT_BETWEEN_SCANS: dict[str, tuple[int, int, int, int]] = {
+    "in_the_huffman_table_before_it": (0xC4, 1, 20, -1),
+    "in_the_huffman_table_length": (0xC4, 1, 3, -1),
+    "in_its_header": (0xDA, 1, 6, -1),
+    "in_its_header_444": (0xDA, 1, 6, 0),
+    # libjpeg's script codes no Huffman table before the scan refining the DC coefficients.
+    "in_the_header_of_the_dc_refinement": (0xDA, 6, 9, -1),
+    "in_the_huffman_table_before_the_last": (0xC4, 9, 30, 0),
+}
+#: Progressive pictures whose data stops early in a scan after their first, or in the tables and
+#: header before that scan. Every scan covers all the picture's rows, so the first holds them all,
+#: coarsely.
 CUT_IN_A_LATER_SCAN: dict[str, Callable[[], bytes]] = {
+    **{name: _picture_cut_in_segment_before_scan(*cut) for name, cut in CUT_BETWEEN_SCANS.items()},
+    "arithmetic_in_its_conditioning_table": (
+        _arithmetic_gradient_cut_in_its_second_conditioning_table
+    ),
     "at_its_start": _picture_ending_after_scan_bytes(0, progressive=True, scan=1),
     "at_its_start_cut_off": _picture_ending_after_scan_bytes(
         0, progressive=True, scan=1, end_marker=False
@@ -463,6 +528,15 @@ UNRECOVERABLE: dict[str, tuple[Callable[[], bytes], str]] = {
         "broken data stream when reading image file",
     ),
     "png_cut_in_half": (_png_cut_in_half, "image file is truncated"),
+    # No scan precedes the cut header, so nothing of the picture arrived.
+    "cut_in_its_only_scan_header": (
+        _picture_cut_in_segment_before_scan(0xDA, scan=0, into=6, progressive=False),
+        "Truncated File Read",
+    ),
+    "progressive_cut_in_its_first_scan_header": (
+        _picture_cut_in_segment_before_scan(0xDA, scan=0, into=7),
+        "Truncated File Read",
+    ),
 }
 
 
@@ -550,6 +624,20 @@ def test_backend_decodes_progressive_jpeg_cut_in_a_later_scan(
     decoded, errors = qwen_backend._decode_images_batch([("img", make())])
     assert errors == {}
     assert [key for key, _ in decoded] == ["img"]
+
+
+@pytest.mark.parametrize(
+    ("marker", "scan", "into", "subsampling"),
+    CUT_BETWEEN_SCANS.values(),
+    ids=CUT_BETWEEN_SCANS.keys(),
+)
+def test_progressive_jpeg_cut_between_scans_keeps_the_scans_before_the_cut(
+    qwen_backend: TransformersLayoutBackend, marker: int, scan: int, into: int, subsampling: int
+) -> None:
+    cut = _picture_cut_in_segment_before_scan(marker, scan, into, subsampling)()
+    rgb = qwen_backend.decode_image_rgb(cut)
+    at_the_segment = _picture_cut_in_segment_before_scan(marker, scan, 0, subsampling)()
+    assert rgb.tobytes() == qwen_backend.decode_image_rgb(at_the_segment).tobytes()
 
 
 @pytest.mark.parametrize("make", FILL_COLOURED.values(), ids=FILL_COLOURED.keys())
@@ -690,6 +778,7 @@ async def test_indexer_embeds_damaged_and_huge_jpegs(
         "truncated.jpg": _truncated_jpeg(),
         "stray_marker.jpg": _stray_marker_jpeg(),
         "huge.jpg": _blank_jpeg(_HUGE_SIZE),
+        "progressive_cut_between_scans.jpg": _picture_cut_in_segment_before_scan(0xC4, 1, 20)(),
     }
     for name, raw in files.items():
         (root / name).write_bytes(raw)

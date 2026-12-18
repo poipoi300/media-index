@@ -99,7 +99,9 @@ def open_image_for_embedding(raw: bytes) -> ImageFile.ImageFile:
     A JPEG whose data is cut off or corrupt decodes again with Pillow's truncated-image
     tolerance, which keeps the part that survived as image viewers show it, and is refused with
     the original error when nothing past the first band of rows of the picture survived, or when
-    it has one scan whose data held no more than that band.
+    it has one scan whose data held no more than that band. A JPEG cut inside a marker segment
+    after a scan, such as the tables or header of a progressive file's next scan, is judged on
+    the bytes before that segment, which hold all libjpeg can use of it.
     A JPEG whose scan data stops early but still ends with an end-of-image marker, or with a
     segment that runs past the end of the file, decodes without an error, libjpeg only warning;
     it is refused with ``SCAN_DATA_ENDS_EARLY`` when it has one scan whose data held no more
@@ -188,16 +190,23 @@ def _open_reduced(raw: bytes) -> ImageFile.ImageFile:
 def _recover(raw: bytes, damage: OSError) -> ImageFile.ImageFile:
     """Decode a damaged file again on this thread with Pillow's truncated-image tolerance.
 
-    Raises ``damage`` when nothing past the first band of rows survived, or when the file has
-    one scan whose data held no more than that band.
+    A file cut inside a marker segment after a scan is decoded without that segment's bytes, as
+    ``_start_of_cut_segment`` explains. Raises ``damage`` when nothing past the first band of
+    rows survived, or when the file has one scan whose data held no more than that band.
     """
+    cut = _start_of_cut_segment(raw)
+    if cut is not None:
+        # Pillow would end the file at the cut, inside the segment; end it before. libjpeg's
+        # arithmetic decoder, which cannot wait for more bytes, fails before Pillow ends it.
+        raw = raw[:cut] + _EOI
     with _TOLERATE_DAMAGE.raised():
         img = _open_reduced(raw)
         img.load()
     # Pillow ends a file that ran out with ``_EOI``; the walk of the scan stops at a file's own
-    # end-of-image marker or stray marker first, so the added one changes nothing there. The
-    # MCU libjpeg decodes from zero bits where the data stops, and chroma upsampling past it,
-    # make later bands differ from the fill, which still judges JPEGs with more than one scan.
+    # end-of-image marker or stray marker first, so the added one changes nothing there, nor
+    # after a trimmed file's. The MCU libjpeg decodes from zero bits where the data stops, and
+    # chroma upsampling past it, make later bands differ from the fill, which still judges
+    # JPEGs with more than one scan.
     if not _survived_past_first_band(img) or _scan_data_ends_in_first_band(raw + _EOI, img):
         img.close()
         raise damage
@@ -259,7 +268,8 @@ def _scan_data_ends_in_first_band(raw: bytes, img: ImageFile.ImageFile) -> bool:
     - A JPEG with more than one scan is not judged: every scan covers all of the picture's rows,
       so data that runs out in a later scan leaves each row at a lower quality, or without some
       of its colour components. A JPEG whose first scan stops early but has later scans is
-      kept too.
+      kept too. A progressive file cut in the tables or header before its second scan reaches
+      this check as its first scan alone, whose data is whole, which the probe never reads past.
     - libjpeg smooths a progressive picture's blocks that have no detail yet with their
       neighbours, so one whose first scan stops within two bands of rows, or the MCU row below
       them, is refused.
@@ -333,6 +343,21 @@ def _find_only_scan(raw: bytes) -> _Scan | None:
                 scan = _Scan(
                     frame, marker.end, data.end, data.first_interval_end, data.next_restart
                 )
+    return None
+
+
+def _start_of_cut_segment(raw: bytes) -> int | None:
+    """Offset of the marker segment a JPEG's bytes stop inside after a scan, if they do.
+
+    libjpeg starts reading a segment over when its bytes run out, so it uses nothing of one
+    that was cut: the bytes before it hold what the whole file holds. A progressive file cut in the
+    tables or header before one of its later scans holds every row at the quality of its earlier
+    scans, but libjpeg, waiting for the rest of the segment, outputs no row of it. So does a
+    file whose scan data holds a stray marker read as a segment that runs past the end.
+    """
+    for marker in _markers(raw):
+        if marker.cut and marker.ends_decode:
+            return marker.start
     return None
 
 
