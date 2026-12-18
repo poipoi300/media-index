@@ -16,6 +16,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import time
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -743,6 +744,8 @@ def test_a_partly_marked_index_resumes_around_an_older_builds_writes(
 VARIANTS = 10
 IMAGE_VARIANTS = 6
 EPHEMERAL_VIDEO_SPACE = f"{SPACE}|mod=video|ext=v1"
+EPHEMERAL_IMAGE_SPACE = f"{SPACE}|mod=image|ext=v1"
+EVICT_KEY = "video_visual_ephemeral_vectors_evict"
 
 
 def _add_variants(db: Path) -> None:
@@ -833,7 +836,7 @@ def _assert_variants_repooled(db: Path) -> None:
     }
     meta = _meta(db)
     assert meta["video_visual_file_vectors_v1"] == "1"
-    assert not {k for k in meta if k.startswith("video_visual_") and k.endswith("_repool")}
+    assert {k for k in meta if k.startswith("video_visual_")} == {"video_visual_file_vectors_v1"}
     assert _ephemeral_video_rows(db) == 0
 
 
@@ -861,16 +864,24 @@ class _Transaction:
     variant_rewrites: int
     meta: dict[str, str]
     ephemeral_video_rows: int
+    paused_s: float  # how long the store slept between the previous commit and this transaction
 
 
 def _record_transactions(monkeypatch: pytest.MonkeyPatch, db: Path) -> list[_Transaction]:
-    """Record each write transaction a store commits after init, and have another writer take
-    the lock, without waiting, as soon as each one commits."""
+    """Record each write transaction a store commits after init, with the time it slept before
+    it, and have another writer take the lock, without waiting, as soon as each one commits."""
     write_transaction = MediaIndexStore._write_transaction
+    sleep = time.sleep
     committed: list[_Transaction] = []
+    slept = [0.0]
+
+    def recording_sleep(seconds: float) -> None:
+        slept[0] += seconds
+        sleep(seconds)
 
     @contextlib.contextmanager
     def recording(self: MediaIndexStore) -> Iterator[float]:
+        paused_s, slept[0] = slept[0], 0.0
         files, variants = _rewrites(db), _variant_rewrites(db)
         with write_transaction(self) as now:
             yield now
@@ -880,6 +891,7 @@ def _record_transactions(monkeypatch: pytest.MonkeyPatch, db: Path) -> list[_Tra
                 variant_rewrites=_variant_rewrites(db) - variants,
                 meta=_meta(db),
                 ephemeral_video_rows=_ephemeral_video_rows(db),
+                paused_s=paused_s,
             )
         )
         with contextlib.closing(sqlite3.connect(db, timeout=0)) as other:
@@ -887,6 +899,7 @@ def _record_transactions(monkeypatch: pytest.MonkeyPatch, db: Path) -> list[_Tra
             other.execute("COMMIT")
 
     monkeypatch.setattr(MediaIndexStore, "_write_transaction", recording)
+    monkeypatch.setattr(time, "sleep", recording_sleep)
     return committed
 
 
@@ -933,7 +946,8 @@ def test_variant_repool_commits_in_bounded_chunks(
     queued = next(
         i for i, tx in enumerate(committed) if "video_visual_variant_vectors_repool" in tx.meta
     )
-    variant_chunks = committed[queued + 1 :]
+    evicting = next(i for i, tx in enumerate(committed) if EVICT_KEY in tx.meta)
+    variant_chunks = committed[queued + 1 : evicting + 1]
     assert any(tx.variant_rewrites < chunk for tx in variant_chunks[:-1]) == scan_ends_a_chunk
     assert [tx.meta.get("video_visual_file_vectors_v1") for tx in committed[-2:]] == [None, "1"]
     assert [tx.ephemeral_video_rows for tx in committed[-2:]] == [1, 0]
@@ -1067,6 +1081,7 @@ def test_variant_repool_keeps_its_place_by_key(
     [
         ("video_visual_file_vectors_repool", json.dumps(["clip003.mp4", SPACE])),
         ("video_visual_variant_vectors_repool", json.dumps(["sha-001-video", SPACE, "video:v1"])),
+        (EVICT_KEY, json.dumps(["sha-ephemeral", EPHEMERAL_VIDEO_SPACE])),
     ],
 )
 def test_a_repool_an_older_build_finished_drops_a_newer_builds_cursor(
@@ -1084,3 +1099,220 @@ def test_a_repool_an_older_build_finished_drops_a_newer_builds_cursor(
     assert committed == []
     assert _rewrites(db) == _variant_rewrites(db) == 0
     assert _ephemeral_video_rows(db) == 1
+
+
+# The re-pool's other two steps read in proportion to tables with no bound of their own (#88):
+# the file vectors' walk once few videos are left, and the eviction of ephemeral video vectors.
+
+
+def _file_vector_keys(db: Path) -> list[tuple[str, str]]:
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        rows = conn.execute(
+            "SELECT path, layout_space_id FROM file_vectors ORDER BY path, layout_space_id"
+        )
+        return [(str(path), str(space)) for path, space in rows]
+
+
+def _files_passed(tx: _Transaction, keys: list[tuple[str, str]]) -> int:
+    """How many file vectors, in key order, the re-pool had passed once ``tx`` committed."""
+    cursor = tx.meta.get("video_visual_file_vectors_repool")
+    if cursor is None:
+        return len(keys)
+    return 0 if cursor == "null" else keys.index(tuple(json.loads(cursor))) + 1
+
+
+def test_file_repool_walks_a_bounded_number_of_keys(
+    pre_variant_repool_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The videos' keys sort before the images': past the last video, each transaction still
+    walks at most the scan bound of file vector keys, not every key left."""
+    db = pre_variant_repool_db
+    monkeypatch.setattr(store_module, "_VIDEO_REPOOL_CHUNK_ROWS", 4)
+    monkeypatch.setattr(store_module, "_VIDEO_REPOOL_SCAN_ROWS", 8, raising=False)
+    committed = _record_transactions(monkeypatch, db)
+    MediaIndexStore(db).close()
+
+    keys = _file_vector_keys(db)
+    assert len(keys) - VIDEOS > 8  # more keys follow the last video than one walk takes
+    passed = [_files_passed(tx, keys) for tx in committed]
+    assert max(b - a for a, b in itertools.pairwise([0, *passed])) <= 8
+    assert max(tx.file_rewrites for tx in committed) <= 4
+    assert sum(tx.file_rewrites for tx in committed) == VIDEOS == _rewrites(db)
+    assert _audio_weights(db) == {f"clip{i:03d}.mp4": 0.0 for i in range(VIDEOS)}
+    _assert_variants_repooled(db)
+
+
+SKIPPED_VIDEOS = "('clip000.mp4', 'clip001.mp4', 'clip002.mp4', 'clip003.mp4', 'clip009.mp4')"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        f"UPDATE file_vectors SET decode_fallback = 1 WHERE substr(path, -11) IN {SKIPPED_VIDEOS}",
+        "UPDATE unit_vectors SET vector_blob = NULL "
+        f"WHERE unit_id LIKE '%#vseg=%' AND substr(path, -11) IN {SKIPPED_VIDEOS}",
+    ],
+)
+def test_file_repool_skips_videos_it_cannot_repool(
+    change: str, pre_variant_repool_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Videos decoded by a fallback, or with no visual unit vectors, keep their vectors and do
+    not count toward a chunk's re-pools."""
+    db = pre_variant_repool_db
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(change)
+    monkeypatch.setattr(store_module, "_VIDEO_REPOOL_CHUNK_ROWS", 4)
+    committed = _record_transactions(monkeypatch, db)
+    MediaIndexStore(db).close()
+
+    # The first chunk walks past the skipped videos to re-pool clip004-007.
+    assert json.loads(committed[0].meta["video_visual_file_vectors_repool"])[0].endswith(
+        "clip007.mp4"
+    )
+    skipped = {f"clip{i:03d}.mp4" for i in (0, 1, 2, 3, 9)}
+    assert [tx.file_rewrites for tx in committed[:2]] == [4, 1]
+    assert {name for name, w in _audio_weights(db).items() if w != 0.0} == skipped
+
+
+EPHEMERAL_PAIRS = 7  # image then video ephemerals after ``_add_variants``' video one
+
+
+def _ephemeral_image_rows(db: Path) -> int:
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) FROM ephemeral_vectors WHERE layout_space_id = ?",
+                (EPHEMERAL_IMAGE_SPACE,),
+            ).fetchone()[0]
+        )
+
+
+@pytest.fixture
+def ephemeral_db(pre_variant_repool_db: Path) -> Path:
+    """``pre_variant_repool_db`` with image and video ephemeral vectors cached in turn."""
+    db = pre_variant_repool_db
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        for i in range(EPHEMERAL_PAIRS):
+            for space in (EPHEMERAL_IMAGE_SPACE, EPHEMERAL_VIDEO_SPACE):
+                conn.execute(
+                    "INSERT INTO ephemeral_vectors "
+                    "(file_sha256, layout_space_id, dim, vector_blob, created_at) "
+                    "VALUES (?, ?, ?, ?, 1.0)",
+                    (f"sha-ephemeral-{i}", space, DIM, _axis(0).tobytes()),
+                )
+    return db
+
+
+def test_ephemeral_video_eviction_commits_in_bounded_chunks(
+    ephemeral_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each transaction walks a bounded number of ephemeral vectors and evicts the video ones
+    among them; the re-pool is marked done only by the last, and image ones stay."""
+    db = ephemeral_db
+    monkeypatch.setattr(store_module, "_VIDEO_EPHEMERAL_EVICT_ROWS", 3, raising=False)
+    committed = _record_transactions(monkeypatch, db)
+    MediaIndexStore(db).close()
+
+    videos = 1 + EPHEMERAL_PAIRS
+    counts = [videos, *(tx.ephemeral_video_rows for tx in committed)]
+    evicted = [a - b for a, b in itertools.pairwise(counts)]
+    assert sum(evicted) == videos
+    assert max(evicted) <= 2  # three rows in turn hold at most two video ones
+    evicting = [tx for tx, n in zip(committed, evicted, strict=True) if n]
+    assert all(EVICT_KEY in tx.meta for tx in evicting[:-1])
+    assert [tx.meta.get("video_visual_file_vectors_v1") for tx in committed[-2:]] == [None, "1"]
+    assert all(tx.file_rewrites == tx.variant_rewrites == 0 for tx in evicting)
+    assert _ephemeral_image_rows(db) == EPHEMERAL_PAIRS
+    _assert_variants_repooled(db)
+
+
+@pytest.mark.parametrize(
+    ("change", "images_left"),
+    [
+        # As VACUUM may: rowid 2, the kept row's old place, now holds a video row.
+        ("UPDATE ephemeral_vectors SET rowid = rowid - 3", EPHEMERAL_PAIRS),
+        # The walk starts over: the image row it kept last is gone.
+        (
+            "DELETE FROM ephemeral_vectors WHERE file_sha256 = 'sha-ephemeral-0' "
+            f"AND layout_space_id = '{EPHEMERAL_IMAGE_SPACE}'",
+            EPHEMERAL_PAIRS - 1,
+        ),
+    ],
+)
+def test_ephemeral_video_eviction_keeps_its_place_by_key(
+    change: str, images_left: int, ephemeral_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The eviction finds the last row it kept again by key, so renumbered rows keep the place;
+    once that row is gone, the walk starts over and still evicts every video vector."""
+    db = ephemeral_db
+    monkeypatch.setattr(store_module, "_VIDEO_EPHEMERAL_EVICT_ROWS", 3, raising=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(MediaIndexStore, "_finish_backfills", lambda self: None)
+        store = MediaIndexStore(db)
+        try:
+            while EVICT_KEY not in _meta(db):
+                assert store._repool_video_chunk()
+            # The variant cache's cursor stays on its last row, past which an older build that
+            # finds it re-pools nothing again.
+            variant_cursor = json.loads(_meta(db)["video_visual_variant_vectors_repool"])
+            assert variant_cursor[0] == _variant_shas(db)[-1]
+            assert store._repool_video_chunk()  # v, i0, v0: keeps i0
+        finally:
+            store.close()
+    assert json.loads(_meta(db)[EVICT_KEY]) == ["sha-ephemeral-0", EPHEMERAL_IMAGE_SPACE]
+    assert _ephemeral_video_rows(db) == EPHEMERAL_PAIRS - 1
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(change)
+    MediaIndexStore(db).close()
+    assert _ephemeral_video_rows(db) == 0
+    assert _ephemeral_image_rows(db) == images_left
+    _assert_variants_repooled(db)
+
+
+def test_backfills_pause_before_every_transaction(
+    pre_variant_repool_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A writer waiting in SQLite's busy handler gets the lock after init and between two fills
+    too, not only between two chunks of one fill."""
+    db = pre_variant_repool_db
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("ALTER TABLE file_vectors DROP COLUMN unit_count")
+    committed = _record_transactions(monkeypatch, db)
+    MediaIndexStore(db).close()
+
+    # The unit counts take one transaction, then the video re-pool begins.
+    assert committed[0].meta["video_visual_file_vectors_repool"] == "null"
+    assert "file_vectors_unit_count_backfill" not in committed[0].meta
+    # The first waits too: init's own transaction commits just before it.
+    assert all(tx.paused_s >= store_module._BACKFILL_PAUSE_S for tx in committed)
+
+
+def test_an_eviction_stops_once_an_older_build_finishes_it(
+    ephemeral_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An older build opened meanwhile evicts the rest in one go and marks the re-pool done, as
+    builds before #88 do: the next chunk drops the cursors and walks no further."""
+    db = ephemeral_db
+    monkeypatch.setattr(MediaIndexStore, "_finish_backfills", lambda self: None)
+    store = MediaIndexStore(db)
+    try:
+        while EVICT_KEY not in _meta(db):
+            assert store._repool_video_chunk()
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("DELETE FROM store_meta WHERE key = 'video_visual_variant_vectors_repool'")
+            conn.execute(
+                "DELETE FROM ephemeral_vectors WHERE layout_space_id LIKE '%|mod=video|ext=%'"
+            )
+            conn.execute("INSERT INTO store_meta VALUES ('video_visual_file_vectors_v1', '1')")
+            conn.execute(
+                "INSERT INTO ephemeral_vectors "
+                "(file_sha256, layout_space_id, dim, vector_blob, created_at) "
+                "VALUES ('sha-fresh', ?, ?, ?, 1.0)",
+                (EPHEMERAL_VIDEO_SPACE, DIM, _axis(0).tobytes()),
+            )
+        assert not store._repool_video_chunk()
+    finally:
+        store.close()
+    assert EVICT_KEY not in _meta(db)
+    assert _ephemeral_video_rows(db) == 1  # computed after the re-pool, so it stays
+    assert _ephemeral_image_rows(db) == EPHEMERAL_PAIRS
