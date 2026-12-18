@@ -19,6 +19,14 @@ from media_index.audio import AUDIO_EXTENSIONS, VIDEO_EXTENSIONS
 from media_index.documents import CODE_EXTENSIONS, DOCUMENT_EXTENSIONS, PDF_EXTENSIONS
 from media_index.multivector import MultiVectorRecord
 
+# store_meta key holding {space: model} pairs whose file_vectors rows still lack a model id.
+_MODEL_ID_BACKFILL_KEY = "file_vectors_model_id_backfill"
+# Rows filled per write transaction: ~2 MB of WAL at ~8 KB of vector blob per row.
+_MODEL_ID_BACKFILL_CHUNK_ROWS = 256
+# Seconds the backfill leaves the write lock free between chunks: longer than the 100 ms that
+# SQLite's busy handler sleeps between tries, so a writer waiting on the lock gets it.
+_MODEL_ID_BACKFILL_PAUSE_S = 0.1
+
 IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".avif"}
 )
@@ -340,6 +348,7 @@ class MediaIndexStore:
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._last_write_ts = 0.0
         self._init_schema()
+        self._finish_model_id_backfill()
         row = self._conn.execute("SELECT MAX(updated_at) AS max_ts FROM file_vectors").fetchone()
         if row is not None and row["max_ts"] is not None:
             self._last_write_ts = float(row["max_ts"])
@@ -423,6 +432,14 @@ class MediaIndexStore:
             self._conn.isolation_level = prev_isolation
 
     def _init_schema(self) -> None:
+        """Create and migrate the schema in one transaction that holds the write lock.
+
+        Other openers wait on it for at most ``busy_timeout``, so a migration here must not
+        rewrite ``file_vectors`` or ``unit_vectors`` rows in proportion to the table: each
+        carries a vector blob. A per-row fill belongs after init, in short transactions, as the
+        model id backfill does (see :meth:`_finish_model_id_backfill`). The ``unit_count``
+        and video re-pooling backfills predate this rule.
+        """
         prev_isolation = self._conn.isolation_level
         self._conn.isolation_level = None
         try:
@@ -764,8 +781,12 @@ class MediaIndexStore:
         The rest stay NULL, unknown: a space persisted through ``embed_images`` alone, one
         whose records disagree, or one whose records name a model the space id does not start
         with, as a hybrid wrote into its layout backend's space before it had one of its own.
-        Concurrent opens wait on this transaction, so the backfill is one UPDATE per space; it
-        rewrites each filled row once (0.5 s for the 9,655 rows of a 313 MB index).
+
+        Filling a row rewrites its vector blob, so filling a whole space here would hold the
+        init write lock for the whole table (85 MB of WAL for the 9,655 rows of a 313 MB
+        index). Init fills one row per space, which is all :meth:`layout_space_model_id` reads
+        (rows without a model are left out), and records the rest for
+        :meth:`_finish_model_id_backfill` to fill in short transactions after init commits.
         """
         cols = {
             str(row["name"])
@@ -786,13 +807,70 @@ class MediaIndexStore:
             SELECT layout_space_id, MIN(model_id) AS model_id FROM unit_vectors
             WHERE model_id!='' GROUP BY layout_space_id HAVING COUNT(DISTINCT model_id)=1
         """).fetchall()
+        pending: dict[str, str] = {}
         for row in spaces:
             space, model_id = str(row["layout_space_id"]), str(row["model_id"])
             if space.startswith(f"{model_id}:"):
                 self._conn.execute(
-                    "UPDATE file_vectors SET model_id=? WHERE layout_space_id=?",
+                    "UPDATE file_vectors SET model_id=? WHERE rowid="
+                    "(SELECT rowid FROM file_vectors WHERE layout_space_id=? LIMIT 1)",
                     (model_id, space),
                 )
+                pending[space] = model_id
+        if pending:
+            self._conn.execute(
+                "INSERT INTO store_meta(key, value) VALUES (?, ?)",
+                (_MODEL_ID_BACKFILL_KEY, json.dumps(pending, sort_keys=True)),
+            )
+
+    def _finish_model_id_backfill(self) -> None:
+        """Fill the rows :meth:`_migrate_file_vectors_model_id` left, one chunk per transaction.
+
+        The spaces still to fill live in ``store_meta``, so a store closed part way resumes on
+        its next open, and stores opened together share the work without filling a row twice.
+        """
+        # Most opens find nothing to fill: check without taking the write lock.
+        if self._conn.execute(
+            "SELECT 1 FROM store_meta WHERE key = ?", (_MODEL_ID_BACKFILL_KEY,)
+        ).fetchone():
+            while self._fill_model_id_chunk():
+                time.sleep(_MODEL_ID_BACKFILL_PAUSE_S)
+
+    def _fill_model_id_chunk(self) -> bool:
+        """Fill up to ``_MODEL_ID_BACKFILL_CHUNK_ROWS`` rows of one pending space.
+
+        Returns whether rows may remain. Rows are picked through the (space, model) index,
+        without reading their blobs; ``updated_at`` stays, so clients refetch nothing.
+        """
+        with self._write_transaction():
+            row = self._conn.execute(
+                "SELECT value FROM store_meta WHERE key = ?", (_MODEL_ID_BACKFILL_KEY,)
+            ).fetchone()
+            if row is None:
+                return False
+            pending: dict[str, str] = json.loads(str(row["value"]))
+            space = min(pending)
+            filled = self._conn.execute(
+                """
+                UPDATE file_vectors SET model_id = ? WHERE rowid IN (
+                    SELECT rowid FROM file_vectors
+                    WHERE layout_space_id = ? AND model_id IS NULL LIMIT ?
+                )
+                """,
+                (pending[space], space, _MODEL_ID_BACKFILL_CHUNK_ROWS),
+            ).rowcount
+            if filled < _MODEL_ID_BACKFILL_CHUNK_ROWS:
+                del pending[space]
+                if pending:
+                    self._conn.execute(
+                        "UPDATE store_meta SET value = ? WHERE key = ?",
+                        (json.dumps(pending, sort_keys=True), _MODEL_ID_BACKFILL_KEY),
+                    )
+                else:
+                    self._conn.execute(
+                        "DELETE FROM store_meta WHERE key = ?", (_MODEL_ID_BACKFILL_KEY,)
+                    )
+            return bool(pending)
 
     def _migrate_units_provenance_columns(self) -> None:
         """Add extraction_key provenance column on legacy units tables."""

@@ -98,7 +98,7 @@ def test_every_store_method_that_owns_a_transaction_is_checked_here() -> None:
         )
     }
     # Construction opens the connection, so no caller transaction can exist yet.
-    owns_a_transaction -= {"_init_schema", "_write_transaction"}
+    owns_a_transaction -= {"_init_schema", "_fill_model_id_chunk", "_write_transaction"}
     assert owns_a_transaction <= WRITE_HELPERS.keys()
 
 
