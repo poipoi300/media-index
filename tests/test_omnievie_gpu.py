@@ -244,34 +244,59 @@ def test_bf16_batched_records_rank_like_batch_size_one(gdn_kernel: GdnKernel) ->
 
 @pytest.mark.skipif(not IMAGENETTE.is_dir(), reason="imagenette2-320 not cached")
 def test_pipelined_ward_pooling_gives_the_serial_records() -> None:
-    """media-index#65: pooling on worker threads while the GPU encodes the next batch writes
-    the same bytes as the serial path. Two serial runs bound the forward pass's own run-to-run
-    noise, so a pipelining fault cannot hide behind it."""
+    """media-index#65, #77: pooling and preprocessing beside the GPU, and forward passes that
+    start before the last decode, write the same bytes as the serial path. Two serial runs
+    bound the forward pass's own run-to-run noise, so a pipelining fault cannot hide behind
+    it. Reordering the input so the batches run in another order, each keeping its images in
+    the same rows, changes no record either."""
     import io
 
     classes = sorted(d for d in IMAGENETTE.iterdir() if d.is_dir())[:3]
-    paths = [p for d in classes for p in sorted(d.glob("*.JPEG"))[:2]]
-    # Over 128 visual tokens, so Ward really runs; two sizes repeat, so batches hold several.
-    sizes = [(640, 480), (960, 720), (640, 480), (512, 512), (960, 720), (640, 480)]
+    paths = [p for d in classes for p in sorted(d.glob("*.JPEG"))[:3]]
+    # Over 128 visual tokens, so Ward really runs; three sizes repeat, so batches hold
+    # several, and the 1600x1200 images (1,900 tokens) run one per forward pass.
+    sizes = [
+        (640, 480),
+        (1600, 1200),
+        (960, 720),
+        (640, 480),
+        (512, 512),
+        (960, 720),
+        (1600, 1200),
+        (640, 480),
+        (1200, 1600),
+    ]
     items = []
     for path, size in zip(paths, sizes, strict=True):
         buf = io.BytesIO()
         Image.open(path).convert("RGB").resize(size).save(buf, format="PNG")
         items.append((path.name, buf.getvalue()))
+    # Largest sizes first; the sort is stable, so each size keeps its images in order.
+    width = {name: size[0] for (name, _), size in zip(items, sizes, strict=True)}
+    by_size = sorted(items, key=lambda item: -width[item[0]])
+    items.insert(4, ("broken.png", b"not an image"))
+    by_size.insert(0, ("broken.png", b"not an image"))
     serial = OmniEVIE4BBackend(model_id=MODEL_ID, pool_workers=0)
     try:
         model = serial._ensure_loaded("gpu")
         pipelined = OmniEVIE4BBackend(model_id=MODEL_ID, pool_workers=4)
         pipelined._model, pipelined._gate, pipelined._device_loaded = model, serial._gate, "gpu"
         runs = {}
-        for name, backend in (("serial_a", serial), ("pipelined", pipelined), ("serial_b", serial)):
-            records, errors = backend.encode_image_bytes_with_records(items)
-            assert not errors
-            runs[name] = [records[key].to_bytes() for key, _ in items]
+        for name, backend, order in (
+            ("serial_a", serial, items),
+            ("pipelined", pipelined, items),
+            ("pipelined_by_size", pipelined, by_size),
+            ("serial_b", serial, items),
+        ):
+            records, errors = backend.encode_image_bytes_with_records(order)
+            assert list(errors) == ["broken.png"]
+            runs[name] = {key: records[key].to_bytes() for key, _ in items if key in records}
     finally:
         serial.unload_gpu()
+    assert len(runs["serial_a"]) == len(items) - 1
     assert runs["serial_a"] == runs["serial_b"], "forward pass is not deterministic run to run"
     assert runs["pipelined"] == runs["serial_a"]
+    assert runs["pipelined_by_size"] == runs["serial_a"]
 
 
 def test_gated_index_ranks_like_official_three_stage_index() -> None:

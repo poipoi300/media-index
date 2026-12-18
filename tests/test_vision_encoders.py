@@ -6,6 +6,7 @@ import importlib
 import io
 import sys
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Executor
 from types import SimpleNamespace
 from typing import Any
 
@@ -17,7 +18,7 @@ from media_index.backend import DOCUMENT_TEXT_INSTRUCTION, StubImageBackend
 from media_index.indexer import _image_multi_vectors
 from media_index.multimodal_backends import HybridLayoutRetrievalBackend
 from media_index.multivector import MultiVectorRecord, record_from_unit_vectors
-from media_index.omnievie_backend import OmniEVIE4BBackend
+from media_index.omnievie_backend import OmniEVIE4BBackend, _ImageBatch
 from media_index.protocol import DeviceUsed, ProtocolError
 from media_index.transformers_backend import (
     KNOWN_LAYOUT_MODELS,
@@ -933,11 +934,16 @@ class _CapturingOmniEVIE(OmniEVIE4BBackend):
         self.seen: list[Image.Image] = []
 
     def _image_token_stream(
-        self, images: Sequence[Image.Image], *, device: DeviceUsed
+        self,
+        batches: Iterator[_ImageBatch],
+        prep: Executor,
+        *,
+        device: DeviceUsed,
     ) -> Iterator[list[tuple[int, Any, list[int]]]]:
-        _ = device
-        self.seen.extend(img.copy() for img in images)
-        yield [(idx, None, [1, 2, 2]) for idx in range(len(images))]
+        _ = prep, device
+        for batch in batches:
+            self.seen.extend(img.copy() for _, img in batch)
+            yield [(idx, None, [1, 2, 2]) for idx, _ in batch]
 
 
 @pytest.fixture

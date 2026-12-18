@@ -8,7 +8,8 @@ from __future__ import annotations
 import io
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 
@@ -282,21 +283,30 @@ class _FakeImageModel:
     """OmniEVIE stand-in for image batches: each image becomes 4 visual tokens whose first
     dimension is the image's red channel, so tests can tell which image a token set came from.
 
-    ``before_run(batch_index)`` runs at the start of each forward pass.
+    ``before_run(batch_index)`` runs at the start of each forward pass, and
+    ``before_preprocess(batch_index)`` at the start of each batch's preprocessing.
     """
 
     image_token_id = IMAGE_TOKEN_ID
 
-    def __init__(self, before_run: Callable[[int], None] | None = None) -> None:
+    def __init__(
+        self,
+        before_run: Callable[[int], None] | None = None,
+        before_preprocess: Callable[[int], None] | None = None,
+    ) -> None:
         self.processor = self
         self.batches: list[tuple[tuple[int, int], int]] = []
         self.batch_tags: list[list[int]] = []
         self._before_run = before_run
+        self._before_preprocess = before_preprocess
 
     def document_images(self, images: list[Image.Image]) -> dict[str, Any]:
+        if self._before_preprocess is not None:
+            self._before_preprocess(len(self.batches))
         sizes = {im.size for im in images}
         assert len(sizes) == 1, f"mixed sizes in one forward batch: {sizes}"
         tags = [int(np.asarray(im)[0, 0, 0]) for im in images]
+        batch = len(self.batches)
         self.batches.append((images[0].size, len(images)))
         self.batch_tags.append(tags)
         # A small synthetic grid (4x4 -> 4 visual tokens) while preserving im.size.
@@ -309,11 +319,13 @@ class _FakeImageModel:
             "attention_mask": _FakeArray(np.ones((n, 6), dtype=np.int64)),
             "image_grid_thw": _FakeArray(np.tile(np.array([[1, 4, 4]], dtype=np.int64), (n, 1))),
             "_tags": np.array(tags, dtype=np.float32),
+            "_batch": batch,
         }
 
     def _run(self, enc: dict[str, Any]) -> _FakeArray:
+        # The batch travels in ``enc``: the next batch may already be preprocessed.
         if self._before_run is not None:
-            self._before_run(len(self.batches) - 1)
+            self._before_run(enc["_batch"])
         tags: np.ndarray = enc["_tags"]
         out = np.zeros((len(tags), 6, 4), dtype=np.float32)
         out[:, :, 0] = tags[:, None]
@@ -560,6 +572,213 @@ def test_image_bytes_keep_per_file_errors_and_order(
     caller = threading.current_thread().name
     assert decode_threads
     assert decode_threads == {caller} if workers == 0 else caller not in decode_threads
+
+
+def _wait(event: threading.Event, what: str) -> None:
+    assert event.wait(timeout=5.0), what
+
+
+def test_next_batch_preprocesses_while_the_gpu_runs_the_current_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """media-index#77: batch N+1's preprocessing runs during forward N. Forward N waits for
+    preprocessing N+1 to start, and preprocessing N+1 waits for forward N to start, so the
+    test fails unless they overlap."""
+    _fake_pooling(monkeypatch, _tag_pool)
+    lock = threading.Lock()
+    preprocess_started: dict[int, threading.Event] = {}
+    forward_started: dict[int, threading.Event] = {}
+    prep_threads: set[str] = set()
+
+    def event(events: dict[int, threading.Event], key: int) -> threading.Event:
+        with lock:
+            return events.setdefault(key, threading.Event())
+
+    def before_preprocess(batch: int) -> None:
+        prep_threads.add(threading.current_thread().name)
+        event(preprocess_started, batch).set()
+        if batch > 0:
+            _wait(event(forward_started, batch - 1), f"preprocess {batch} ran before forward")
+
+    def before_run(batch: int) -> None:
+        event(forward_started, batch).set()
+        if batch < len(specs) - 1:
+            _wait(event(preprocess_started, batch + 1), f"forward {batch} blocked preprocess")
+
+    specs = [(640, 480, 10), (800, 600, 20), (1024, 768, 30), (1280, 960, 40)]
+    model = _FakeImageModel(before_run, before_preprocess)
+    records = _fake_backend(model).encode_images_multi_vector(_tagged_images(specs))
+
+    assert sorted(model.batch_tags) == [[10], [20], [30], [40]]
+    assert [r.to_bytes() for r in records] == [
+        record_from_unit_vectors(
+            _tag_pool(_FakeArray(np.full((4, 4), t)), [1, 4, 4]).numpy()
+        ).to_bytes()
+        for _, _, t in specs
+    ]
+    assert threading.current_thread().name not in prep_threads
+
+
+def test_first_forward_starts_before_later_images_finish_decoding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """media-index#77: an image that runs alone in its forward pass goes to the GPU as soon as
+    it is decoded; the last image's decode waits for the first forward to start."""
+    _fake_pooling(monkeypatch, _tag_pool)
+    from media_index import omnievie_backend
+    from media_index.transformers_backend import decode_upright_rgb as real_decode
+
+    first_forward = threading.Event()
+
+    def decode(raw: bytes) -> Image.Image:
+        image = real_decode(raw)
+        if int(np.asarray(image)[0, 0, 0]) == 40:
+            _wait(first_forward, "every decode had to finish before the first forward")
+        return image
+
+    def before_run(batch: int) -> None:
+        if batch == 0:
+            first_forward.set()
+
+    monkeypatch.setattr(omnievie_backend, "decode_upright_rgb", decode)
+    # 1700x2200 pages exceed half the default token budget: one per forward pass.
+    items = [(str(tag), _png(tag, (1700, 2200))) for tag in (10, 20, 30, 40)]
+    model = _FakeImageModel(before_run)
+    records, errors = _fake_backend(model).encode_image_bytes_with_records(items)
+    assert not errors
+    assert list(records) == ["10", "20", "30", "40"]
+    assert model.batch_tags == [[10], [20], [30], [40]]
+
+
+@pytest.mark.parametrize("workers", [0, 4])
+def test_forward_batches_match_the_size_buckets_whatever_decodes_fail(
+    monkeypatch: pytest.MonkeyPatch, workers: int
+) -> None:
+    """Every image runs in the batch the #65 serial path gave it: same-size groups in input
+    order, cut at each size's batch limit, after leaving out images that fail to decode."""
+    _fake_pooling(monkeypatch, _tag_pool)
+    small, page = (500, 375), (1700, 2200)  # limits 8 and 1 at the default budget
+    sizes = [small, page, small, small, None, small, page, (640, 480), small, small]
+    sizes += [small, small, None, small, small, (640, 480)]
+    items = [
+        (str(i), b"not an image" if size is None else _png(100 + i, size))
+        for i, size in enumerate(sizes)
+    ]
+    model = _FakeImageModel()
+    records, errors = _fake_backend(model, pool_workers=workers).encode_image_bytes_with_records(
+        items
+    )
+    assert list(errors) == ["4", "12"]
+    assert list(records) == [str(i) for i, size in enumerate(sizes) if size is not None]
+    assert sorted(model.batch_tags) == sorted(
+        [
+            [100, 102, 103, 105, 108, 109, 110, 111],  # first eight 500x375, failures left out
+            [113, 114],
+            [101],
+            [106],
+            [107, 115],
+        ]
+    )
+
+
+class _ExclusiveProcessorModel(_FakeImageModel):
+    """Fails when two threads are inside the processor or tokenizer at once, as the shared
+    fast tokenizer's padding state requires."""
+
+    padding_side = "left"
+
+    def __init__(self, before_text_run: Callable[[], None]) -> None:
+        super().__init__()
+        self.tokenizer = self
+        self._inside = threading.Lock()
+        self._before_text_run = before_text_run
+        self.overlaps = 0
+
+    @contextmanager
+    def _exclusive(self) -> Iterator[None]:
+        if not self._inside.acquire(blocking=False):
+            self.overlaps += 1
+            self._inside.acquire()
+        try:
+            time.sleep(0.002)
+            yield
+        finally:
+            self._inside.release()
+
+    def document_images(self, images: list[Image.Image]) -> dict[str, Any]:
+        with self._exclusive():
+            return super().document_images(images)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Both the tokenizer (``texts``) and the inner processor (``text=``)."""
+        with self._exclusive():
+            texts = args[0] if args else kwargs["text"]
+            n = len(texts)
+            return {
+                "input_ids": [[1] * 4 for _ in texts],
+                "attention_mask": _FakeArray(np.ones((n, 4), dtype=np.int64)),
+                "_text": True,
+            }
+
+    def _run(self, enc: dict[str, Any]) -> _FakeArray:
+        if "_text" in enc:
+            self._before_text_run()
+            return _FakeArray(np.ones((enc["attention_mask"].shape[0], 4, 8), dtype=np.float32))
+        return super()._run(enc)
+
+
+def test_image_preprocessing_shares_the_processor_lock_but_not_the_model_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """media-index#77: image preprocessing runs while another thread's text forward holds the
+    model, yet never inside the processor or tokenizer alongside the text path."""
+    import sys
+
+    monkeypatch.setitem(
+        sys.modules,
+        "omnievie",
+        SimpleNamespace(
+            pooling=SimpleNamespace(image=_tag_pool),
+            prompts=SimpleNamespace(AUG_TOKEN=" <aug>", AUG_COUNT=1),
+        ),
+    )
+    image_preprocessed = threading.Event()
+    text_forwarding = threading.Event()
+
+    def before_text_run() -> None:
+        text_forwarding.set()
+        _wait(image_preprocessed, "the text forward pass blocked image preprocessing")
+
+    model = _ExclusiveProcessorModel(before_text_run)
+    original = model.document_images
+
+    def document_images(images: list[Image.Image]) -> dict[str, Any]:
+        enc = original(images)
+        if text_forwarding.is_set():
+            image_preprocessed.set()
+        return enc
+
+    model.document_images = document_images  # type: ignore[method-assign]
+    backend = _fake_backend(model)
+    errors: list[BaseException] = []
+
+    def texts() -> None:
+        try:
+            for _ in range(5):
+                assert len(backend.text_token_vectors(["a", "bb", "ccc"])) == 3
+        except BaseException as exc:
+            errors.append(exc)
+
+    text_thread = threading.Thread(target=texts)
+    text_thread.start()
+    _wait(text_forwarding, "the text path never reached its forward pass")
+    specs = [(640 + 32 * i, 480, i) for i in range(6)]
+    records = backend.encode_images_multi_vector(_tagged_images(specs))
+    text_thread.join(timeout=10.0)
+    assert not text_thread.is_alive(), "the text path deadlocked"
+    assert not errors, errors
+    assert len(records) == len(specs)
+    assert model.overlaps == 0
 
 
 def test_real_ward_pooling_is_identical_on_worker_threads() -> None:
