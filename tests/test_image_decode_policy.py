@@ -6,6 +6,7 @@ import io
 import re
 import sqlite3
 import threading
+import tracemalloc
 import zlib
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -181,6 +182,7 @@ def _picture_ending_after_rows(
     end_marker: bool = True,
     restart_intervals: bool = True,
     zero_padded: bool = False,
+    zero_hole: bool = False,
 ) -> Callable[[], bytes]:
     """The picture with scan data for its first ``rows`` rows, then an end-of-image marker.
 
@@ -189,7 +191,7 @@ def _picture_ending_after_rows(
     cut falls where the data of a picture ``rows`` high ends, less its last byte, which also
     holds the first bits of the next row. Without ``end_marker`` the file stops there, as a
     download cut off; with ``zero_padded``, zero bytes to the picture's full length follow
-    instead of the marker.
+    instead of the marker; with ``zero_hole``, zero bytes then the picture's real tail.
     """
 
     def make() -> bytes:
@@ -208,13 +210,27 @@ def _picture_ending_after_rows(
             assert not optimize, "optimized tables differ between the two pictures"
             top = _picture_jpeg(height=rows, subsampling=subsampling)
             cut = start + len(top) - _scan_data_start(top) - len(b"\xff\xd9") - 1
-        return raw[:cut] + _after_cut(raw, cut, end_marker=end_marker, zero_padded=zero_padded)
+        return raw[:cut] + _after_cut(
+            raw, cut, end_marker=end_marker, zero_padded=zero_padded, zero_hole=zero_hole
+        )
 
     return make
 
 
-def _after_cut(raw: bytes, cut: int, *, end_marker: bool, zero_padded: bool) -> bytes:
-    """What follows JPEG ``raw`` cut at ``cut``: zeros to its length, its end marker, or none."""
+#: Bytes at the end of a file that a multi-part download fetched before it stopped.
+_REAL_TAIL = 4096
+
+
+def _after_cut(
+    raw: bytes, cut: int, *, end_marker: bool, zero_padded: bool, zero_hole: bool = False
+) -> bytes:
+    """What follows JPEG ``raw`` cut at ``cut``: zeros to its length, its end marker, or none.
+
+    With ``zero_hole``, zeros up to its last ``_REAL_TAIL`` bytes, then those bytes, as a
+    download in several parts at once leaves a file it reserved at full size.
+    """
+    if zero_hole:
+        return bytes(len(raw) - _REAL_TAIL - cut) + raw[-_REAL_TAIL:]
     if zero_padded:
         return bytes(len(raw) - cut)
     return b"\xff\xd9" if end_marker else b""
@@ -228,17 +244,28 @@ def _picture_ending_after_scan_bytes(
     scan: int = 0,
     end_marker: bool = True,
     zero_padded: bool = False,
+    zero_hole: bool = False,
+    optimize: bool = False,
+    restart_marker_rows: int = 0,
 ) -> Callable[[], bytes]:
     """The picture cut ``scan_bytes`` into its scan numbered ``scan``, then an end-of-image marker.
 
     Without ``end_marker`` the file stops there, as a download cut off; with ``zero_padded``,
-    zero bytes to the picture's full length follow instead of the marker.
+    zero bytes to the picture's full length follow instead of the marker; with ``zero_hole``,
+    zero bytes then the picture's real tail.
     """
 
     def make() -> bytes:
-        raw = _picture_jpeg(progressive=progressive, subsampling=subsampling)
+        raw = _picture_jpeg(
+            progressive=progressive,
+            subsampling=subsampling,
+            optimize=optimize,
+            restart_marker_rows=restart_marker_rows,
+        )
         cut = _scan_data_start(raw, scan) + scan_bytes
-        return raw[:cut] + _after_cut(raw, cut, end_marker=end_marker, zero_padded=zero_padded)
+        return raw[:cut] + _after_cut(
+            raw, cut, end_marker=end_marker, zero_padded=zero_padded, zero_hole=zero_hole
+        )
 
     return make
 
@@ -290,6 +317,51 @@ def _arithmetic_gradient_cut_in_its_second_conditioning_table() -> bytes:
     """
     raw = _ARITHMETIC_GRADIENT
     return raw[: raw.index(b"\xff\xcc", raw.index(b"\xff\xda")) + 3]
+
+
+def _picture_with_third_quarter_after_scan_bytes(scan_bytes: int) -> bytes:
+    """A download in four parts at once that got the first ``scan_bytes`` and the third part.
+
+    Zero bytes stand for the rest of the file, which its download tool reserved at full size.
+    """
+    raw = _picture_jpeg()
+    cut = _scan_data_start(raw) + scan_bytes
+    quarter = len(raw) // 4
+    return b"".join(
+        (
+            raw[:cut],
+            bytes(2 * quarter - cut),
+            raw[2 * quarter : 3 * quarter],
+            bytes(len(raw) - 3 * quarter),
+        )
+    )
+
+
+def _picture_with_hole_after_scan_bytes(scan_bytes: int, hole: int) -> bytes:
+    """The picture, optimized with restart intervals, with ``hole`` zero bytes in place of data.
+
+    The hole, past the 1 KiB minimum, is longer than the zero bytes one restart interval codes
+    but shorter than those the whole scan could, so only the interval bounds it.
+    """
+    raw = _picture_jpeg(optimize=True, restart_marker_rows=1)
+    cut = _scan_data_start(raw) + scan_bytes
+    return raw[:cut] + bytes(hole) + raw[cut + hole :]
+
+
+def _without_huffman_tables(raw: bytes) -> bytes:
+    """JPEG bytes without their DHT segments, which libjpeg then decodes with its standard ones."""
+    while (at := raw.find(b"\xff\xc4", 0, _scan_data_start(raw))) >= 0:
+        raw = raw[:at] + raw[at + 2 + int.from_bytes(raw[at + 2 : at + 4], "big") :]
+    return raw
+
+
+def _with_detailed_tables_first(raw: bytes) -> bytes:
+    """JPEG bytes whose header first defines AC table 0 with a detailed first code, 0/1.
+
+    The file's own tables replace it, as libjpeg reads them later.
+    """
+    table = bytes([0x10, 0, 1, *bytes(14), 0x01])
+    return raw[:2] + b"\xff\xc4" + (2 + len(table)).to_bytes(2, "big") + table + raw[2:]
 
 
 def _gradient_over_black_rows_cut_in_second_scan(*, end_marker: bool = True) -> bytes:
@@ -415,6 +487,31 @@ CUT_OFF_IN_FIRST_BAND: dict[str, Callable[[], bytes]] = {
     "progressive_8_scan_bytes_zero_padded": _picture_ending_after_scan_bytes(
         8, progressive=True, zero_padded=True
     ),
+    # libjpeg decodes the zeros as more MCUs, then the real tail as the MCUs after them.
+    "8_scan_bytes_zero_hole": _picture_ending_after_scan_bytes(8, zero_hole=True),
+    "200_scan_bytes_444_zero_hole": _picture_ending_after_scan_bytes(
+        200, subsampling=0, zero_hole=True
+    ),
+    "200_scan_bytes_optimized_tables_zero_hole": _picture_ending_after_scan_bytes(
+        200, optimize=True, zero_hole=True
+    ),
+    "200_scan_bytes_with_restarts_zero_hole": _picture_ending_after_scan_bytes(
+        200, restart_marker_rows=1, zero_hole=True
+    ),
+    "32_rows_zero_hole": _picture_ending_after_rows(32, zero_hole=True),
+    "32_rows_optimized_tables_zero_hole": _picture_ending_after_rows(
+        32, optimize=True, zero_hole=True
+    ),
+    "32_rows_no_restarts_zero_hole": _picture_ending_after_rows(
+        32, restart_intervals=False, zero_hole=True
+    ),
+    "200_scan_bytes_and_third_quarter": lambda: _picture_with_third_quarter_after_scan_bytes(200),
+    "8_scan_bytes_then_2_kib_hole_with_restarts": lambda: _picture_with_hole_after_scan_bytes(
+        8, 2048
+    ),
+    "8_scan_bytes_zero_hole_standard_tables_left_out": lambda: _without_huffman_tables(
+        _picture_ending_after_scan_bytes(8, zero_hole=True)()
+    ),
 }
 #: The picture whose data stops past its first band: the rows it holds are worth embedding.
 ENDING_PAST_FIRST_BAND: dict[str, Callable[[], bytes]] = {
@@ -433,6 +530,62 @@ ENDING_PAST_FIRST_BAND: dict[str, Callable[[], bytes]] = {
         48, restart_intervals=False, zero_padded=True
     ),
 }
+#: The picture with a zero hole past its first band, and the download cut where the hole starts:
+#: the real tail, which libjpeg decodes as the MCUs after the hole, is left out.
+WITH_ZERO_HOLE: dict[str, tuple[Callable[[], bytes], Callable[[], bytes]]] = {
+    "240_rows": (
+        _picture_ending_after_rows(240, end_marker=False),
+        _picture_ending_after_rows(240, zero_hole=True),
+    ),
+    "360_rows_444_no_restarts": (
+        _picture_ending_after_rows(360, subsampling=0, restart_intervals=False, end_marker=False),
+        _picture_ending_after_rows(360, subsampling=0, restart_intervals=False, zero_hole=True),
+    ),
+    "48_rows_optimized_tables": (
+        _picture_ending_after_rows(48, optimize=True, end_marker=False),
+        _picture_ending_after_rows(48, optimize=True, zero_hole=True),
+    ),
+    "48_rows_no_restarts": (
+        _picture_ending_after_rows(48, restart_intervals=False, end_marker=False),
+        _picture_ending_after_rows(48, restart_intervals=False, zero_hole=True),
+    ),
+}
+#: Intact JPEGs whose scan data holds long runs of zero bytes: optimized tables code a uniform
+#: area with their first codes, all zero bits.
+WITH_LONG_ZERO_RUNS: dict[str, Callable[[], bytes]] = {
+    "white_optimized_tables": lambda: _optimized_jpeg(np.full((480, 640, 3), 255, np.uint8)),
+    "white_grey_optimized_tables": lambda: _optimized_jpeg(np.full((480, 640), 255, np.uint8)),
+    "picture_optimized_tables_444": lambda: _picture_jpeg(optimize=True, subsampling=0),
+    "large_white_optimized_tables": lambda: _optimized_jpeg(
+        np.full((2048, 2048, 3), 255, np.uint8)
+    ),
+    # One component sampled 2x2, coded a block at a time: 4800 MCUs, not 1200.
+    "white_grey_sampled_2x2_optimized_tables": lambda: _with_sampling_factors(
+        _optimized_jpeg(np.full((480, 640), 255, np.uint8)), 0x22
+    ),
+    "white_optimized_tables_after_replaced_table": lambda: _with_detailed_tables_first(
+        _optimized_jpeg(np.full((480, 640, 3), 255, np.uint8))
+    ),
+    # Each restart interval of 1000 white MCUs codes as 1500 zero bytes.
+    "large_white_optimized_tables_with_restarts": lambda: _optimized_jpeg(
+        np.full((2048, 2048, 3), 255, np.uint8), restart_marker_blocks=1000
+    ),
+}
+
+
+def _optimized_jpeg(pixels: np.ndarray, *, restart_marker_blocks: int = 0) -> bytes:
+    """JPEG bytes with Huffman tables optimized for ``pixels``."""
+    buf = io.BytesIO()
+    Image.fromarray(pixels).save(
+        buf,
+        format="JPEG",
+        quality=95,
+        optimize=True,
+        restart_marker_blocks=restart_marker_blocks,
+    )
+    return buf.getvalue()
+
+
 #: The picture cut inside the tables or header before one of its later scans, as the arguments
 #: ``marker``, ``scan``, ``into`` and ``subsampling`` of ``_picture_cut_in_segment_before_scan``.
 CUT_BETWEEN_SCANS: dict[str, tuple[int, int, int, int]] = {
@@ -661,6 +814,83 @@ def test_backend_decodes_jpeg_followed_by_data_as_the_jpeg_alone(
     assert decoded[0][1].tobytes() == qwen_backend.decode_image_rgb(jpeg()).tobytes()
 
 
+@pytest.mark.parametrize(("cut", "file"), WITH_ZERO_HOLE.values(), ids=WITH_ZERO_HOLE)
+def test_backend_decodes_jpeg_with_a_zero_hole_as_the_download_cut_there(
+    qwen_backend: TransformersLayoutBackend,
+    cut: Callable[[], bytes],
+    file: Callable[[], bytes],
+) -> None:
+    decoded, errors = qwen_backend._decode_images_batch([("img", file())])
+    assert errors == {}
+    assert [key for key, _ in decoded] == ["img"]
+    assert decoded[0][1].tobytes() == qwen_backend.decode_image_rgb(cut()).tobytes()
+
+
+@pytest.mark.parametrize(
+    ("dc", "ac", "block"),
+    [
+        # libjpeg's standard luminance tables: 63 AC coefficients of -1, each 2 + 1 bits.
+        ((2, 0x00), (2, 0x01), (2 + 63 * 3, False)),
+        # Its standard chrominance tables: DC unchanged, then end of block.
+        ((2, 0x00), (2, 0x00), (4, True)),
+        # A DC step of -1, then four runs of 16 zero coefficients.
+        ((1, 0x01), (3, 0xF0), (1 + 1 + 4 * 3, True)),
+        # A coefficient of -3 after 14 zeros, at 15, 30, 45 and 60.
+        ((2, 0x00), (4, 0xE2), (2 + 5 * 6, False)),
+    ],
+    ids=["standard_luminance", "standard_chrominance", "dc_step_and_zrl", "sparse_detail"],
+)
+def test_blocks_decoded_from_zero_bits(
+    dc: tuple[int, int], ac: tuple[int, int], block: tuple[int, bool]
+) -> None:
+    assert imaging._zero_coded_block(dc, ac) == block
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        _picture_ending_after_scan_bytes(8, zero_hole=True),
+        _picture_ending_after_scan_bytes(8, subsampling=0, restart_marker_rows=1, zero_hole=True),
+    ],
+    ids=["4:2:0", "4:4:4_with_restarts"],
+)
+def test_zero_hole_search_reads_any_header_without_raising(make: Callable[[], bytes]) -> None:
+    raw = make()
+    assert imaging._zero_hole(raw) is not None
+    for at in range(2, _scan_data_start(raw)):
+        for value in (0x00, 0x01, 0x11, 0x44, 0xFF, raw[at] ^ 0x80):
+            imaging._zero_hole(raw[:at] + bytes([value]) + raw[at + 1 :])
+        imaging._zero_hole(raw[:at] + bytes(len(raw) - _REAL_TAIL - at) + raw[-_REAL_TAIL:])
+
+
+def test_zero_hole_search_skips_a_scan_whose_table_is_redefined_empty() -> None:
+    raw = _picture_ending_after_scan_bytes(8, zero_hole=True)()
+    sos = raw.index(b"\xff\xda")
+    empty = b"\xff\xc4\x00\x13\x10" + bytes(16)
+    assert imaging._zero_coded_scan(raw[:sos] + empty + raw[sos:]) is None
+
+
+def test_zero_hole_search_stays_within_the_scan_data_for_any_declared_size() -> None:
+    raw = _with_frame_size(_optimized_jpeg(np.full((480, 640, 3), 255, np.uint8)), (65535, 65535))
+    tracemalloc.start()
+    try:
+        assert imaging._zero_hole(raw) is None
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 1024 * 1024
+
+
+@pytest.mark.parametrize("make", WITH_LONG_ZERO_RUNS.values(), ids=WITH_LONG_ZERO_RUNS)
+def test_backend_decodes_intact_jpeg_with_long_zero_runs_whole(
+    qwen_backend: TransformersLayoutBackend, make: Callable[[], bytes]
+) -> None:
+    raw = make()
+    assert bytes(imaging._MIN_ZERO_HOLE) in raw[_scan_data_start(raw) :]
+    with Image.open(io.BytesIO(raw)) as img:
+        assert qwen_backend.decode_image_rgb(raw).tobytes() == img.convert("RGB").tobytes()
+
+
 def test_decodes_outside_embedding_stay_strict() -> None:
     assert not ImageFile.LOAD_TRUNCATED_IMAGES
     with Image.open(io.BytesIO(_truncated_jpeg())) as img, pytest.raises(OSError):
@@ -803,6 +1033,8 @@ async def test_indexer_records_jpeg_whose_scan_data_ends_in_its_first_band(
     zero_padded.write_bytes(
         _picture_ending_after_rows(32, restart_intervals=False, zero_padded=True)()
     )
+    zero_hole = root / "32_rows_zero_hole.jpg"
+    zero_hole.write_bytes(_picture_ending_after_rows(32, restart_intervals=False, zero_hole=True)())
     (root / "three_quarters.jpg").write_bytes(_picture_ending_after_rows(360, subsampling=0)())
 
     res = await _stub_indexer(store).index_folders([str(root)])
@@ -813,6 +1045,7 @@ async def test_indexer_records_jpeg_whose_scan_data_ends_in_its_first_band(
         str(cut_off): "image file is truncated (0 bytes not processed)",
         # The count of unread bytes is the same as for this cut left unpadded.
         str(zero_padded): "image file is truncated (5 bytes not processed)",
+        str(zero_hole): "image file is truncated (5 bytes not processed)",
     }
 
 

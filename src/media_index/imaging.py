@@ -7,8 +7,9 @@ tolerance from a module global, which is replaced with a flag that each thread s
 from __future__ import annotations
 
 import io
+import math
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from typing import IO, NamedTuple
 
@@ -50,6 +51,24 @@ _RESTART_MARKERS = range(0xD0, 0xD8)
 _FIRST_RESYNC_STOP = 0xC0
 #: Start-of-frame markers: every 0xCn but DHT (C4), JPG (C8) and DAC (CC).
 _FRAME_MARKERS = frozenset(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
+#: Frame markers of the sequential Huffman-coded JPEGs whose zero holes ``_zero_hole`` finds.
+_HUFFMAN_SEQUENTIAL_FRAMES = frozenset({0xC0, 0xC1})
+#: Fewest zero bytes in a row read as a hole in scan data: holes left by downloads span whole
+#: parts of a file, and shorter runs are left to the decode.
+_MIN_ZERO_HOLE = 1024
+#: Bits a zero run in coded data may hold besides MCUs decoded from zero bits: the end of the
+#: code it starts in, the start of the code it ends in, and the byte a stuffed ``FF 00`` adds.
+_ZERO_RUN_SLACK_BITS = 64
+#: How much longer than coded data can hold a zero run must be to be read as a hole.
+_ZERO_RUN_MARGIN = 1.25
+#: First codes, as ``_first_codes`` gives them, of the standard tables libjpeg decodes with
+#: when a file defines none, as Motion-JPEG frames do: DC and AC, luminance and chrominance.
+_STANDARD_FIRST_CODES: dict[int, tuple[int, int] | None] = {
+    0x00: (2, 0x00),
+    0x01: (2, 0x00),
+    0x10: (2, 0x01),
+    0x11: (2, 0x00),
+}
 #: Markers libjpeg reads after a scan's data besides EOI: tables (DHT, DAC, DQT), DNL, DRI, SOS,
 #: COM and APP0 to APP15. Any other stops its decode with an error.
 _MARKERS_AFTER_SCAN = frozenset({0xC4, 0xCC, 0xDB, 0xDC, 0xDD, 0xDA, 0xFE, *range(0xE0, 0xF0)})
@@ -107,10 +126,10 @@ def open_image_for_embedding(raw: bytes) -> ImageFile.ImageFile:
     it is refused with ``SCAN_DATA_ENDS_EARLY`` when it has one scan whose data held no more
     than the first band of rows. Damaged files in other formats are refused, as before.
 
-    A JPEG that ends in zero bytes is judged as cut off where they start, as
-    ``_without_zero_padding`` explains.
+    A JPEG that ends in zero bytes, or whose scan data holds a hole of them, is judged as cut
+    off where they start, as ``_before_zero_fill`` explains.
     """
-    raw = _without_zero_padding(raw)
+    raw = _before_zero_fill(raw)
     img = _open_reduced(raw)
     try:
         img.load()
@@ -126,15 +145,18 @@ def open_image_for_embedding(raw: bytes) -> ImageFile.ImageFile:
     return img
 
 
-def _without_zero_padding(raw: bytes) -> bytes:
-    """``raw`` without the zero bytes it ends with, when it is a JPEG; other formats unchanged.
+def _before_zero_fill(raw: bytes) -> bytes:
+    """A JPEG's bytes up to the zero bytes it ends with, or a zero hole; other formats unchanged.
 
     Some download tools reserve a file's full size up front, so a JPEG download that stops
     early holds its data, then zero bytes to that size. libjpeg decodes the zeros as more MCUs,
     each coded with its tables' first codes, and reports no error. Without them, the file is
     judged as the download cut off that it is. Zeros after the end-of-image marker, or after
     data that follows it, such as an MPO's further pictures, are never decoded, so dropping
-    them changes nothing.
+    them changes nothing. A tool that fetches several parts at once can also leave zeros
+    between the parts it got, such as the start of the file and its end: libjpeg decodes the
+    end as the MCUs after the zeros. The file is cut where such a ``_zero_hole`` starts, so it
+    is judged as that cut download, and the end, decoded in the wrong place, is left out.
 
     Limit: zero bytes that belong to the file, such as a scan header's last byte or coded data,
     are dropped too, so the file is judged as cut that many bytes earlier. With optimized
@@ -144,7 +166,199 @@ def _without_zero_padding(raw: bytes) -> bytes:
     # Other formats may end in zero bytes that hold data, such as a TIFF's last IFD offset.
     if not raw.startswith(_JPEG_SIGNATURE):
         return raw
-    return raw.rstrip(b"\0")
+    raw = raw.rstrip(b"\0")
+    hole = _zero_hole(raw)
+    return raw if hole is None else raw[:hole]
+
+
+def _zero_hole(raw: bytes) -> int | None:
+    """Where the data of a JPEG's first scan holds more zero bytes in a row than it can code.
+
+    Every code made of zero bits is its table's first, so zero bytes in scan data decode as one
+    MCU over and over, which ``_zero_coded_mcu`` measures. Optimized tables usually make that
+    MCU uniform, so a uniform area codes as zero bytes, at most every MCU of the scan, or of one
+    restart interval, as restart markers are not zero. Other tables give it detail, such as
+    libjpeg's standard tables, which make all 63 AC coefficients of its luminance blocks -1.
+    A run longer than those MCUs, by ``_ZERO_RUN_MARGIN``, and than ``_MIN_ZERO_HOLE``, is a
+    hole. Only a sequential Huffman-coded JPEG is read. None when it has no hole, or its header
+    is inconsistent.
+
+    Limits:
+    - That coded data holds less than one detailed MCU of zero bytes in a row is measured, not
+      proven. Of 7,395 JPEGs from photos, textures and banners, those with detailed MCUs held
+      10 zero bytes in a row at most. A texture made for it breaks it: a faint 8x8 tile, saved
+      at quality 100 so that every block quantizes to that detail, codes as zero bytes alone,
+      and is refused as cut where its scan data starts.
+    - A hole is missed when it is shorter than the zero bytes coded data could hold: with
+      uniform MCUs, that grows with the picture, to megabytes in the largest.
+    - Zero bytes of the file's own read as a hole would cut it there: one whose hole starts past
+      its first band of rows is embedded as the rows before it, without an error.
+    - A hole in a progressive or multi-scan file's later scans is not looked for.
+    """
+    # Most files hold no run this long anywhere; the walk of their markers is skipped.
+    if raw.find(bytes(_MIN_ZERO_HOLE)) < 0:
+        return None
+    scan = _zero_coded_scan(raw)
+    if scan is None:
+        return None
+    # A run may also end the MCU it starts in and start the one it ends in.
+    coded_bits = (scan.mcu.most + 2) * scan.mcu.bits + _ZERO_RUN_SLACK_BITS
+    shortest = max(_MIN_ZERO_HOLE, math.floor(_ZERO_RUN_MARGIN * coded_bits / 8) + 1)
+    if shortest > scan.data_end - scan.data_start:
+        return None  # A header may declare a size whose run no file could hold.
+    hole = raw.find(bytes(shortest), scan.data_start, scan.data_end)
+    return None if hole < 0 else hole
+
+
+class _ZeroCodedMcu(NamedTuple):
+    """The MCU a scan's data decodes from zero bits, and how often coded data repeats it."""
+
+    #: Bits it takes.
+    bits: int
+    #: The most of it in a row in coded data: every MCU of the scan, or of one restart
+    #: interval, when it is uniform, or 1 when it has detail.
+    most: int
+
+
+class _ZeroCodedBlock(NamedTuple):
+    """A block decoded from zero bits."""
+
+    #: Bits it takes.
+    bits: int
+    #: Whether all its AC coefficients are zero.
+    uniform: bool
+
+
+class _ZeroCodedScan(NamedTuple):
+    """A sequential Huffman-coded scan's data, and how it decodes zero bits."""
+
+    #: Offset of the scan's first byte of entropy-coded data.
+    data_start: int
+    #: Offset of the marker that ends the scan's data, or of the end of the file.
+    data_end: int
+    mcu: _ZeroCodedMcu
+
+
+def _zero_coded_scan(raw: bytes) -> _ZeroCodedScan | None:
+    """A sequential Huffman-coded JPEG's first scan, read with the tables in effect at it.
+
+    Reads the markers as ``_markers`` walks them. None when the frame is of another kind, or no
+    scan, or no frame or table it uses, comes before the walk ends.
+    """
+    first_codes = dict(_STANDARD_FIRST_CODES)
+    restart_interval = 0
+    frame: bytes | None = None
+    for marker in _markers(raw):
+        if marker.ends_decode or marker.cut:
+            return None
+        if marker.code in _FRAME_MARKERS and frame is None:
+            if marker.code not in _HUFFMAN_SEQUENTIAL_FRAMES:
+                return None
+            frame = raw[marker.start : marker.end]
+        elif marker.code == 0xC4:
+            first_codes.update(_first_codes(raw[marker.start + 4 : marker.end]))
+        elif marker.code == 0xDD:
+            restart_interval = int.from_bytes(raw[marker.start + 4 : marker.start + 6], "big")
+        elif marker.code == 0xDA:
+            if frame is None:
+                return None
+            scan = raw[marker.start : marker.end]
+            mcu = _zero_coded_mcu(frame, scan, first_codes, restart_interval)
+            if mcu is None:
+                return None
+            data_end = len(raw) if marker.data is None else marker.data.end
+            return _ZeroCodedScan(marker.end, data_end, mcu)
+    return None
+
+
+def _zero_coded_mcu(
+    frame: bytes,
+    scan: bytes,
+    first_codes: Mapping[int, tuple[int, int] | None],
+    restart_interval: int,
+) -> _ZeroCodedMcu | None:
+    """The MCU a scan's data decodes from zero bits.
+
+    ``frame`` and ``scan`` are the frame and scan headers' segments, from their markers, and
+    ``first_codes`` holds the ``_first_codes`` of the tables in effect. None when a component or
+    table the scan uses is missing, or the frame declares no size or sampling factors libjpeg
+    refuses.
+    """
+    if len(frame) < 10 or len(frame) < 10 + 3 * frame[9]:
+        return None
+    if len(scan) < 5 or len(scan) < 5 + 2 * scan[4]:
+        return None
+    height = int.from_bytes(frame[5:7], "big")
+    width = int.from_bytes(frame[7:9], "big")
+    sampling = {
+        frame[at]: (frame[at + 1] >> 4, frame[at + 1] & 15)
+        for at in range(10, 10 + 3 * frame[9], 3)
+    }
+    if not height or not width or not sampling:
+        return None
+    if any(not 1 <= f <= 4 for factors in sampling.values() for f in factors):
+        return None
+    components = range(5, 5 + 2 * scan[4], 2)
+    if not components:
+        return None
+    bits = 0
+    uniform = True
+    for at in components:
+        dc = first_codes.get(scan[at + 1] >> 4)
+        ac = first_codes.get(0x10 | scan[at + 1] & 15)
+        block = None if dc is None or ac is None else _zero_coded_block(dc, ac)
+        if scan[at] not in sampling or block is None:
+            return None
+        h, v = sampling[scan[at]]
+        bits += block.bits * (h * v if len(components) > 1 else 1)
+        uniform = uniform and block.uniform
+    if not uniform:
+        return _ZeroCodedMcu(bits, 1)
+    h_max = max(h for h, _ in sampling.values())
+    v_max = max(v for _, v in sampling.values())
+    if len(components) > 1:
+        mcus = -(-width // (8 * h_max)) * -(-height // (8 * v_max))
+    else:
+        # A scan of one component codes it a block at a time, at its own sampled size.
+        h, v = sampling[scan[5]]
+        mcus = -(-width * h // (8 * h_max)) * -(-height * v // (8 * v_max))
+    return _ZeroCodedMcu(bits, min(mcus, restart_interval) if restart_interval else mcus)
+
+
+def _first_codes(tables: bytes) -> dict[int, tuple[int, int] | None]:
+    """The first code of each Huffman table a DHT segment's ``tables`` define, by class and id.
+
+    Keys are the table's class and id byte, values the code's length and symbol: the code made
+    of zero bits, which canonical Huffman codes give the first symbol of the shortest length.
+    None for a table without codes, or whose first symbol the segment lacks.
+    """
+    codes: dict[int, tuple[int, int] | None] = {}
+    pos = 0
+    while pos + 17 <= len(tables):
+        counts = tables[pos + 1 : pos + 17]
+        length = next((n for n, count in enumerate(counts, 1) if count), None)
+        has_symbol = pos + 17 < len(tables)
+        codes[tables[pos]] = (length, tables[pos + 17]) if length and has_symbol else None
+        pos += 17 + sum(counts)
+    return codes
+
+
+def _zero_coded_block(dc: tuple[int, int], ac: tuple[int, int]) -> _ZeroCodedBlock | None:
+    """A block decoded from zero bits with these first codes, each a length and a symbol.
+
+    As libjpeg decodes sequential data: the DC code and its category's bits, then AC codes until
+    the block's 63 coefficients are passed. A symbol with no size ends the block, but a run of
+    15 (ZRL) passes 16 coefficients; any other codes a coefficient of -(2**size - 1) after
+    a run of zeros. None for a DC category past 15, which libjpeg refuses.
+    """
+    (dc_length, category), (ac_length, symbol) = dc, ac
+    run, size = divmod(symbol, 16)
+    if category > 15:
+        return None
+    bits = dc_length + category
+    if size == 0:
+        return _ZeroCodedBlock(bits + ac_length * (4 if run == 15 else 1), True)
+    return _ZeroCodedBlock(bits + -(-63 // (run + 1)) * (ac_length + size), False)
 
 
 def _open_allowing_large_jpeg(raw: bytes) -> ImageFile.ImageFile:
