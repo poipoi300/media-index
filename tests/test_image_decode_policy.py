@@ -364,6 +364,44 @@ def _with_detailed_tables_first(raw: bytes) -> bytes:
     return raw[:2] + b"\xff\xc4" + (2 + len(table)).to_bytes(2, "big") + table + raw[2:]
 
 
+#: The gradient as a baseline arithmetic-coded JPEG, from ``jpegtran -arithmetic``.
+_ARITHMETIC_BASELINE_GRADIENT = bytes.fromhex(
+    "ffd8ffe000104a46494600010100000100010000ffdb00430002010101010102010101020202020204030202"
+    "02020504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a"
+    "0affdb004301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
+    "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc900110800600040030122000211010311"
+    "01ffcc000a0010100501101105ffda000c03010002110311003f00ff00f340affdd69bbf4594aa15ed9f21b0"
+    "9f44cd6de9acb74fb9c66de35b5a835d02ed67047733a7b96870ae77a2fa5235adc402f7928170cd07fc1ed3"
+    "8b9ab6f1d59bdb1c10f412a97057606a8f42e887030a2681801e08399f9b3100f539c17fedbb04460e421baf"
+    "49db2768fc7eded88b3104331af1ab84b0f69c2ac5a9a4e0b133125511dfc69bbfc5781f5037e88596b51ff0"
+    "b21b9602a36ac06c462bf713856f79cf489640767e7d1ee72ca39f1fe77f39f365ccb904241e2dbb66659486"
+    "7bebd191ddcbfc5f2fc7c3326e2c905779743047db4e0c3928b6baded8a1b6418a1deb0e1954ca1a40a60ae6"
+    "d9c6926fe38d0bd783e034f46e8c7977da982082d099e5068fae1b11a736319760b7870bdfeb27fec3a84e62"
+    "2d3880fc8753318462d69194e4833124a5104ac01005404fb70b43c8f106d77b244c6b27e4b4c08438a8500e"
+    "4ae610f07ce11bf3f4d83469138fcc434e3e7901322075ac0e7317dac119e4484eceaab6917f1d064f8ae8ea"
+    "5ba5961c30eb1d4d8070748d36133653f198705b73267a975789fc058d2b2cb0b010407f2c2a50d1515c660f"
+    "74ecff00171ff425ae075e9d2cde20ffd9"
+)
+#: Bytes Pillow hands libjpeg at a time: ``ImageFile.MAXBLOCK``, which a test keeps in step.
+_PILLOW_READ_BLOCK = 64 * 1024
+
+
+def _with_read_block_ending_at(raw: bytes, offset: int) -> bytes:
+    """``raw`` with a comment, so the first block Pillow hands libjpeg ends before ``offset``."""
+    payload = _PILLOW_READ_BLOCK - offset - 4
+    return b"".join(
+        (raw[:2], b"\xff\xfe", (payload + 2).to_bytes(2, "big"), bytes(payload), raw[2:])
+    )
+
+
+def _over_a_read_block(raw: bytes) -> bytes:
+    """``raw`` with its first read block ending three quarters through its first scan's data."""
+    start = _scan_data_start(raw)
+    end = re.compile(rb"\xff[^\x00\xd0-\xd7]").search(raw, start)
+    assert end is not None
+    return _with_read_block_ending_at(raw, start + (end.start() - start) * 3 // 4)
+
+
 def _gradient_over_black_rows_cut_in_second_scan(*, end_marker: bool = True) -> bytes:
     """A progressive gradient over 40 black rows, cut 64 bytes into its second scan.
 
@@ -910,6 +948,39 @@ def test_backend_decodes_intact_jpeg_with_long_zero_runs_whole(
     assert bytes(imaging._MIN_ZERO_HOLE) in raw[_scan_data_start(raw) :]
     with Image.open(io.BytesIO(raw)) as img:
         assert qwen_backend.decode_image_rgb(raw).tobytes() == img.convert("RGB").tobytes()
+
+
+#: Arithmetic-coded JPEGs, which libjpeg cannot decode a block at a time.
+ARITHMETIC: dict[str, bytes] = {
+    "baseline": _ARITHMETIC_BASELINE_GRADIENT,
+    "progressive": _ARITHMETIC_GRADIENT,
+}
+
+
+def test_pillow_read_block_is_the_one_the_tests_cross() -> None:
+    assert ImageFile.MAXBLOCK == _PILLOW_READ_BLOCK
+
+
+@pytest.mark.parametrize("raw", ARITHMETIC.values(), ids=ARITHMETIC.keys())
+def test_backend_decodes_arithmetic_jpeg_whose_scan_crosses_a_read_block(
+    qwen_backend: TransformersLayoutBackend, raw: bytes
+) -> None:
+    rgb = qwen_backend.decode_image_rgb(_over_a_read_block(raw))
+    assert rgb.tobytes() == qwen_backend.decode_image_rgb(raw).tobytes()
+
+
+@pytest.mark.parametrize("raw", ARITHMETIC.values(), ids=ARITHMETIC.keys())
+def test_open_image_decodes_arithmetic_jpeg_whose_scan_crosses_a_read_block(raw: bytes) -> None:
+    with imaging.open_image(_over_a_read_block(raw)) as img, imaging.open_image(raw) as whole:
+        assert img.tobytes() == whole.tobytes()
+
+
+def test_backend_refuses_arithmetic_jpeg_cut_in_its_first_band(
+    qwen_backend: TransformersLayoutBackend,
+) -> None:
+    raw = _ARITHMETIC_BASELINE_GRADIENT
+    with pytest.raises(OSError, match="broken data stream"):
+        qwen_backend.decode_image_rgb(raw[: _scan_data_start(raw) + 8])
 
 
 def test_decodes_outside_embedding_stay_strict() -> None:

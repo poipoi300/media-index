@@ -105,9 +105,15 @@ def image_size(raw: bytes) -> tuple[int, int]:
 
 
 def open_image(source: bytes | IO[bytes]) -> ImageFile.ImageFile:
-    """Open an image in ``DECODE_FORMATS`` to decode at full scale, under Pillow's bomb checks."""
-    fp = io.BytesIO(source) if isinstance(source, bytes) else source
-    return Image.open(fp, formats=DECODE_FORMATS)
+    """Open an image in ``DECODE_FORMATS`` to decode at full scale, under Pillow's bomb checks.
+
+    A JPEG read from a file object reaches libjpeg 64 KiB at a time, which fails an
+    arithmetic-coded one whose scan data crosses a block, as ``_fed_whole`` explains; one given
+    as bytes reaches it whole.
+    """
+    if isinstance(source, bytes):
+        return _fed_whole(Image.open(io.BytesIO(source), formats=DECODE_FORMATS), source)
+    return Image.open(source, formats=DECODE_FORMATS)
 
 
 def open_image_for_embedding(raw: bytes) -> ImageFile.ImageFile:
@@ -129,6 +135,12 @@ def open_image_for_embedding(raw: bytes) -> ImageFile.ImageFile:
 
     A JPEG that ends in zero bytes, or whose scan data holds a hole of them, is judged as cut
     off where they start, as ``_before_zero_fill`` explains.
+
+    Limits of arithmetic-coded JPEGs, whose decoder cannot wait for more bytes and reads a
+    marker in a scan's data as zero bits to the scan's end: one cut inside its scan data fails at
+    the cut, so a progressive one, which outputs no row until all its scans are read, is refused.
+    One whose data stops at a marker, such as an end-of-image marker after a cut, keeps what
+    those zero bits decode to.
     """
     raw = _before_zero_fill(raw)
     img = _open_reduced(raw)
@@ -364,16 +376,28 @@ def _zero_coded_block(dc: tuple[int, int], ac: tuple[int, int]) -> _ZeroCodedBlo
 
 def _open_allowing_large_jpeg(raw: bytes) -> ImageFile.ImageFile:
     try:
-        return Image.open(io.BytesIO(raw), formats=DECODE_FORMATS)
+        img = Image.open(io.BytesIO(raw), formats=DECODE_FORMATS)
     except Image.DecompressionBombError:
         if not raw.startswith(_JPEG_SIGNATURE):
             raise
         # Pillow refuses a JPEG by its stored size before it can be drafted to a smaller decode.
         img = JpegImagePlugin.jpeg_factory(io.BytesIO(raw))
-        if _fits_at_half_scale(img):
-            return img
-        img.close()
-        raise
+        if not _fits_at_half_scale(img):
+            img.close()
+            raise
+    return _fed_whole(img, raw)
+
+
+def _fed_whole(img: ImageFile.ImageFile, raw: bytes) -> ImageFile.ImageFile:
+    """``img``, opened from ``raw``, set to hand a JPEG's decoder all of ``raw`` at once.
+
+    Pillow hands libjpeg a file 64 KiB at a time, and libjpeg's arithmetic decoder, unlike its
+    Huffman one, cannot wait for the next block: an arithmetic-coded JPEG whose scan data
+    crosses a block's end fails there, intact or not.
+    """
+    if isinstance(img, JpegImagePlugin.JpegImageFile):
+        img.decodermaxblock = len(raw)
+    return img
 
 
 def _fits_at_half_scale(img: JpegImagePlugin.JpegImageFile) -> bool:
