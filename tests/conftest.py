@@ -7,23 +7,41 @@ from collections.abc import Generator
 
 import pytest
 
+#: Every poppler tool media_index.documents runs.
+_POPPLER_TOOLS = ("pdftotext", "pdfinfo", "pdftoppm")
+
+
+def _hide_poppler(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_which = shutil.which
+
+    def which_without_poppler(
+        cmd: str, mode: int = os.F_OK | os.X_OK, path: str | None = None
+    ) -> str | None:
+        return None if cmd in _POPPLER_TOOLS else real_which(cmd, mode, path)
+
+    monkeypatch.setattr(shutil, "which", which_without_poppler)
+
 
 @pytest.fixture
 def no_pdf_backends(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make pypdfium2 unimportable and poppler absent, and re-arm the no-backend warning."""
     import media_index.documents as docs
 
-    poppler_tools = {*docs._POPPLER_PAGE_TOOLS, "pdftoppm"}
-    real_which = shutil.which
-
-    def which_without_poppler(
-        cmd: str, mode: int = os.F_OK | os.X_OK, path: str | None = None
-    ) -> str | None:
-        return None if cmd in poppler_tools else real_which(cmd, mode, path)
-
     monkeypatch.setitem(sys.modules, "pypdfium2", None)
-    monkeypatch.setattr(shutil, "which", which_without_poppler)
+    _hide_poppler(monkeypatch)
     monkeypatch.setattr(docs, "_WARNED_NO_PDF_BACKEND", False)
+
+
+@pytest.fixture(params=["pypdfium2", "poppler"])
+def pdf_backend(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run a test once per PDF backend with the other one hidden; skip a backend not installed."""
+    if request.param == "pypdfium2":
+        pytest.importorskip("pypdfium2")
+        _hide_poppler(monkeypatch)
+    else:
+        if missing := [t for t in _POPPLER_TOOLS if shutil.which(t) is None]:
+            pytest.skip(f"poppler is not installed: {', '.join(missing)} missing")
+        monkeypatch.setitem(sys.modules, "pypdfium2", None)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

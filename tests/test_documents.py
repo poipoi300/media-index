@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import io
 import shutil
+import subprocess
+import sys
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -181,9 +184,8 @@ def test_born_digital_document_formats_extract_cleanly() -> None:
     assert "Arial" not in rtf_units[0].text
 
 
+@pytest.mark.usefixtures("pdf_backend")
 def test_born_digital_pdf_skips_ocr_completely() -> None:
-    if shutil.which("pdftotext") is None:
-        pytest.skip("pdftotext not available")
     pdf_bytes = _make_born_digital_pdf(
         [
             "Page one contains architecture notes and calibration data.",
@@ -221,9 +223,10 @@ def test_solid_or_tiny_images_skip_ocr() -> None:
     assert not should_attempt_ocr_image(solid.getvalue())
 
 
+@pytest.mark.usefixtures("pdf_backend")
 def test_real_tesseract_ocr_on_screenshot_and_scanned_pdf() -> None:
-    if shutil.which("tesseract") is None or shutil.which("pdftoppm") is None:
-        pytest.skip("tesseract or pdftoppm not available")
+    if shutil.which("tesseract") is None:
+        pytest.skip("tesseract not available")
 
     # 1) Screenshot PNG containing exact code and sentence.
     screenshot = _render_text_image(["FATAL ERROR CODE: KESTREL9042", "System restart needed"])
@@ -369,7 +372,6 @@ def test_parse_tesseract_tsv_drops_artwork_noise_and_keeps_real_text() -> None:
 def test_run_tesseract_ocr_native_passthrough_omp_limit_and_bmp_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import subprocess
     from typing import Any
 
     import media_index.documents as docs
@@ -502,18 +504,90 @@ def test_pdf_without_backends_yields_filename_placeholder_and_warns_once(
     assert "poppler" in warnings[0]
 
 
-def test_zero_page_pdf_yields_filename_placeholder_without_backend_warning(
+def _pdf_cut_before_first_page() -> bytes:
+    raw = _make_born_digital_pdf(["Quarterly report KESTREL9042"])
+    return raw[: raw.index(b"4 0 obj")]
+
+
+@pytest.mark.parametrize(
+    "make_raw",
+    [
+        lambda: b"not a pdf at all" * 8,
+        _pdf_cut_before_first_page,
+        # Neither pypdfium2 nor poppler opens a PDF whose page tree is empty.
+        lambda: _make_born_digital_pdf([]),
+    ],
+    ids=["garbage", "cut_before_first_page", "zero_pages"],
+)
+@pytest.mark.usefixtures("pdf_backend")
+def test_unreadable_pdf_raises_under_either_backend(make_raw: Callable[[], bytes]) -> None:
+    """A PDF the installed backend cannot open fails the same way under pypdfium2 and poppler."""
+    with pytest.raises(RuntimeError, match=r"could not read the PDF|Failed to load document"):
+        extract_document_units(Path("broken.pdf"), make_raw())
+
+
+_PDFINFO_ONE_PAGE = subprocess.CompletedProcess(["pdfinfo"], 0, b"Pages:           1\n", b"")
+
+
+def _fake_poppler(
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+    *,
+    pdftotext: subprocess.CompletedProcess[bytes] | None,
+    pdfinfo: subprocess.CompletedProcess[bytes] = _PDFINFO_ONE_PAGE,
 ) -> None:
+    """Hide pypdfium2 and answer poppler's tools with these results (``None``: not installed)."""
+    results = {"pdftotext": pdftotext, "pdfinfo": pdfinfo}
+
+    def fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        result = results[cmd[0]]
+        assert result is not None
+        return result
+
+    def fake_which(cmd: str) -> str | None:
+        return None if cmd in results and results[cmd] is None else f"/usr/bin/{cmd}"
+
+    monkeypatch.setitem(sys.modules, "pypdfium2", None)
+    monkeypatch.setattr(shutil, "which", fake_which)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+
+def test_poppler_read_error_keeps_only_a_short_stderr_tail(monkeypatch: pytest.MonkeyPatch) -> None:
     import media_index.documents as docs
 
-    if not docs.pdf_backend_available():
-        pytest.skip("needs pypdfium2 or poppler to read the zero pages")
-    monkeypatch.setattr(docs, "_WARNED_NO_PDF_BACKEND", False)
+    noise = b"".join(b"Syntax Error (%d): Unknown operator 'X'\n" % i for i in range(5000))
+    failed = subprocess.CompletedProcess(
+        ["pdftotext"], 1, b"", noise + b"Syntax Error: Couldn't read xref table\n"
+    )
+    _fake_poppler(monkeypatch, pdftotext=failed)
 
-    with caplog.at_level("WARNING", logger="media_index.documents"):
-        units = extract_document_units(Path("empty.pdf"), _make_born_digital_pdf([]))
+    with pytest.raises(RuntimeError) as excinfo:
+        extract_document_units(Path("broken.pdf"), b"%PDF-1.4\n")
 
-    assert [(u.kind, u.unit_index, u.text, u.page) for u in units] == [("pdf", 0, "", None)]
-    assert not [r for r in caplog.records if "PDF" in r.getMessage()]
+    message = str(excinfo.value)
+    assert message.startswith("pdftotext could not read the PDF (exit 1): ")
+    assert message.endswith("Couldn't read xref table")
+    tail = message.removeprefix("pdftotext could not read the PDF (exit 1): ")
+    assert len(tail) <= docs._POPPLER_STDERR_TAIL_CHARS
+
+
+def test_pdftotext_permission_refusal_falls_back_to_page_ocr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exit 3 means copying text is forbidden, not that the PDF is unreadable: pages are OCR'd."""
+    refused = subprocess.CompletedProcess(["pdftotext"], 3, b"", b"Permission Error\n")
+    _fake_poppler(monkeypatch, pdftotext=refused)
+    monkeypatch.setattr("media_index.documents._render_pdf_page_png", lambda *_a, **_k: b"page-png")
+    opts = DocumentExtractionOptions(ocr_fn=lambda _img, _lang: ("SCANNED TEXT", None))
+
+    units = extract_document_units(Path("locked.pdf"), b"%PDF-1.4\n", options=opts)
+
+    assert [(u.page, u.text, u.ocr_used) for u in units] == [(1, "SCANNED TEXT", True)]
+
+
+def test_pdfinfo_failure_without_pdftotext_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With only pdfinfo installed, its refusal is the poppler verdict on the PDF."""
+    failed = subprocess.CompletedProcess(["pdfinfo"], 1, b"", b"Couldn't read xref table\n")
+    _fake_poppler(monkeypatch, pdftotext=None, pdfinfo=failed)
+
+    with pytest.raises(RuntimeError, match=r"^pdfinfo could not read the PDF \(exit 1\)"):
+        extract_document_units(Path("broken.pdf"), b"%PDF-1.4\n")

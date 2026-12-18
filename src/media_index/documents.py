@@ -642,16 +642,31 @@ def run_tesseract_ocr(
 
 #: Poppler tools that read a PDF's pages; ``pdftoppm`` only renders pages these have counted.
 _POPPLER_PAGE_TOOLS: tuple[str, ...] = ("pdftotext", "pdfinfo")
+#: Poppler's exit code for a permission error, such as a PDF that forbids copying its text.
+_POPPLER_EXIT_PERMISSION = 3
+#: Most stderr characters kept in a poppler read error, which is stored as the file's failure.
+_POPPLER_STDERR_TAIL_CHARS = 500
 _WARNED_NO_PDF_BACKEND = False
 
 
 def pdf_backend_available() -> bool:
     """Whether pypdfium2 or poppler can read a PDF's pages on this machine."""
     try:
-        import pypdfium2  # type: ignore[import-not-found]  # noqa: F401
+        import pypdfium2  # noqa: F401
     except ImportError:
         return any(shutil.which(tool) is not None for tool in _POPPLER_PAGE_TOOLS)
     return True
+
+
+def _poppler_read_error(tool: str, proc: subprocess.CompletedProcess[bytes]) -> RuntimeError:
+    """The error for a PDF poppler cannot open, as pypdfium2 raises ``PdfiumError`` for one.
+
+    Only the end of stderr is kept: poppler can write megabytes of warnings, some quoting the file.
+    """
+    stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+    tail = "\n".join(stderr.splitlines()[-3:])[-_POPPLER_STDERR_TAIL_CHARS:]
+    detail = f": {tail}" if tail else ""
+    return RuntimeError(f"{tool} could not read the PDF (exit {proc.returncode}){detail}")
 
 
 def _extract_pdf_born_digital_pages(raw_bytes: bytes) -> list[str]:
@@ -684,8 +699,11 @@ def _extract_pdf_born_digital_pages(raw_bytes: bytes) -> list[str]:
         check=False,
         timeout=30.0,
     )
-    if proc.returncode != 0:
+    if proc.returncode == _POPPLER_EXIT_PERMISSION:
+        # Copying text is forbidden; pdfium ignores that flag, so read the pages by OCR instead.
         return []
+    if proc.returncode != 0:
+        raise _poppler_read_error("pdftotext", proc)
     raw_text = proc.stdout.decode("utf-8", errors="replace")
     # pdftotext emits a trailing form-feed after the final page.
     parts = raw_text.split("\x0c")
@@ -740,7 +758,10 @@ def _render_pdf_page_png(raw_bytes: bytes, page_num: int, *, dpi: int = 150) -> 
 
 
 def _pdf_page_count(raw_bytes: bytes) -> int:
-    """Return total PDF page count via pypdfium2 or pdfinfo/pdftotext fallback."""
+    """Return total PDF page count via pypdfium2 or pdfinfo, else 0 for the caller to count.
+
+    Raises ``RuntimeError`` when the backend cannot open the PDF.
+    """
     try:
         import pypdfium2 as pdfium
     except ImportError:
@@ -766,8 +787,10 @@ def _pdf_page_count(raw_bytes: bytes) -> int:
                         return max(0, int(line.split(":", 1)[1].strip()))
                     except ValueError:
                         pass
-    pages = _extract_pdf_born_digital_pages(raw_bytes)
-    return len(pages)
+        else:
+            raise _poppler_read_error("pdfinfo", proc)
+    # The caller counts the pages pdftotext returned.
+    return 0
 
 
 def _run_ocr(
@@ -806,7 +829,11 @@ def extract_pdf_units(
     *,
     options: DocumentExtractionOptions | None = None,
 ) -> list[ExtractedUnit]:
-    """Extract per-page units from a PDF: born-digital directly, scanned pages via fast OCR."""
+    """Extract per-page units from a PDF: born-digital directly, scanned pages via fast OCR.
+
+    Raises ``RuntimeError`` (pypdfium2's ``PdfiumError`` or a poppler read error) when the
+    installed backend cannot open the PDF, so the indexer records it as a failure.
+    """
     opts = options or DocumentExtractionOptions()
     born_digital = _extract_pdf_born_digital_pages(raw_bytes)
     page_count = max(len(born_digital), _pdf_page_count(raw_bytes))
@@ -855,7 +882,8 @@ def extract_pdf_units(
         return units
     if not pdf_backend_available():
         _warn_no_pdf_backend()
-    # No page was read (zero pages, unreadable, or no backend): index the file by its name.
+    # No page was read, usually because no backend is installed (both backends raise for a PDF
+    # they cannot open, zero-page PDFs included): index the file by its name.
     return [ExtractedUnit(unit_index=0, kind="pdf", text="", char_start=0, char_end=0)]
 
 

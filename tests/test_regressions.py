@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 import threading
 from collections.abc import AsyncIterator, Sequence
@@ -1274,6 +1275,30 @@ async def test_document_build_rejects_empty_extraction_by_filename(
     assert encoded == []
 
 
+@pytest.mark.usefixtures("pdf_backend")
+async def test_unreadable_pdf_is_recorded_as_a_failure_under_either_backend(
+    tmp_path: Path,
+) -> None:
+    """A corrupt PDF is a recorded failure, never a filename placeholder, under both backends."""
+    root = tmp_path / "media"
+    root.mkdir()
+    pdf = root / "broken.pdf"
+    pdf.write_bytes(b"not a pdf at all" * 8)
+
+    store = MediaIndexStore(tmp_path / "index.db")
+    backend = StubImageBackend(dim=16, simulate_gpu=False)
+    indexer = _cpu_indexer(store, backend)
+    try:
+        res = await indexer.index_folders([str(root)])
+        assert (res["indexed"], res["failed"]) == (0, 1)
+
+        layout_id = backend.layout_space_id("mean")
+        assert store.get_file_failure(str(pdf.resolve()), layout_id) is not None
+        assert store.load_unit_vectors(layout_space_id=layout_id, roots=[str(root.resolve())]) == []
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize("backend", [True, False])
 def test_pdf_backend_state_keys_pdf_freshness_and_extraction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: bool
@@ -1323,6 +1348,7 @@ async def test_zero_tmp_usage_incremental_vectors_cursor_and_by_kind_eta(
     doc.write_text("# Architecture\n\nZero-copy pinned FDs.", encoding="utf-8")
 
     # Minimal valid PDF via Pillow so pdftotext/pdfinfo/pdftoppm stdin paths are exercised.
+    monkeypatch.setitem(sys.modules, "pypdfium2", None)
     pdf = root / "scan.pdf"
     Image.new("RGB", (120, 80), color=(240, 240, 240)).save(pdf, format="PDF")
 

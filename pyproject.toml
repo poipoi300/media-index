@@ -65,6 +65,9 @@ dev = [
     # fallback) and the `audio` extra pulls it in through faster-whisper.
     "av>=19.0",
     "mypy>=1.14",
+    # pypdfium2: an optional PDF backend at runtime (poppler is the fallback). With it installed,
+    # tests that take the `pdf_backend` fixture run under both backends.
+    "pypdfium2>=4.30",
     "pytest>=8.3",
     "pytest-asyncio>=0.25",
     "ruff>=0.9",
@@ -91,6 +94,11 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "TID251"]
 python_version = "3.12"
 strict = true
 mypy_path = "src"
+
+[[tool.mypy.overrides]]
+# pypdfium2 ships no type information.
+module = ["pypdfium2", "pypdfium2.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
