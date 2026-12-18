@@ -133,6 +133,22 @@ def test_chunk_offsets_are_exact_slices() -> None:
     assert chunks[-1][1] == len(text)
 
 
+@pytest.mark.parametrize(
+    ("name", "kind"),
+    [
+        ("empty.txt", "document"),
+        ("empty.rtf", "document"),
+        ("empty.html", "document"),
+        ("empty.py", "code"),
+    ],
+)
+def test_textless_document_yields_filename_placeholder(name: str, kind: str) -> None:
+    """The indexer relies on every extraction returning at least one unit."""
+    units = extract_document_units(Path(name), b"  \n")
+
+    assert [(u.kind, u.unit_index, u.text, u.page) for u in units] == [(kind, 0, "", None)]
+
+
 def test_born_digital_document_formats_extract_cleanly() -> None:
     md_units = extract_document_units(Path("notes.md"), b"# Notes\nExact code: ERR_MD_101\n")
     assert len(md_units) == 1

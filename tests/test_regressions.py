@@ -19,6 +19,7 @@ from PIL import Image
 from media_index import indexer as indexer_module
 from media_index.backend import StubImageBackend, open_directory_fd, read_regular_file_bytes
 from media_index.client import AsyncMediaIndexClient, MediaIndexClientError
+from media_index.documents import ExtractedUnit
 from media_index.gpu_manager import GpuResourceManager
 from media_index.indexer import MediaIndexer
 from media_index.protocol import DeviceRequest, DeviceUsed, PoolMode, ProtocolError
@@ -1238,6 +1239,39 @@ async def test_pdf_without_backends_indexes_from_its_filename(tmp_path: Path) ->
         np.testing.assert_allclose(rows[0].vector, name_vec, rtol=1e-6, atol=1e-6)
     finally:
         store.close()
+
+
+async def test_document_build_rejects_empty_extraction_by_filename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Extractors return a filename placeholder; an empty list fails clearly, not IndexError."""
+    store = MediaIndexStore(tmp_path / "index.db")
+    indexer = _cpu_indexer(store, StubImageBackend(dim=16, simulate_gpu=False))
+    encoded: list[list[str]] = []
+
+    def no_units(*_args: object, **_kwargs: object) -> list[ExtractedUnit]:
+        return []
+
+    def spy_encode(texts: list[str], **_kwargs: object) -> np.ndarray:
+        encoded.append(texts)
+        return np.zeros((len(texts), 16), dtype=np.float32)
+
+    monkeypatch.setattr(indexer_module, "extract_document_units", no_units)
+    monkeypatch.setattr(indexer, "_encode_documents", spy_encode)
+    try:
+        with pytest.raises(ValueError, match=r"no units for notes\.txt"):
+            await indexer._build_non_image_units(
+                path=tmp_path / "notes.txt",
+                root_str=str(tmp_path),
+                kind="document",
+                raw_bytes=b"",
+                use_pool="mean",
+                device_used="cpu",
+                deepseek_ocr=False,
+            )
+    finally:
+        store.close()
+    assert encoded == []
 
 
 @pytest.mark.parametrize("backend", [True, False])

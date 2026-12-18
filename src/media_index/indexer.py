@@ -3139,6 +3139,9 @@ class MediaIndexer:
             extracted = await _run_in_thread_shielded(
                 extract_document_units, path, raw_bytes, options=doc_opts
             )
+            if not extracted:
+                # Extractors return a filename placeholder unit for a file with no text.
+                raise ValueError(f"Document extraction returned no units for {safe_name}")
             texts = [u.text or safe_name for u in extracted]
             text_vecs = await _run_in_thread_shielded(
                 self._encode_documents, texts, pool=use_pool, device=device_used
@@ -3196,7 +3199,7 @@ class MediaIndexer:
                         multi_vector=mv,
                     )
                 )
-            file_vec = _pool_vectors(unit_vecs, use_pool) if unit_vecs else text_vecs[0]
+            file_vec = _pool_vectors(unit_vecs, use_pool)
             return _NonImageBuildResult(
                 vector=file_vec,
                 units=unit_records,
