@@ -10,6 +10,7 @@ instead of timing them.
 from __future__ import annotations
 
 import contextlib
+import json
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
@@ -96,20 +97,58 @@ def legacy_db(tmp_path: Path) -> Path:
     return db
 
 
-def test_model_id_upgrade_rewrites_one_row_per_space_inside_init(
+def test_model_id_upgrade_defers_the_decision_past_init(
     legacy_db: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Init fills one row of each space, so the space names its model before the rest is filled."""
+    """Init rewrites no row and leaves the spaces to decide; deciding rewrites none either."""
     monkeypatch.setattr(MediaIndexStore, "_finish_backfills", lambda self: None)
     store = MediaIndexStore(legacy_db)
     try:
-        assert _rewrites(legacy_db) == 2
-        assert store.layout_space_model_id(SPACE) == "m:1"
-        assert store.layout_space_model_id(OTHER_SPACE) == "m2"
+        assert _rewrites(legacy_db) == 0
+        assert "file_vectors_model_id_decide" in _meta(legacy_db)
+        assert _pending_backfill(legacy_db) is None
+        assert store._fill_model_id_chunk()
+        assert _rewrites(legacy_db) == 0
+        assert "file_vectors_model_id_decide" not in _meta(legacy_db)
+        assert _pending_backfill(legacy_db) == json.dumps(
+            {SPACE: "m:1", OTHER_SPACE: "m2"}, sort_keys=True
+        )
     finally:
         store.close()
-    assert _models(legacy_db) == {"m:1": 1, "m2": 1, None: ROWS - 1}
-    assert _pending_backfill(legacy_db) is not None
+
+
+def _record_locked_reads(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    """Collect the tables a store reads while its connection holds a transaction, from init
+    through its post-init backfills. The authorizer runs as each statement is prepared."""
+    tables: set[str] = set()
+    init = MediaIndexStore._init_schema
+
+    def recording_init(self: MediaIndexStore) -> None:
+        conn = self._conn
+
+        def authorize(action: int, arg1: str | None, *_: str | None) -> int:
+            if action == sqlite3.SQLITE_READ and arg1 and conn.in_transaction:
+                tables.add(arg1)
+            return sqlite3.SQLITE_OK
+
+        conn.set_authorizer(authorize)
+        init(self)
+
+    monkeypatch.setattr(MediaIndexStore, "_init_schema", recording_init)
+    return tables
+
+
+def test_model_id_upgrade_reads_unit_records_without_the_write_lock(
+    legacy_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deciding which spaces to fill reads every unit record, so it runs outside any write
+    transaction: neither init nor a fill chunk reads unit_vectors while holding the lock."""
+    with monkeypatch.context() as patch:
+        locked_reads = _record_locked_reads(patch)
+        MediaIndexStore(legacy_db).close()
+    assert "file_vectors" in locked_reads  # the recorder is wired
+    assert "unit_vectors" not in locked_reads
+    assert _models(legacy_db) == {"m:1": ROWS, "m2": 1}
 
 
 def test_model_id_backfill_commits_in_bounded_chunks(
@@ -134,8 +173,9 @@ def test_model_id_backfill_commits_in_bounded_chunks(
     monkeypatch.setattr(MediaIndexStore, "_fill_model_id_chunk", fill_and_check)
     MediaIndexStore(legacy_db).close()
 
+    assert per_chunk[0] == 0  # deciding the spaces rewrites nothing
     assert max(per_chunk) == chunk
-    assert sum(per_chunk) == ROWS - 1  # init filled one row of each space
+    assert sum(per_chunk) == ROWS + 1
     assert _models(legacy_db) == {"m:1": ROWS, "m2": 1}
     assert _pending_backfill(legacy_db) is None
 
@@ -150,11 +190,11 @@ def test_model_id_backfill_resumes_and_tolerates_concurrent_openers(
     monkeypatch.setattr(MediaIndexStore, "_finish_backfills", lambda self: None)
     first, second = MediaIndexStore(legacy_db), MediaIndexStore(legacy_db)
     try:
-        # Spaces drain in sorted order: "m2:..." first, whose one row init already filled.
-        assert first._fill_model_id_chunk()
+        assert first._fill_model_id_chunk()  # decides the spaces
+        # Spaces drain in sorted order: "m2:..." first, whose one row the first chunk fills.
         for store in (second, first, second):
             assert store._fill_model_id_chunk()
-        filled = 1 + 3 * chunk
+        filled = 2 * chunk
         assert _models(legacy_db) == {"m:1": filled, "m2": 1, None: ROWS - filled}
     finally:
         first.close()
@@ -166,6 +206,61 @@ def test_model_id_backfill_resumes_and_tolerates_concurrent_openers(
     assert _rewrites(legacy_db) == ROWS + 1  # each row once, none twice
     assert _models(legacy_db) == {"m:1": ROWS, "m2": 1}
     assert _pending_backfill(legacy_db) is None
+
+
+def test_a_late_decision_leaves_another_openers_fill_alone(
+    legacy_db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An opener whose decision comes after another's records nothing, so the spaces the
+    other has already filled are not queued again."""
+    monkeypatch.setattr(MediaIndexStore, "_finish_backfills", lambda self: None)
+    first, second = MediaIndexStore(legacy_db), MediaIndexStore(legacy_db)
+    write_transaction = MediaIndexStore._write_transaction
+    interleaved = False
+
+    def first_decides_and_fills_meanwhile(
+        self: MediaIndexStore,
+    ) -> contextlib.AbstractContextManager[float]:
+        nonlocal interleaved
+        if self is second and not interleaved:
+            interleaved = True
+            assert first._fill_model_id_chunk()  # decides
+            assert first._fill_model_id_chunk()  # fills "m2:..." and drops it
+        return write_transaction(self)
+
+    monkeypatch.setattr(MediaIndexStore, "_write_transaction", first_decides_and_fills_meanwhile)
+    try:
+        assert second._fill_model_id_chunk()
+        assert interleaved
+        assert _pending_backfill(legacy_db) == json.dumps({SPACE: "m:1"})
+        while second._fill_model_id_chunk():
+            pass
+    finally:
+        first.close()
+        second.close()
+    assert _rewrites(legacy_db) == ROWS + 1
+    assert _models(legacy_db) == {"m:1": ROWS, "m2": 1}
+
+
+def test_a_fill_queued_by_an_earlier_build_resumes(tmp_path: Path) -> None:
+    """An index whose spaces an earlier build decided in init, filling one row of each and
+    queueing the rest, finishes the fill without deciding again."""
+    db = tmp_path / "queued.db"
+    _build_index(db)
+    with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            "UPDATE file_vectors SET model_id = NULL WHERE layout_space_id = ? AND path > ?",
+            (SPACE, str(tmp_path / "img000.png")),
+        )
+        conn.execute(
+            "INSERT INTO store_meta(key, value) VALUES ('file_vectors_model_id_backfill', ?)",
+            (json.dumps({SPACE: "m:1", OTHER_SPACE: "m2"}, sort_keys=True),),
+        )
+    _log_rewrites(db)
+    MediaIndexStore(db).close()
+    assert _rewrites(db) == ROWS - 1
+    assert _models(db) == {"m:1": ROWS, "m2": 1}
+    assert _pending_backfill(db) is None
 
 
 def test_an_upgraded_index_opens_without_a_second_write_transaction(
@@ -414,24 +509,8 @@ def pre_repool_db(tmp_path: Path) -> Path:
 
 def _record_init_reads(monkeypatch: pytest.MonkeyPatch) -> set[str]:
     """Collect the tables init reads, and stop the store before its post-init backfills."""
-    tables: set[str] = set()
-    init = MediaIndexStore._init_schema
-
-    def authorize(action: int, arg1: str | None, *_: str | None) -> int:
-        if action == sqlite3.SQLITE_READ and arg1:
-            tables.add(arg1)
-        return sqlite3.SQLITE_OK
-
-    def recording_init(self: MediaIndexStore) -> None:
-        self._conn.set_authorizer(authorize)
-        try:
-            init(self)
-        finally:
-            self._conn.set_authorizer(None)
-
-    monkeypatch.setattr(MediaIndexStore, "_init_schema", recording_init)
     monkeypatch.setattr(MediaIndexStore, "_finish_backfills", lambda self: None)
-    return tables
+    return _record_locked_reads(monkeypatch)
 
 
 def test_unit_count_upgrade_reads_no_units_and_rewrites_no_rows_inside_init(

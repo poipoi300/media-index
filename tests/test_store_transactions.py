@@ -100,6 +100,7 @@ def test_every_store_method_that_owns_a_transaction_is_checked_here() -> None:
     # Construction opens the connection, so no caller transaction can exist yet.
     owns_a_transaction -= {
         "_init_schema",
+        "_decide_model_id_spaces",
         "_fill_model_id_chunk",
         "_fill_unit_count_chunk",
         "_repool_video_chunk",

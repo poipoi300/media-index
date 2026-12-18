@@ -19,6 +19,9 @@ from media_index.audio import AUDIO_EXTENSIONS, VIDEO_EXTENSIONS
 from media_index.documents import CODE_EXTENSIONS, DOCUMENT_EXTENSIONS, PDF_EXTENSIONS
 from media_index.multivector import MultiVectorRecord
 
+# store_meta key present until the spaces whose file_vectors rows take a model id are decided.
+# A key of its own: builds from before it read the backfill key below as a {space: model} dict.
+_MODEL_ID_DECIDE_KEY = "file_vectors_model_id_decide"
 # store_meta key holding {space: model} pairs whose file_vectors rows still lack a model id.
 _MODEL_ID_BACKFILL_KEY = "file_vectors_model_id_backfill"
 # Rows filled per write transaction: ~2 MB of WAL at ~8 KB of vector blob per row.
@@ -786,11 +789,11 @@ class MediaIndexStore:
         whose records disagree, or one whose records name a model the space id does not start
         with, as a hybrid wrote into its layout backend's space before it had one of its own.
 
-        Filling a row rewrites its vector blob, so filling a whole space here would hold the
-        init write lock for the whole table (85 MB of WAL for the 9,655 rows of a 313 MB
-        index). Init fills one row per space, which is all :meth:`layout_space_model_id` reads
-        (rows without a model are left out), and records the rest for
-        :meth:`_fill_model_id_chunk` to fill in short transactions after init commits.
+        Deciding reads every unit record and filling a row rewrites its vector blob, so doing
+        either here would hold the init write lock in proportion to the tables (85 MB of WAL
+        for the 9,655 rows of a 313 MB index). Init only records that the spaces are to be
+        decided; :meth:`_fill_model_id_chunk` decides them without the lock and fills them in
+        short transactions after init commits.
         """
         cols = {
             str(row["name"])
@@ -799,33 +802,41 @@ class MediaIndexStore:
         added = "model_id" not in cols
         if added:
             self._conn.execute("ALTER TABLE file_vectors ADD COLUMN model_id TEXT")
+            self._conn.execute(
+                "INSERT INTO store_meta(key, value) VALUES (?, '1')", (_MODEL_ID_DECIDE_KEY,)
+            )
         # Index before filling: a filled row stores its model_id after the vector blob, so
         # indexing afterwards reads every row's blob (seconds per 10k rows, not milliseconds).
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_vectors_space_model "
             "ON file_vectors(layout_space_id, model_id)"
         )
-        if not added:
-            return
+
+    def _decide_model_id_spaces(self) -> None:
+        """Record the spaces whose unit records agree on one model their id starts with.
+
+        The read scans every unit record, so it runs outside any transaction: in WAL mode a
+        reader holds no lock a writer waits on. The write that follows records the result
+        only if no other opener has recorded one since.
+        """
         spaces = self._conn.execute("""
             SELECT layout_space_id, MIN(model_id) AS model_id FROM unit_vectors
             WHERE model_id!='' GROUP BY layout_space_id HAVING COUNT(DISTINCT model_id)=1
         """).fetchall()
-        pending: dict[str, str] = {}
-        for row in spaces:
-            space, model_id = str(row["layout_space_id"]), str(row["model_id"])
-            if space.startswith(f"{model_id}:"):
+        pending = {
+            str(row["layout_space_id"]): str(row["model_id"])
+            for row in spaces
+            if str(row["layout_space_id"]).startswith(f"{row['model_id']}:")
+        }
+        with self._write_transaction():
+            decided = self._conn.execute(
+                "DELETE FROM store_meta WHERE key = ?", (_MODEL_ID_DECIDE_KEY,)
+            ).rowcount
+            if decided and pending:
                 self._conn.execute(
-                    "UPDATE file_vectors SET model_id=? WHERE rowid="
-                    "(SELECT rowid FROM file_vectors WHERE layout_space_id=? LIMIT 1)",
-                    (model_id, space),
+                    "INSERT INTO store_meta(key, value) VALUES (?, ?)",
+                    (_MODEL_ID_BACKFILL_KEY, json.dumps(pending, sort_keys=True)),
                 )
-                pending[space] = model_id
-        if pending:
-            self._conn.execute(
-                "INSERT INTO store_meta(key, value) VALUES (?, ?)",
-                (_MODEL_ID_BACKFILL_KEY, json.dumps(pending, sort_keys=True)),
-            )
 
     def _finish_backfills(self) -> None:
         """Run the fills init left, one chunk per write transaction, before the store is used.
@@ -838,6 +849,8 @@ class MediaIndexStore:
         units the count is taken from.
         """
         fills: dict[str, Callable[[], bool]] = {
+            # Deciding the spaces queues their fill, which the same method goes on to drain.
+            _MODEL_ID_DECIDE_KEY: self._fill_model_id_chunk,
             _MODEL_ID_BACKFILL_KEY: self._fill_model_id_chunk,
             _UNIT_COUNT_BACKFILL_KEY: self._fill_unit_count_chunk,
             _VIDEO_REPOOL_KEY: self._repool_video_chunk,
@@ -879,9 +892,16 @@ class MediaIndexStore:
     def _fill_model_id_chunk(self) -> bool:
         """Fill up to ``_MODEL_ID_BACKFILL_CHUNK_ROWS`` rows of one pending space.
 
-        Returns whether rows may remain. Rows are picked through the (space, model) index,
-        without reading their blobs; ``updated_at`` stays, so clients refetch nothing.
+        Returns whether rows may remain. Until the spaces are decided, a call decides them
+        instead (see :meth:`_decide_model_id_spaces`). Rows are picked through the (space,
+        model) index, without reading their blobs; ``updated_at`` stays, so clients refetch
+        nothing.
         """
+        if self._conn.execute(
+            "SELECT 1 FROM store_meta WHERE key = ?", (_MODEL_ID_DECIDE_KEY,)
+        ).fetchone():
+            self._decide_model_id_spaces()
+            return True
         with self._write_transaction():
             row = self._conn.execute(
                 "SELECT value FROM store_meta WHERE key = ?", (_MODEL_ID_BACKFILL_KEY,)
