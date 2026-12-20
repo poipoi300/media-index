@@ -2609,8 +2609,11 @@ class MediaIndexStore:
 
         Rows come in (path, space) order, sorted here rather than in SQL: a sort in SQL copies
         every selected vector blob into a temporary B-tree (#97), as for
-        :meth:`load_unit_scoring_rows`. Rows then stream from SQLite as they are fetched, which
-        is safe because the store's connection is only used from one thread at a time.
+        :meth:`load_unit_scoring_rows`. Python orders ``str`` by code point, as SQLite's BINARY
+        collation orders the UTF-8 text the store writes. Without the SQL sort, SQLite reads the
+        rows over many steps of ``fetchall()`` rather than in its first, so a write from another
+        thread on this connection could land mid-read; today every store call runs on the
+        event loop thread.
         """
         clauses, params = self._layout_filters(layout_space_id, paths, roots)
         if strict_embedding:

@@ -4,7 +4,8 @@ Protocol: each run is a fresh process that imports one side's ``media_index`` so
 opens a copy of an index (opened once beforehand, so no run migrates it) and times one
 ``MediaIndexStore.load_vectors`` call shaped as its callers make it. A ``cold`` run syncs the
 database and drops it from the page cache with ``posix_fadvise(DONTNEED)`` after the store is
-opened; a ``warm`` run makes the call once untimed, then times it. Every returned row is
+opened; a ``warm`` run makes the call once untimed, then times it. With ``--repeat N`` a run
+reports the median of N timed calls (a cold run drops the cache before each). Every returned row is
 hashed, all fields in order and the vector's bytes included, so both sides must return the
 same rows in the same order.
 
@@ -41,14 +42,23 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # children run with -I
 from maxsim_score_texts_scale import _drop_cache, _load_and_io, sign_flip_p
 
-TEMPS = ("cold", "warm")
 
-
-def child(src: str, db: str, spaces: str, root: str, since: str, temp: str) -> None:
-    """One timed ``load_vectors`` call with the ``media_index`` under ``src``, as JSON."""
+def child(src: str, db: str, spaces: str, root: str, since: str, temp: str, repeat: str) -> None:
+    """The median of ``repeat`` timed ``load_vectors`` calls with the ``media_index`` under
+    ``src``, as JSON."""
     sys.path.insert(0, src)
     import media_index
     from media_index.store import MediaIndexStore
+
+    expected_src = Path(src).resolve()
+    loaded_file = Path(media_index.__file__ or "").resolve()
+    if not loaded_file.is_relative_to(expected_src):
+        raise RuntimeError(
+            f"imported media_index from {loaded_file}, expected under {expected_src}"
+        )
+    repeat_n = int(repeat)
+    if repeat_n < 1:
+        raise ValueError(f"repeat must be >= 1, got {repeat_n}")
 
     ids = spaces.split("+")
     store = MediaIndexStore(Path(db))
@@ -62,11 +72,15 @@ def child(src: str, db: str, spaces: str, root: str, since: str, temp: str) -> N
 
     if temp == "warm":
         call()
-    else:
-        _drop_cache(Path(db))
-    t0 = time.perf_counter()
-    rows = call()
-    total = time.perf_counter() - t0
+    times = []
+    rows: list[Any] = []
+    for _ in range(repeat_n):
+        if temp == "cold":
+            _drop_cache(Path(db))
+        t0 = time.perf_counter()
+        rows = call()
+        times.append(time.perf_counter() - t0)
+    total = statistics.median(times)
     store.close()
     h = hashlib.sha256()
     for r in rows:
@@ -76,8 +90,7 @@ def child(src: str, db: str, spaces: str, root: str, since: str, temp: str) -> N
     print(
         json.dumps(
             {
-                "src": media_index.__file__,
-                "total_s": round(total, 4),
+                "total_s": round(total, 6),
                 "rows": len(rows),
                 "blob_mb": round(sum(r.vector.nbytes for r in rows) / 1e6, 1),
                 "rows_sha": h.hexdigest()[:16],
@@ -117,19 +130,21 @@ def summarize(runs: list[dict[str, Any]], labels: list[str]) -> dict[str, Any]:
                 "pairs_lower": sum(x < 0 for x in logs),
                 "p_sign_flip": sign_flip_p(logs),
             }
-            entry["identical_rows"] = entry[a]["rows_sha"] == entry[b]["rows_sha"]
+            entry["identical_rows"] = len({*entry[a]["rows_sha"], *entry[b]["rows_sha"]}) == 1
         out["/".join(cond)] = entry
     return out
 
 
 def main() -> None:
     if sys.argv[1:2] == ["--child"]:
-        child(*sys.argv[2:8])
+        child(*sys.argv[2:9])
         return
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--case", action="append", default=[], help="LABEL=DB@SPACES@ROOT[@SINCE]")
     ap.add_argument("--side", action="append", required=True, help="LABEL=SRC_DIR, twice")
     ap.add_argument("--pairs", type=int, default=6)
+    ap.add_argument("--temps", default="cold,warm", help="comma-separated: cold, warm")
+    ap.add_argument("--repeat", type=int, default=1, help="timed calls per run (median)")
     ap.add_argument("--out", type=Path, required=True, help="path stem for .jsonl and .json")
     ap.add_argument("--summarize", action="store_true", help="only summarize OUT.jsonl")
     args = ap.parse_args()
@@ -148,16 +163,26 @@ def main() -> None:
         child_cmd = [sys.executable, "-I", script, "--child"]
         for _, db, spaces, root, since in cases:  # migrate once, so no timed run writes
             subprocess.run(
-                [*child_cmd, sides[0][1], db, spaces, root, since, "warm"],
+                [*child_cmd, sides[0][1], db, spaces, root, since, "warm", "1"],
                 check=True,
                 capture_output=True,
             )
         for pair in range(args.pairs):
-            for (case, db, spaces, root, since), temp in itertools.product(cases, TEMPS):
+            for (case, db, spaces, root, since), temp in itertools.product(
+                cases, args.temps.split(",")
+            ):
                 order = sides if pair % 2 == 0 else sides[::-1]
                 for label, src in order:
                     before = _load_and_io()
-                    argv = [str(Path(src).resolve()), db, spaces, root, since, temp]
+                    argv = [
+                        str(Path(src).resolve()),
+                        db,
+                        spaces,
+                        root,
+                        since,
+                        temp,
+                        str(args.repeat),
+                    ]
                     res = subprocess.run(
                         ["nice", "-n", "10", *child_cmd, *argv],
                         check=True,
@@ -170,6 +195,9 @@ def main() -> None:
                         "pair": pair,
                         "case": case,
                         "temp": temp,
+                        "spaces": spaces,
+                        "since": since,
+                        "repeat": args.repeat,
                         "load_1m": [before[0], after[0]],
                         "io_some_avg60": [before[1], after[1]],
                         "res": json.loads(res),

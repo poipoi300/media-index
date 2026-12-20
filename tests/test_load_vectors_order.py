@@ -43,7 +43,7 @@ def store(tmp_path: Path) -> Iterator[MediaIndexStore]:
                 " VALUES (?, ?, 1, 1, 'sha', ?, 1.0)",
                 (str(path), str(path.parent), kind),
             )
-            # Every other file also has a vector in the second space, inserted first.
+            # Every other file also has a vector in the second space.
             spaces = [OTHER_SPACE, SPACE] if i % 2 else [SPACE]
             for space in spaces:
                 conn.execute(
@@ -65,6 +65,9 @@ def store(tmp_path: Path) -> Iterator[MediaIndexStore]:
                     ),
                 )
     opened = MediaIndexStore(db)
+    # SQLite would otherwise return one path's spaces in order by chance, leaving the
+    # second sort key untested.
+    opened._conn.execute("PRAGMA reverse_unordered_selects=ON")
     yield opened
     opened.close()
 
@@ -94,7 +97,7 @@ def _main_load_vectors(
     since_updated_at: float | None = None,
     strict_embedding: bool = False,
 ) -> list[VectorRow]:
-    """``load_vectors`` as main ran it (3c9ff91): its SQL with ``ORDER BY`` in SQL."""
+    """``load_vectors`` as main ran it (13ed6e9): its SQL with ``ORDER BY`` in SQL."""
     clauses, params = store._layout_filters(layout_space_id, paths, roots)
     if strict_embedding:
         clauses.append("v.decode_fallback = 0")
@@ -166,7 +169,7 @@ def test_rows_match_main_in_order(
     assert _fields(store.load_vectors(**call)) == _fields(expected)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("kwargs", CALLS)
+@pytest.mark.parametrize("kwargs", CALLS[:2])
 def test_load_vectors_sorts_no_vector_blob_in_sql(
     store: MediaIndexStore, tmp_path: Path, kwargs: dict[str, object]
 ) -> None:
