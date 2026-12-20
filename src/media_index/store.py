@@ -2639,7 +2639,16 @@ class MediaIndexStore:
         since_updated_at: float | None = None,
         strict_embedding: bool = False,
     ) -> list[VectorRow]:
-        """Load indexed layout vectors filtered by optional roots, kinds, and update cursor."""
+        """Load indexed layout vectors filtered by optional roots, kinds, and update cursor.
+
+        Rows come in (path, space) order, sorted here rather than in SQL: a sort in SQL copies
+        every selected vector blob into a temporary B-tree (#97), as for
+        :meth:`load_unit_scoring_rows`. Python orders ``str`` by code point, as SQLite's BINARY
+        collation orders the UTF-8 text the store writes. Without the SQL sort, SQLite reads the
+        rows over many steps of ``fetchall()`` rather than in its first, so a write from another
+        thread on this connection could land mid-read; today every store call runs on the
+        event loop thread.
+        """
         clauses, params = self._layout_filters(layout_space_id, paths, roots)
         if strict_embedding:
             clauses.append("v.decode_fallback = 0")
@@ -2657,9 +2666,9 @@ class MediaIndexStore:
             FROM files f
             JOIN file_vectors v ON v.path = f.path
             WHERE {" AND ".join(clauses)}
-            ORDER BY f.path,v.layout_space_id
         """
         rows = self._conn.execute(sql, params).fetchall()
+        rows.sort(key=lambda row: (str(row["path"]), str(row["layout_space_id"])))
         out: list[VectorRow] = []
         for row in rows:
             vec = np.frombuffer(row["vector_blob"], dtype=np.float32).copy()

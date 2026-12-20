@@ -1,0 +1,59 @@
+{
+  "live-siglip/warm": {
+    "pairs": 6,
+    "main": {
+      "total_s_median": 0.000888,
+      "total_s_range": [
+        0.000841,
+        0.001411
+      ],
+      "rows": [
+        277
+      ],
+      "blob_mb": [
+        1.3
+      ],
+      "rows_sha": [
+        "041df807cbb41085"
+      ],
+      "load_1m": [
+        60.51,
+        63.76
+      ],
+      "io_some_avg60": [
+        72.33,
+        73.27
+      ]
+    },
+    "branch": {
+      "total_s_median": 0.0009270000000000001,
+      "total_s_range": [
+        0.00088,
+        0.001339
+      ],
+      "rows": [
+        277
+      ],
+      "blob_mb": [
+        1.3
+      ],
+      "rows_sha": [
+        "041df807cbb41085"
+      ],
+      "load_1m": [
+        60.51,
+        63.76
+      ],
+      "io_some_avg60": [
+        72.33,
+        72.77
+      ]
+    },
+    "ratio_branch_over_main": {
+      "geomean": 1.0399,
+      "pairs_lower": 1,
+      "p_sign_flip": 0.625
+    },
+    "identical_rows": true
+  }
+}
