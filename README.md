@@ -134,6 +134,8 @@ can still change dense voice-attribute retrieval. See the [sound-pass evaluation
 
 ## Verification
 
+GitHub Actions runs Ruff, mypy, and the CPU test suite on pushes to `main` and pull requests ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
+
 ```sh
 uv run pytest
 uv run ruff check .
