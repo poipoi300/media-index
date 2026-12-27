@@ -1,0 +1,5 @@
+schema = 1
+repo = "poipoi300/media-index"
+description = "Local semantic search for your files: multimodal embeddings for images, video and documents, audio descriptions and exact-word search, stored in SQLite."
+topics = ["image-search", "local-first", "multimodal-embeddings", "python", "qwen3-vl", "semantic-search", "siglip", "sqlite"]
+searches = ["semantic image search local", "local semantic search files", "multimodal embeddings search"]
