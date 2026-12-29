@@ -352,6 +352,14 @@ def build_qwen3_vl_axis_instruction(negative: str | None, positive: str | None) 
     return f"Retrieve images that match the user's query on an axis ranging from {neg} to {pos}."
 
 
+def _grayscale_transparency_mask(image: Image.Image) -> Image.Image | None:
+    """Match a 16-bit PNG transparency key before distinct samples collapse to the same byte."""
+    key = image.info.get("transparency")
+    if image.mode.startswith("I;16") and isinstance(key, int):
+        return Image.fromarray(np.asarray(image) == key)
+    return None
+
+
 def composite_to_rgb(image: Image.Image, background: RGB = NEUTRAL_FILL) -> Image.Image:
     """Convert to RGB, compositing any transparency over ``background``.
 
@@ -360,6 +368,12 @@ def composite_to_rgb(image: Image.Image, background: RGB = NEUTRAL_FILL) -> Imag
     """
     if not image.has_transparency_data:
         return image.convert("RGB")
+    mask = _grayscale_transparency_mask(image)
+    if mask is not None:
+        rgb = image.convert("RGB")
+        rgb.info.pop("transparency", None)
+        rgb.paste(background, mask=mask)
+        return rgb
     rgba = image if image.mode == "RGBA" else image.convert("RGBA")
     canvas = Image.new("RGB", rgba.size, background)
     canvas.paste(rgba, mask=rgba)
@@ -387,6 +401,9 @@ def has_visible_transparency(image: Image.Image) -> bool:
     """
     if not image.has_transparency_data:
         return False
+    mask = _grayscale_transparency_mask(image)
+    if mask is not None:
+        return mask.getbbox() is not None
     rgba = image if image.mode == "RGBA" else image.convert("RGBA")
     alpha_min = rgba.getchannel("A").getextrema()[0]
     if isinstance(alpha_min, tuple):
