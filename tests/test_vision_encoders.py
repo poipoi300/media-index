@@ -29,6 +29,7 @@ from media_index.transformers_backend import (
     TransformersLayoutBackend,
     build_qwen3_vl_axis_instruction,
     composite_to_rgb,
+    has_visible_transparency,
     normalize_qwen3_vl_query_instruction,
     pad_square_resize,
 )
@@ -879,12 +880,14 @@ def _transparent_red(mode: str) -> bytes:
         img = Image.new("P", (4, 4), 0)
         img.putpalette([255, 0, 0, 0, 255, 0])
         return _png(img, transparency=0)
+    if mode == "I;16+tRNS":
+        return _png(Image.fromarray(np.full((4, 4), 32768, dtype=np.uint16)), transparency=32768)
     if mode == "RGB+tRNS":
         return _png(Image.new("RGB", (4, 4), (255, 0, 0)), transparency=(255, 0, 0))
     return _png(Image.new(mode, (4, 4), (255, 0, 0, 0) if mode == "RGBA" else (200, 0)))
 
 
-@pytest.mark.parametrize("mode", ["RGBA", "LA", "P", "RGB+tRNS"])
+@pytest.mark.parametrize("mode", ["RGBA", "LA", "P", "RGB+tRNS", "I;16+tRNS"])
 @pytest.mark.parametrize(
     ("model_id", "background"),
     [
@@ -900,6 +903,26 @@ def test_decode_composites_transparency_over_the_model_background(
     img = _backend(model_id, SimpleNamespace()).decode_image_rgb(_transparent_red(mode))
     assert img.mode == "RGB"
     assert img.getpixel((1, 1)) == background
+
+
+@pytest.mark.parametrize("key", [0, 256, 32768, 65535])
+@pytest.mark.parametrize("present", [True, False])
+def test_grayscale_png_matches_transparency_at_16_bits(key: int, present: bool) -> None:
+    neighbor = key - 1 if key else 1
+    samples = np.array([[key if present else neighbor, neighbor]], dtype=np.uint16)
+    raw = _png(Image.fromarray(samples), transparency=key)
+    background = (12, 34, 56)
+    with Image.open(io.BytesIO(raw)) as image:
+        expected = image.convert("RGB")
+        if present:
+            expected.putpixel((0, 0), background)
+        assert has_visible_transparency(image) is present
+        result = composite_to_rgb(image, background)
+        assert result.tobytes() == expected.tobytes()
+        assert not result.has_transparency_data
+        assert image.info["transparency"] == key
+        assert composite_to_rgb(result, WHITE_FILL).tobytes() == result.tobytes()
+        assert _png(result)
 
 
 def test_compositing_blends_partial_alpha_and_keeps_opaque_pixels_exact() -> None:
@@ -990,7 +1013,7 @@ _MULTI_VECTOR_DECODERS = pytest.mark.parametrize(
 
 
 @_MULTI_VECTOR_DECODERS
-@pytest.mark.parametrize("mode", ["RGBA", "LA", "P", "RGB+tRNS"])
+@pytest.mark.parametrize("mode", ["RGBA", "LA", "P", "RGB+tRNS", "I;16+tRNS"])
 @pytest.mark.usefixtures("_stub_omnievie_pooling")
 def test_multi_vector_decoders_composite_hidden_color_over_neutral_fill(
     decode: Callable[[bytes], Image.Image], mode: str
